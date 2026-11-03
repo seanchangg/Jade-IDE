@@ -9,7 +9,8 @@
 //! list; a click outside closes it.
 //!
 //! Hover draws a crosshair and a tooltip with the nearest point of every
-//! series. The wheel zooms the X range around the cursor, a drag pans it,
+//! series. A drag marks an X span and the release zooms the view to it.
+//! The vertical wheel zooms around the cursor, the horizontal wheel pans,
 //! and a double click resets. Y refits to the visible points.
 //!
 //! Speed: the file is parsed once per buffer version into typed columns,
@@ -25,8 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    canvas, deferred, div, fill, point, prelude::*, px, rgb, size, AnyElement, Bounds, Context, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, ScrollWheelEvent,
+    canvas, deferred, div, fill, point, prelude::*, px, rgb, size, AnyElement, Bounds, Context,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
+    ScrollWheelEvent,
 };
 
 use crate::app::JadeApp;
@@ -37,10 +39,15 @@ use crate::theme::Theme;
 pub const MAX_SERIES: usize = 8;
 /// Zoom cannot narrow the view below this share of the full range.
 const MIN_VIEW_SHARE: f64 = 1e-4;
+/// A drag shorter than this many px is a click, not a selection.
+const SELECT_MIN_PX: f32 = 4.0;
 
 pub fn is_csv(path: &Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
         Some("csv") | Some("tsv")
     )
 }
@@ -67,13 +74,20 @@ impl CsvTable {
 /// hold the delimiter and doubled quotes. Short rows are padded, long rows
 /// truncated, so every row has one cell per header.
 pub fn parse_csv(text: &str) -> CsvTable {
-    let delim = if text.lines().next().is_some_and(|l| l.contains('\t') && !l.contains(',')) {
+    let delim = if text
+        .lines()
+        .next()
+        .is_some_and(|l| l.contains('\t') && !l.contains(','))
+    {
         '\t'
     } else {
         ','
     };
     let mut lines = text.lines().filter(|l| !l.trim().is_empty());
-    let headers: Vec<String> = lines.next().map(|l| split_line(l, delim)).unwrap_or_default();
+    let headers: Vec<String> = lines
+        .next()
+        .map(|l| split_line(l, delim))
+        .unwrap_or_default();
     let n = headers.len();
     let mut rows: Vec<Vec<String>> = Vec::new();
     for l in lines {
@@ -160,7 +174,12 @@ impl CsvConfig {
     pub fn default_for(t: &CsvTable) -> Self {
         let numeric: Vec<usize> = (0..t.headers.len()).filter(|&c| t.is_numeric(c)).collect();
         let x = numeric.first().copied().unwrap_or(0);
-        let y = numeric.iter().rev().find(|&&c| c != x).copied().unwrap_or(x);
+        let y = numeric
+            .iter()
+            .rev()
+            .find(|&&c| c != x)
+            .copied()
+            .unwrap_or(x);
         let group = (0..t.headers.len()).find(|&c| !t.is_numeric(c));
         let log_x = t
             .numeric
@@ -178,7 +197,11 @@ impl CsvConfig {
             x,
             y,
             group,
-            kind: if group.is_some() { ChartKind::Bars } else { ChartKind::Line },
+            kind: if group.is_some() {
+                ChartKind::Bars
+            } else {
+                ChartKind::Line
+            },
             log_x,
         }
     }
@@ -288,7 +311,11 @@ pub fn build_chart(t: &CsvTable, cfg: &CsvConfig) -> Option<ChartData> {
             y_max = y_max.max(y);
         }
         let sum_y = pts.iter().map(|p| p.1).sum();
-        series.push(SeriesData { name, points: pts, sum_y });
+        series.push(SeriesData {
+            name,
+            points: pts,
+            sum_y,
+        });
     }
     if series.is_empty() {
         return None;
@@ -330,6 +357,20 @@ pub fn zoom_range(view: (f64, f64), full: (f64, f64), cursor: f64, factor: f64) 
 /// Shift `view` by `delta`, kept inside `full`.
 pub fn pan_range(view: (f64, f64), full: (f64, f64), delta: f64) -> (f64, f64) {
     clamp_range((view.0 + delta, view.1 + delta), full)
+}
+
+/// The view for a drag from `a` to `b` in chart units, in either order:
+/// cut to `full` and never narrower than `MIN_VIEW_SHARE` of it.
+pub fn select_range(a: f64, b: f64, full: (f64, f64)) -> (f64, f64) {
+    let min_w = (full.1 - full.0) * MIN_VIEW_SHARE;
+    let (a, b) = (a.clamp(full.0, full.1), b.clamp(full.0, full.1));
+    let (mut lo, mut hi) = if a <= b { (a, b) } else { (b, a) };
+    if hi - lo < min_w {
+        let mid = (lo + hi) / 2.0;
+        lo = mid - min_w / 2.0;
+        hi = mid + min_w / 2.0;
+    }
+    clamp_range((lo, hi), full)
 }
 
 fn clamp_range(mut r: (f64, f64), full: (f64, f64)) -> (f64, f64) {
@@ -423,8 +464,9 @@ pub struct CsvState {
     pub hidden: HashSet<String>,
     /// Mouse x in window px while over the chart.
     pub hover_x: Option<f32>,
-    /// A pan in progress: mouse x at press and the view then.
-    pub drag: Option<(f32, (f64, f64))>,
+    /// A selection in progress: mouse x in window px at the press and now.
+    /// The release zooms the view to the span between them.
+    pub select: Option<(f32, f32)>,
     /// The plot area of the canvas from its last paint: x, y, w, h in
     /// window px, without the axis gutters.
     pub bounds: Arc<Mutex<Option<[f32; 4]>>>,
@@ -442,7 +484,9 @@ impl JadeApp {
         if !self.csv_chart_active() {
             return;
         }
-        let Some(tab) = self.editor.active_tab() else { return };
+        let Some(tab) = self.editor.active_tab() else {
+            return;
+        };
         let path = tab.path.clone();
         let version = tab.buffer.version();
         let fresh = !matches!(&self.csv.table, Some((p, v, _)) if *p == path && *v == version);
@@ -463,7 +507,7 @@ impl JadeApp {
             self.csv.view = None;
             self.csv.hidden.clear();
             self.csv.hover_x = None;
-            self.csv.drag = None;
+            self.csv.select = None;
         }
     }
 
@@ -473,7 +517,11 @@ impl JadeApp {
     }
 
     pub fn csv_toggle_menu(&mut self, menu: CsvMenu) {
-        self.csv.menu = if self.csv.menu == Some(menu) { None } else { Some(menu) };
+        self.csv.menu = if self.csv.menu == Some(menu) {
+            None
+        } else {
+            Some(menu)
+        };
     }
 
     pub fn csv_close_menu(&mut self) {
@@ -529,7 +577,9 @@ impl JadeApp {
     /// The series currently shown, in chart order.
     pub fn csv_visible_series(&self) -> Vec<usize> {
         match &self.csv.chart {
-            Some((_, _, _, d)) => (0..d.series.len()).filter(|&i| !self.csv.hidden.contains(&d.series[i].name)).collect(),
+            Some((_, _, _, d)) => (0..d.series.len())
+                .filter(|&i| !self.csv.hidden.contains(&d.series[i].name))
+                .collect(),
             None => Vec::new(),
         }
     }
@@ -567,17 +617,53 @@ impl JadeApp {
         self.csv.view = (next != full).then_some(next);
     }
 
-    /// Drag over the chart: pan by the mouse travel since the press.
-    pub fn csv_pan_to(&mut self, px_x: f32) {
-        let (Some((start_px, start_view)), Some(b), Some(full)) = (
-            self.csv.drag,
+    /// Horizontal wheel over the chart: pan by `dx` px of mouse travel.
+    pub fn csv_pan_by(&mut self, dx: f32) {
+        let (Some(view), Some(b), Some(full)) = (
+            self.csv_view_range(),
             self.csv.bounds.lock().ok().and_then(|b| *b),
             self.csv.chart.as_ref().map(|c| c.3.full_range()),
         ) else {
             return;
         };
-        let delta = -((px_x - start_px) / b[2].max(1.0)) as f64 * (start_view.1 - start_view.0);
-        let next = pan_range(start_view, full, delta);
+        let delta = -(dx / b[2].max(1.0)) as f64 * (view.1 - view.0);
+        let next = pan_range(view, full, delta);
+        self.csv.view = (next != full).then_some(next);
+    }
+
+    /// Press over the chart: start a selection at `px_x`.
+    pub fn csv_select_start(&mut self, px_x: f32) {
+        if self.csv.chart.is_some() {
+            self.csv.select = Some((px_x, px_x));
+        }
+    }
+
+    /// Drag over the chart: move the selection's far edge to `px_x`.
+    pub fn csv_select_to(&mut self, px_x: f32) {
+        if let Some(sel) = self.csv.select.as_mut() {
+            sel.1 = px_x;
+        }
+    }
+
+    /// Release: zoom the view to the selection, or do nothing for a click.
+    pub fn csv_select_end(&mut self) {
+        let Some((a, b)) = self.csv.select.take() else {
+            return;
+        };
+        if (b - a).abs() < SELECT_MIN_PX {
+            return;
+        }
+        let (Some(bounds), Some(full)) = (
+            self.csv.bounds.lock().ok().and_then(|b| *b),
+            self.csv.chart.as_ref().map(|c| c.3.full_range()),
+        ) else {
+            return;
+        };
+        let clamp = |x: f32| x.clamp(bounds[0], bounds[0] + bounds[2]);
+        let (Some(xa), Some(xb)) = (self.csv_x_at(clamp(a)), self.csv_x_at(clamp(b))) else {
+            return;
+        };
+        let next = select_range(xa, xb, full);
         self.csv.view = (next != full).then_some(next);
     }
 
@@ -662,7 +748,8 @@ pub fn pane_body(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> Any
         return crate::panels::code_view::focus_shell(
             app,
             cx,
-            body.child(div().text_color(t.text_subtle).child("no rows")).into_any_element(),
+            body.child(div().text_color(t.text_subtle).child("no rows"))
+                .into_any_element(),
         );
     };
 
@@ -760,7 +847,11 @@ fn dropdown(
                     .h(scale::H_6_5)
                     .px(scale::SPACE_2_5)
                     .cursor_pointer()
-                    .text_color(if selected { t.text_brand } else { t.text_default })
+                    .text_color(if selected {
+                        t.text_brand
+                    } else {
+                        t.text_default
+                    })
                     .hover(|s| s.bg(t.fill_hover))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -771,7 +862,8 @@ fn dropdown(
                         }),
                     )
                     .child(div().w(px(12.)).flex_none().child(if selected {
-                        crate::assets::ui_icon("check", 12., kumo::pack(t.text_brand)).into_any_element()
+                        crate::assets::ui_icon("check", 12., kumo::pack(t.text_brand))
+                            .into_any_element()
                     } else {
                         div().into_any_element()
                     }))
@@ -803,7 +895,11 @@ fn column_options(
         .filter(|(c, _)| !numeric_only || table.is_numeric(*c))
         .map(|(c, h)| {
             let pick = pick.clone();
-            (h.clone(), c == current, Box::new(move |a: &mut JadeApp| pick(a, c)) as Pick)
+            (
+                h.clone(),
+                c == current,
+                Box::new(move |a: &mut JadeApp| pick(a, c)) as Pick,
+            )
         })
         .collect()
 }
@@ -819,13 +915,23 @@ fn toolbar(
     cx: &mut Context<JadeApp>,
 ) -> impl IntoElement {
     let t = &theme.kumo;
-    let mut legend = div().flex().flex_row().flex_wrap().items_center().gap(scale::SPACE_1).flex_1();
+    let mut legend = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap(scale::SPACE_1)
+        .flex_1();
     if let Some(d) = chart {
         let any_hidden = !app.csv.hidden.is_empty();
         for (i, s) in d.series.iter().enumerate() {
             let color = theme.series[i % theme.series.len()];
             let shown = !app.csv.hidden.contains(&s.name);
-            let name = if s.name.is_empty() { d.y_label.clone() } else { s.name.clone() };
+            let name = if s.name.is_empty() {
+                d.y_label.clone()
+            } else {
+                s.name.clone()
+            };
             let key = s.name.clone();
             legend = legend.child(
                 div()
@@ -838,7 +944,11 @@ fn toolbar(
                     .px(scale::SPACE_2)
                     .cursor_pointer()
                     .hover(|s| s.bg(t.fill_hover))
-                    .text_color(if shown { t.text_default } else { t.text_inactive })
+                    .text_color(if shown {
+                        t.text_default
+                    } else {
+                        t.text_inactive
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |a: &mut JadeApp, _e: &MouseDownEvent, _w, cx| {
@@ -855,12 +965,17 @@ fn toolbar(
                             .border_color(rgb(color).alpha(if shown { 1.0 } else { 0.4 })),
                     )
                     .child(name)
-                    .child(div().text_color(t.text_subtle).font_family(crate::fonts::mono_family()).child(match d.kind {
-                        // A histogram's legend counts samples (the sum of the
-                        // count column), a line's counts points.
-                        ChartKind::Bars => format!("{} samples", format_num(s.sum_y)),
-                        ChartKind::Line => format!("{} points", s.points.len()),
-                    })),
+                    .child(
+                        div()
+                            .text_color(t.text_subtle)
+                            .font_family(crate::fonts::mono_family())
+                            .child(match d.kind {
+                                // A histogram's legend counts samples (the sum of the
+                                // count column), a line's counts points.
+                                ChartKind::Bars => format!("{} samples", format_num(s.sum_y)),
+                                ChartKind::Line => format!("{} points", s.points.len()),
+                            }),
+                    ),
             );
         }
         if any_hidden {
@@ -884,16 +999,32 @@ fn toolbar(
         Some(g) => table.headers.get(g).cloned().unwrap_or_default(),
         None => "none".to_string(),
     };
-    let mut group_opts: Vec<(String, bool, Pick)> =
-        vec![("none".to_string(), cfg.group.is_none(), Box::new(|a: &mut JadeApp| a.csv_pick_group(None)))];
-    group_opts.extend(column_options(table, cfg.group.unwrap_or(usize::MAX), false, |a, c| a.csv_pick_group(Some(c))));
+    let mut group_opts: Vec<(String, bool, Pick)> = vec![(
+        "none".to_string(),
+        cfg.group.is_none(),
+        Box::new(|a: &mut JadeApp| a.csv_pick_group(None)),
+    )];
+    group_opts.extend(column_options(
+        table,
+        cfg.group.unwrap_or(usize::MAX),
+        false,
+        |a, c| a.csv_pick_group(Some(c)),
+    ));
     let kind_value = match cfg.kind {
         ChartKind::Bars => "bars",
         ChartKind::Line => "line",
     };
     let kind_opts: Vec<(String, bool, Pick)> = vec![
-        ("bars".to_string(), cfg.kind == ChartKind::Bars, Box::new(|a: &mut JadeApp| a.csv_pick_kind(ChartKind::Bars))),
-        ("line".to_string(), cfg.kind == ChartKind::Line, Box::new(|a: &mut JadeApp| a.csv_pick_kind(ChartKind::Line))),
+        (
+            "bars".to_string(),
+            cfg.kind == ChartKind::Bars,
+            Box::new(|a: &mut JadeApp| a.csv_pick_kind(ChartKind::Bars)),
+        ),
+        (
+            "line".to_string(),
+            cfg.kind == ChartKind::Line,
+            Box::new(|a: &mut JadeApp| a.csv_pick_kind(ChartKind::Line)),
+        ),
     ];
 
     div()
@@ -902,8 +1033,26 @@ fn toolbar(
         .items_center()
         .gap(scale::SPACE_2)
         .child(legend)
-        .child(dropdown("csv-group", "Group", group_value, app.csv.menu == Some(CsvMenu::Group), group_opts, CsvMenu::Group, theme, cx))
-        .child(dropdown("csv-kind", "Chart", kind_value.to_string(), app.csv.menu == Some(CsvMenu::Kind), kind_opts, CsvMenu::Kind, theme, cx))
+        .child(dropdown(
+            "csv-group",
+            "Group",
+            group_value,
+            app.csv.menu == Some(CsvMenu::Group),
+            group_opts,
+            CsvMenu::Group,
+            theme,
+            cx,
+        ))
+        .child(dropdown(
+            "csv-kind",
+            "Chart",
+            kind_value.to_string(),
+            app.csv.menu == Some(CsvMenu::Kind),
+            kind_opts,
+            CsvMenu::Kind,
+            theme,
+            cx,
+        ))
 }
 
 /// The plot card: a header with the Y menu, the plot canvas filling the
@@ -933,26 +1082,56 @@ fn chart_card(
         .py(scale::SPACE_1_5)
         .border_b_1()
         .border_color(t.hairline)
-        .child(dropdown("csv-y", "Y", y_value, app.csv.menu == Some(CsvMenu::Y), y_opts, CsvMenu::Y, theme, cx))
+        .child(dropdown(
+            "csv-y",
+            "Y",
+            y_value,
+            app.csv.menu == Some(CsvMenu::Y),
+            y_opts,
+            CsvMenu::Y,
+            theme,
+            cx,
+        ))
         .child(
             div()
                 .text_color(t.text_subtle)
                 .font_family(crate::fonts::mono_family())
-                .child(format!("{} rows · {} columns", table.rows.len(), table.headers.len())),
+                .child(format!(
+                    "{} rows · {} columns",
+                    table.rows.len(),
+                    table.headers.len()
+                )),
         );
 
     let x_value = table.headers.get(cfg.x).cloned().unwrap_or_default();
     let x_opts = column_options(table, cfg.x, true, |a, c| a.csv_pick_x(c));
     let scale_opts: Vec<(String, bool, Pick)> = vec![
-        ("linear".to_string(), !cfg.log_x, Box::new(|a: &mut JadeApp| a.csv_pick_log(false))),
-        ("log".to_string(), cfg.log_x, Box::new(|a: &mut JadeApp| a.csv_pick_log(true))),
+        (
+            "linear".to_string(),
+            !cfg.log_x,
+            Box::new(|a: &mut JadeApp| a.csv_pick_log(false)),
+        ),
+        (
+            "log".to_string(),
+            cfg.log_x,
+            Box::new(|a: &mut JadeApp| a.csv_pick_log(true)),
+        ),
     ];
     let mut footer_mid = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(scale::SPACE_2)
-        .child(dropdown("csv-x", "X", x_value, app.csv.menu == Some(CsvMenu::X), x_opts, CsvMenu::X, theme, cx))
+        .child(dropdown(
+            "csv-x",
+            "X",
+            x_value,
+            app.csv.menu == Some(CsvMenu::X),
+            x_opts,
+            CsvMenu::X,
+            theme,
+            cx,
+        ))
         .child(dropdown(
             "csv-scale",
             "Scale",
@@ -995,20 +1174,31 @@ fn chart_card(
                 .flex()
                 .justify_end()
                 .text_color(t.text_subtle)
-                .child("wheel zooms · drag pans · ⌘⇧D text"),
+                .child("drag zooms · dbl-click resets · ⌘⇧D text"),
         );
 
     // Ticks, in chart units.
     let y_ticks = linear_ticks(ylim.0, ylim.1, 5);
-    let x_ticks = if d.log_x { log_ticks(range.0, range.1) } else { linear_ticks(range.0, range.1, 6) };
+    let x_ticks = if d.log_x {
+        log_ticks(range.0, range.1)
+    } else {
+        linear_ticks(range.0, range.1, 6)
+    };
     let log_x = d.log_x;
-    let show_x = move |v: f64| if log_x { format_num(10f64.powf(v)) } else { format_num(v) };
+    let show_x = move |v: f64| {
+        if log_x {
+            format_num(10f64.powf(v))
+        } else {
+            format_num(v)
+        }
+    };
     let x_labels: Vec<(f64, String)> = x_ticks.iter().map(|&v| (v, show_x(v))).collect();
     let y_labels: Vec<(f64, String)> = y_ticks.iter().map(|&v| (v, format_num(v))).collect();
 
     let visible = app.csv_visible_series();
     let bounds = app.csv.bounds.clone();
     let hover_x = app.csv.hover_x;
+    let select = app.csv.select;
     let mut plot = div()
         .id("csv-canvas")
         .relative()
@@ -1018,10 +1208,10 @@ fn chart_card(
         .on_mouse_move(cx.listener(|a: &mut JadeApp, e: &MouseMoveEvent, _w, cx| {
             let x = f32::from(e.position.x);
             a.csv.hover_x = Some(x);
-            if a.csv.drag.is_some() && e.pressed_button == Some(MouseButton::Left) {
-                a.csv_pan_to(x);
+            if e.pressed_button == Some(MouseButton::Left) {
+                a.csv_select_to(x);
             } else {
-                a.csv.drag = None;
+                a.csv.select = None;
             }
             cx.notify();
         }))
@@ -1030,28 +1220,47 @@ fn chart_card(
             cx.listener(|a: &mut JadeApp, e: &MouseDownEvent, _w, cx| {
                 if e.click_count >= 2 {
                     a.csv_reset_view();
-                    a.csv.drag = None;
-                } else if let Some(view) = a.csv_view_range() {
-                    a.csv.drag = Some((f32::from(e.position.x), view));
+                    a.csv.select = None;
+                } else {
+                    a.csv_select_start(f32::from(e.position.x));
                 }
                 cx.notify();
             }),
         )
         .on_mouse_up(
             MouseButton::Left,
-            cx.listener(|a: &mut JadeApp, _e: &MouseUpEvent, _w, cx| {
-                a.csv.drag = None;
+            cx.listener(|a: &mut JadeApp, e: &MouseUpEvent, _w, cx| {
+                a.csv_select_to(f32::from(e.position.x));
+                a.csv_select_end();
                 cx.notify();
             }),
         )
-        .on_scroll_wheel(cx.listener(|a: &mut JadeApp, e: &ScrollWheelEvent, _w, cx| {
-            let dy = f32::from(e.delta.pixel_delta(px(16.)).y);
-            if dy != 0.0 {
-                let factor = (dy as f64 * 0.005).exp().clamp(0.5, 2.0);
-                a.csv_zoom(f32::from(e.position.x), factor);
+        // The release can land outside the plot: the span still ends at
+        // the plot edge nearest the mouse.
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|a: &mut JadeApp, e: &MouseUpEvent, _w, cx| {
+                a.csv_select_to(f32::from(e.position.x));
+                a.csv_select_end();
                 cx.notify();
-            }
-        }))
+            }),
+        )
+        .on_scroll_wheel(
+            cx.listener(|a: &mut JadeApp, e: &ScrollWheelEvent, _w, cx| {
+                let delta = e.delta.pixel_delta(px(16.));
+                let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
+                if dy != 0.0 {
+                    let factor = (dy as f64 * 0.005).exp().clamp(0.5, 2.0);
+                    a.csv_zoom(f32::from(e.position.x), factor);
+                }
+                if dx != 0.0 {
+                    a.csv_pan_by(dx);
+                }
+                if dx != 0.0 || dy != 0.0 {
+                    cx.notify();
+                }
+            }),
+        )
         .child(plot_canvas(PlotSpec {
             data: d.clone(),
             visible,
@@ -1060,6 +1269,7 @@ fn chart_card(
             x_labels,
             y_labels,
             hover_x,
+            select,
             bounds,
             palette: theme.series,
             grid: t.hairline,
@@ -1083,11 +1293,19 @@ fn chart_card(
                 .px(scale::SPACE_2_5)
                 .py(scale::SPACE_1_5)
                 .font_family(crate::fonts::mono_family())
-                .child(div().text_color(t.text_subtle).child(format!("{} {}", d.x_label, format_num(x))));
+                .child(div().text_color(t.text_subtle).child(format!(
+                    "{} {}",
+                    d.x_label,
+                    format_num(x)
+                )));
             for (i, px_, py) in &pts {
                 let color = theme.series[i % theme.series.len()];
                 let s = &d.series[*i];
-                let label = if s.name.is_empty() { d.y_label.clone() } else { s.name.clone() };
+                let label = if s.name.is_empty() {
+                    d.y_label.clone()
+                } else {
+                    s.name.clone()
+                };
                 tip = tip.child(
                     div()
                         .flex()
@@ -1095,12 +1313,24 @@ fn chart_card(
                         .items_center()
                         .gap(scale::SPACE_1_5)
                         .child(div().w(px(8.)).h(px(8.)).bg(rgb(color)))
-                        .child(div().text_color(t.text_default).child(format!("{label}  {}", format_num(*py))))
-                        .child(div().text_color(t.text_subtle).child(format!("at {}", format_num(*px_)))),
+                        .child(
+                            div()
+                                .text_color(t.text_default)
+                                .child(format!("{label}  {}", format_num(*py))),
+                        )
+                        .child(
+                            div()
+                                .text_color(t.text_subtle)
+                                .child(format!("at {}", format_num(*px_))),
+                        ),
                 );
             }
             let total_w = b.map(|b| b[2] + Y_GUTTER_W).unwrap_or(0.0);
-            tip = if flip { tip.right(px(total_w - left + 12.0)) } else { tip.left(px(left + 12.0)) };
+            tip = if flip {
+                tip.right(px(total_w - left + 12.0))
+            } else {
+                tip.left(px(left + 12.0))
+            };
             plot = plot.child(deferred(tip));
         }
     }
@@ -1160,6 +1390,8 @@ struct PlotSpec {
     x_labels: Vec<(f64, String)>,
     y_labels: Vec<(f64, String)>,
     hover_x: Option<f32>,
+    /// A drag selection in window px, painted as a band.
+    select: Option<(f32, f32)>,
     bounds: Arc<Mutex<Option<[f32; 4]>>>,
     palette: [u32; 5],
     grid: gpui::Rgba,
@@ -1174,8 +1406,9 @@ const TICK_FONT: f32 = 11.0;
 /// the X tick labels, grid lines at the ticks, then the series. Bars span
 /// from each x to the next in the same series, as a histogram's buckets
 /// do, and are translucent so overlapping series both show. Lines are
-/// one stroked path per series. The hover crosshair comes last. The paint
-/// records the plot area so mouse positions map back to data.
+/// one stroked path per series. The selection band and the hover crosshair
+/// come last. The paint records the plot area so mouse positions map back
+/// to data.
 fn plot_canvas(spec: PlotSpec) -> impl IntoElement {
     canvas(
         move |_, _, _| {},
@@ -1210,11 +1443,28 @@ fn plot_canvas(spec: PlotSpec) -> impl IntoElement {
                 strikethrough: None,
             };
             let line_h = px(TICK_FONT + 3.0);
-            let paint_label = |window: &mut gpui::Window, cx: &mut gpui::App, text: &str, x: f32, y: f32, right_align: bool| {
-                let shaped = window.text_system().shape_line(text.to_string().into(), px(TICK_FONT), &[run(text.len())], None);
+            let paint_label = |window: &mut gpui::Window,
+                               cx: &mut gpui::App,
+                               text: &str,
+                               x: f32,
+                               y: f32,
+                               right_align: bool| {
+                let shaped = window.text_system().shape_line(
+                    text.to_string().into(),
+                    px(TICK_FONT),
+                    &[run(text.len())],
+                    None,
+                );
                 let lw = f32::from(shaped.width);
                 let x0 = if right_align { x - lw } else { x - lw / 2.0 };
-                let _ = shaped.paint(point(px(x0), px(y)), line_h, gpui::TextAlign::Left, None, window, cx);
+                let _ = shaped.paint(
+                    point(px(x0), px(y)),
+                    line_h,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             };
 
             // Grid and Y labels.
@@ -1223,8 +1473,21 @@ fn plot_canvas(spec: PlotSpec) -> impl IntoElement {
                 if y < oy - 1.0 || y > oy + h + 1.0 {
                     continue;
                 }
-                window.paint_quad(fill(Bounds { origin: point(px(ox), px(y)), size: size(px(w), px(1.)) }, spec.grid));
-                paint_label(window, cx, label, ox - 8.0, y - f32::from(line_h) / 2.0, true);
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(px(ox), px(y)),
+                        size: size(px(w), px(1.)),
+                    },
+                    spec.grid,
+                ));
+                paint_label(
+                    window,
+                    cx,
+                    label,
+                    ox - 8.0,
+                    y - f32::from(line_h) / 2.0,
+                    true,
+                );
             }
             // X ticks and labels.
             for (v, label) in &spec.x_labels {
@@ -1232,12 +1495,30 @@ fn plot_canvas(spec: PlotSpec) -> impl IntoElement {
                 if x < ox - 1.0 || x > ox + w + 1.0 {
                     continue;
                 }
-                window.paint_quad(fill(Bounds { origin: point(px(x), px(oy)), size: size(px(1.), px(h)) }, spec.grid.alpha(0.5)));
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: point(px(x), px(oy)),
+                        size: size(px(1.), px(h)),
+                    },
+                    spec.grid.alpha(0.5),
+                ));
                 paint_label(window, cx, label, x, oy + h + 4.0, false);
             }
             // Axes.
-            window.paint_quad(fill(Bounds { origin: point(px(ox), px(oy + h)), size: size(px(w), px(1.)) }, spec.grid.alpha(1.0)));
-            window.paint_quad(fill(Bounds { origin: point(px(ox), px(oy)), size: size(px(1.), px(h)) }, spec.grid.alpha(1.0)));
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(ox), px(oy + h)),
+                    size: size(px(w), px(1.)),
+                },
+                spec.grid.alpha(1.0),
+            ));
+            window.paint_quad(fill(
+                Bounds {
+                    origin: point(px(ox), px(oy)),
+                    size: size(px(1.), px(h)),
+                },
+                spec.grid.alpha(1.0),
+            ));
 
             let base_y = map_y(ylim.0.max(0.0).min(ylim.1));
             let margin = xr * 0.02;
@@ -1255,7 +1536,10 @@ fn plot_canvas(spec: PlotSpec) -> impl IntoElement {
                             continue;
                         }
                         let mut pb = PathBuilder::stroke(px(1.5));
-                        pb.move_to(point(px(map_x(seg[0].0).clamp(ox, ox + w)), px(map_y(seg[0].1))));
+                        pb.move_to(point(
+                            px(map_x(seg[0].0).clamp(ox, ox + w)),
+                            px(map_y(seg[0].1)),
+                        ));
                         for &(x, y) in &seg[1..] {
                             pb.line_to(point(px(map_x(x).clamp(ox, ox + w)), px(map_y(y))));
                         }
@@ -1270,7 +1554,11 @@ fn plot_canvas(spec: PlotSpec) -> impl IntoElement {
                         let widths = bar_widths(&xs, w * 0.03);
                         for (k, &bw) in widths.iter().enumerate() {
                             let (_, y) = s.points[a + k];
-                            let x0 = if xs.len() == 1 { xs[0] - bw / 2.0 } else { xs[k] };
+                            let x0 = if xs.len() == 1 {
+                                xs[0] - bw / 2.0
+                            } else {
+                                xs[k]
+                            };
                             let gap = if bw > 3.0 { 1.0 } else { 0.0 };
                             let left = x0.max(ox);
                             let right = (x0 + bw - gap).min(ox + w);
@@ -1278,24 +1566,60 @@ fn plot_canvas(spec: PlotSpec) -> impl IntoElement {
                                 continue;
                             }
                             let top = map_y(y);
-                            let (y0, y1) = if top < base_y { (top, base_y) } else { (base_y, top) };
+                            let (y0, y1) = if top < base_y {
+                                (top, base_y)
+                            } else {
+                                (base_y, top)
+                            };
                             let hgt = (y1 - y0).max(1.0);
                             window.paint_quad(fill(
-                                Bounds { origin: point(px(left), px(y0)), size: size(px(right - left), px(hgt)) },
+                                Bounds {
+                                    origin: point(px(left), px(y0)),
+                                    size: size(px(right - left), px(hgt)),
+                                },
                                 color.alpha(0.55),
                             ));
                             window.paint_quad(fill(
-                                Bounds { origin: point(px(left), px(y0)), size: size(px(right - left), px(1.)) },
+                                Bounds {
+                                    origin: point(px(left), px(y0)),
+                                    size: size(px(right - left), px(1.)),
+                                },
                                 color,
                             ));
                         }
                     }
                 }
             }
+            if let Some((a, b)) = spec.select {
+                let (l, r) = if a <= b { (a, b) } else { (b, a) };
+                let (l, r) = (l.max(ox), r.min(ox + w));
+                if r - l >= SELECT_MIN_PX {
+                    let band = rgb(spec.text);
+                    window.paint_quad(fill(
+                        Bounds {
+                            origin: point(px(l), px(oy)),
+                            size: size(px(r - l), px(h)),
+                        },
+                        band.alpha(0.08),
+                    ));
+                    for x in [l, r - 1.0] {
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(px(x), px(oy)),
+                                size: size(px(1.), px(h)),
+                            },
+                            band.alpha(0.5),
+                        ));
+                    }
+                }
+            }
             if let Some(hx) = spec.hover_x {
                 if hx >= ox && hx <= ox + w {
                     window.paint_quad(fill(
-                        Bounds { origin: point(px(hx), px(oy)), size: size(px(1.), px(h)) },
+                        Bounds {
+                            origin: point(px(hx), px(oy)),
+                            size: size(px(1.), px(h)),
+                        },
                         rgb(spec.text).alpha(0.6),
                     ));
                 }
@@ -1325,7 +1649,10 @@ mod tests {
         let t = parse_csv("a,b,c\n\"x, y\",\"say \"\"hi\"\"\",1\nshort\n");
         assert_eq!(t.rows[0], vec!["x, y", "say \"hi\"", "1"]);
         assert_eq!(t.rows[1], vec!["short", "", ""]);
-        assert!(t.is_numeric(2), "an empty cell in a numeric column is NaN, the column stays numeric");
+        assert!(
+            t.is_numeric(2),
+            "an empty cell in a numeric column is NaN, the column stays numeric"
+        );
         assert!(t.numeric[2].as_ref().unwrap()[1].is_nan());
         let tsv = parse_csv("a\tb\n1\t2\n");
         assert_eq!(tsv.headers, vec!["a", "b"]);
@@ -1342,7 +1669,10 @@ mod tests {
         assert!(c.log_x, "40 to 10000 spans over two decades");
         let plain = parse_csv("t,v\n1,5\n2,7\n3,9\n");
         let c = CsvConfig::default_for(&plain);
-        assert_eq!((c.x, c.y, c.group, c.kind, c.log_x), (0, 1, None, ChartKind::Line, false));
+        assert_eq!(
+            (c.x, c.y, c.group, c.kind, c.log_x),
+            (0, 1, None, ChartKind::Line, false)
+        );
     }
 
     #[test]
@@ -1353,12 +1683,22 @@ mod tests {
         assert_eq!(d.series.len(), 2);
         assert_eq!(d.series[0].name, "apply warm");
         assert_eq!(d.series[0].points.len(), 3);
-        assert_eq!(d.series[0].sum_y, 685.0 + 2651.0 + 3.0, "the legend's sample count");
+        assert_eq!(
+            d.series[0].sum_y,
+            685.0 + 2651.0 + 3.0,
+            "the legend's sample count"
+        );
         assert!((d.series[0].points[0].0 - 40f64.log10()).abs() < 1e-9);
         assert!(d.series[1].points.windows(2).all(|p| p[0].0 <= p[1].0));
         assert_eq!(d.y_min, 0.0);
         assert_eq!(d.y_max, 2651.0);
-        let none = build_chart(&t, &CsvConfig { x: 0, ..cfg.clone() });
+        let none = build_chart(
+            &t,
+            &CsvConfig {
+                x: 0,
+                ..cfg.clone()
+            },
+        );
         assert!(none.is_none(), "a text X column draws nothing");
     }
 
@@ -1369,7 +1709,17 @@ mod tests {
             s.push_str(&format!("g{i},{i},1\n"));
         }
         let t = parse_csv(&s);
-        let d = build_chart(&t, &CsvConfig { x: 1, y: 2, group: Some(0), kind: ChartKind::Bars, log_x: false }).unwrap();
+        let d = build_chart(
+            &t,
+            &CsvConfig {
+                x: 1,
+                y: 2,
+                group: Some(0),
+                kind: ChartKind::Bars,
+                log_x: false,
+            },
+        )
+        .unwrap();
         assert_eq!(d.series.len(), MAX_SERIES + 1);
         assert_eq!(d.series.last().unwrap().name, "other");
         assert_eq!(d.series.last().unwrap().points.len(), 12 - MAX_SERIES);
@@ -1377,12 +1727,24 @@ mod tests {
 
     #[test]
     fn nearest_point_and_visible_y_limits() {
-        let s = SeriesData { name: "s".into(), points: vec![(1.0, 10.0), (2.0, 20.0), (4.0, 40.0)], sum_y: 70.0 };
+        let s = SeriesData {
+            name: "s".into(),
+            points: vec![(1.0, 10.0), (2.0, 20.0), (4.0, 40.0)],
+            sum_y: 70.0,
+        };
         assert_eq!(s.nearest(0.0), Some((1.0, 10.0)));
         assert_eq!(s.nearest(2.9), Some((2.0, 20.0)));
         assert_eq!(s.nearest(3.1), Some((4.0, 40.0)));
         assert_eq!(s.nearest(9.0), Some((4.0, 40.0)));
-        assert_eq!(SeriesData { name: "e".into(), points: vec![], sum_y: 0.0 }.nearest(1.0), None);
+        assert_eq!(
+            SeriesData {
+                name: "e".into(),
+                points: vec![],
+                sum_y: 0.0
+            }
+            .nearest(1.0),
+            None
+        );
 
         let d = ChartData {
             series: vec![s],
@@ -1397,8 +1759,16 @@ mod tests {
             rows: 3,
         };
         assert_eq!(d.y_limits((1.0, 4.0)), (0.0, 40.0));
-        assert_eq!(d.y_limits((1.5, 2.5)), (0.0, 20.0), "refits to the visible points");
-        assert_eq!(d.y_limits((2.5, 3.5)), (0.0, 40.0), "nothing visible falls back to the full limits");
+        assert_eq!(
+            d.y_limits((1.5, 2.5)),
+            (0.0, 20.0),
+            "refits to the visible points"
+        );
+        assert_eq!(
+            d.y_limits((2.5, 3.5)),
+            (0.0, 40.0),
+            "nothing visible falls back to the full limits"
+        );
     }
 
     #[test]
@@ -1408,17 +1778,52 @@ mod tests {
         assert_eq!(z, (25.0, 75.0));
         let z2 = zoom_range(z, full, 25.0, 0.5);
         assert_eq!(z2, (25.0, 50.0), "zooms around the cursor at the left edge");
-        assert_eq!(zoom_range(z, full, 50.0, 4.0), full, "zooming out clamps to the full range");
+        assert_eq!(
+            zoom_range(z, full, 50.0, 4.0),
+            full,
+            "zooming out clamps to the full range"
+        );
         let tiny = zoom_range(full, full, 50.0, 1e-9);
-        assert!((tiny.1 - tiny.0 - 100.0 * MIN_VIEW_SHARE).abs() < 1e-9, "never narrower than the floor");
+        assert!(
+            (tiny.1 - tiny.0 - 100.0 * MIN_VIEW_SHARE).abs() < 1e-9,
+            "never narrower than the floor"
+        );
         assert_eq!(pan_range(z, full, 10.0), (35.0, 85.0));
-        assert_eq!(pan_range(z, full, 90.0), (50.0, 100.0), "panning stops at the edge");
+        assert_eq!(
+            pan_range(z, full, 90.0),
+            (50.0, 100.0),
+            "panning stops at the edge"
+        );
         assert_eq!(pan_range(z, full, -90.0), (0.0, 50.0));
     }
 
     #[test]
+    fn a_selection_becomes_the_view_in_either_direction() {
+        let full = (0.0, 100.0);
+        assert_eq!(select_range(20.0, 60.0, full), (20.0, 60.0));
+        assert_eq!(
+            select_range(60.0, 20.0, full),
+            (20.0, 60.0),
+            "a leftward drag"
+        );
+        assert_eq!(
+            select_range(-10.0, 30.0, full),
+            (0.0, 30.0),
+            "clamped to the full range"
+        );
+        let tiny = select_range(50.0, 50.0, full);
+        assert!(
+            tiny.1 - tiny.0 >= 100.0 * MIN_VIEW_SHARE - 1e-12,
+            "never narrower than the floor"
+        );
+    }
+
+    #[test]
     fn ticks_are_round_and_inside_the_range() {
-        assert_eq!(linear_ticks(0.0, 24300.0, 5), vec![0.0, 5000.0, 10000.0, 15000.0, 20000.0]);
+        assert_eq!(
+            linear_ticks(0.0, 24300.0, 5),
+            vec![0.0, 5000.0, 10000.0, 15000.0, 20000.0]
+        );
         assert_eq!(linear_ticks(0.3, 2.2, 5), vec![0.5, 1.0, 1.5, 2.0]);
         assert_eq!(linear_ticks(5.0, 5.0, 5), vec![5.0]);
         // log10 of 40 ns to 4.19 ms: decades only, over three of them.
@@ -1434,22 +1839,57 @@ mod tests {
     fn hidden_series_leave_the_y_fit() {
         let d = ChartData {
             series: vec![
-                SeriesData { name: "big".into(), points: vec![(1.0, 1000.0)], sum_y: 1000.0 },
-                SeriesData { name: "small".into(), points: vec![(1.0, 10.0)], sum_y: 10.0 },
+                SeriesData {
+                    name: "big".into(),
+                    points: vec![(1.0, 1000.0)],
+                    sum_y: 1000.0,
+                },
+                SeriesData {
+                    name: "small".into(),
+                    points: vec![(1.0, 10.0)],
+                    sum_y: 10.0,
+                },
             ],
-            x_min: 1.0, x_max: 1.0, y_min: 0.0, y_max: 1000.0,
-            x_label: "x".into(), y_label: "y".into(), log_x: false, kind: ChartKind::Bars, rows: 2,
+            x_min: 1.0,
+            x_max: 1.0,
+            y_min: 0.0,
+            y_max: 1000.0,
+            x_label: "x".into(),
+            y_label: "y".into(),
+            log_x: false,
+            kind: ChartKind::Bars,
+            rows: 2,
         };
         assert_eq!(d.y_limits_of((0.0, 2.0), &[0, 1]), (0.0, 1000.0));
-        assert_eq!(d.y_limits_of((0.0, 2.0), &[1]), (0.0, 10.0), "only the shown series sets the scale");
-        assert_eq!(d.y_limits_of((0.0, 2.0), &[]), (0.0, 1000.0), "nothing shown falls back");
+        assert_eq!(
+            d.y_limits_of((0.0, 2.0), &[1]),
+            (0.0, 10.0),
+            "only the shown series sets the scale"
+        );
+        assert_eq!(
+            d.y_limits_of((0.0, 2.0), &[]),
+            (0.0, 1000.0),
+            "nothing shown falls back"
+        );
     }
 
     #[test]
     fn bar_widths_never_vanish() {
-        assert_eq!(bar_widths(&[10.0, 20.0, 35.0], 30.0), vec![10.0, 15.0, 15.0], "last reuses the previous width");
-        assert_eq!(bar_widths(&[10.0], 30.0), vec![30.0], "a lone point gets the default");
-        assert_eq!(bar_widths(&[10.0, 10.5], 30.0), vec![2.0, 2.0], "a hairline gap still draws");
+        assert_eq!(
+            bar_widths(&[10.0, 20.0, 35.0], 30.0),
+            vec![10.0, 15.0, 15.0],
+            "last reuses the previous width"
+        );
+        assert_eq!(
+            bar_widths(&[10.0], 30.0),
+            vec![30.0],
+            "a lone point gets the default"
+        );
+        assert_eq!(
+            bar_widths(&[10.0, 10.5], 30.0),
+            vec![2.0, 2.0],
+            "a hairline gap still draws"
+        );
         assert!(bar_widths(&[], 30.0).is_empty());
     }
 

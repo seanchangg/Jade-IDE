@@ -112,7 +112,15 @@ pub fn overlay(
             }
         }))
         .child(toolbar(app, &theme, cx))
-        .child(scene(app, grid, &theme, canvas_w, canvas_h, scale.min(2.0), cx));
+        .child(scene(
+            app,
+            grid,
+            &theme,
+            canvas_w,
+            canvas_h,
+            scale.min(2.0),
+            cx,
+        ));
 
     root.into_any_element()
 }
@@ -155,7 +163,11 @@ fn toolbar(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> gpui::Any
                 .items_center()
                 .text_xs()
                 .font_family(crate::fonts::mono_family())
-                .bg(if selected { theme.kumo.tint } else { theme.kumo.elevated })
+                .bg(if selected {
+                    theme.kumo.tint
+                } else {
+                    theme.kumo.elevated
+                })
                 .text_color(rgb(if selected { theme.text } else { theme.muted }))
                 .hover(|s| s.bg(theme.kumo.tint))
                 .cursor_pointer()
@@ -188,7 +200,6 @@ fn toolbar(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> gpui::Any
                 .id(SharedString::from(format!("wg3d-res-{dim}")))
                 .px_1()
                 .text_size(px(10.))
-                
                 .text_color(rgb(if active { theme.accent } else { theme.muted }))
                 .cursor_pointer()
                 .on_click(cx.listener(move |app, _e, _w, cx| {
@@ -220,7 +231,6 @@ fn toolbar(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> gpui::Any
                 .id("wg3d-live")
                 .px_1()
                 .text_size(px(10.))
-                
                 .text_color(rgb(if app.wg3d.is_live() {
                     theme.accent
                 } else {
@@ -265,10 +275,18 @@ fn toolbar(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> gpui::Any
 /// starts a session on click; while a session is open, shows the two live
 /// text buffers with the active one underlined + caret, and clicking either
 /// field just moves the caret between them.
-fn dim_fields(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>, name: &str) -> gpui::AnyElement {
+fn dim_fields(
+    app: &JadeApp,
+    theme: &Theme,
+    cx: &mut Context<JadeApp>,
+    name: &str,
+) -> gpui::AnyElement {
     let editing = app.dim_edit().filter(|s| s.name == name);
     let (ph_rows, ph_cols) = app.dim_edit_placeholder(name);
-    let hint = app.registry.get(Kind::Buffer, name).and_then(|i| i.effective_shape());
+    let hint = app
+        .registry
+        .get(Kind::Buffer, name)
+        .and_then(|i| i.effective_shape());
 
     let (rows_raw, cols_raw, active_field) = match editing {
         Some(s) => (s.rows.clone(), s.cols.clone(), Some(s.field)),
@@ -345,9 +363,12 @@ fn dim_field_chip(
         )))
         .px_1()
         .min_w(px(14.))
-        
         .cursor_pointer()
-        .text_color(rgb(if is_placeholder { theme.muted } else { theme.text }))
+        .text_color(rgb(if is_placeholder {
+            theme.muted
+        } else {
+            theme.text
+        }))
         .on_click(cx.listener(move |app: &mut JadeApp, _e, _w, cx| {
             if app.dim_edit().map(|s| s.name == n).unwrap_or(false) {
                 app.set_dim_edit_field(field);
@@ -449,7 +470,6 @@ fn scrub_track(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> gpui:
                 .relative()
                 .w(px(W))
                 .h(px(6.))
-                
                 .bg(bg)
                 .child(
                     // Invisible full-size canvas records the track's
@@ -463,13 +483,7 @@ fn scrub_track(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> gpui:
                     .absolute()
                     .size_full(),
                 )
-                .child(
-                    div()
-                        .h_full()
-                        .w(px(W * frac))
-                        
-                        .bg(accent),
-                ),
+                .child(div().h_full().w(px(W * frac)).bg(accent)),
         )
         .into_any_element()
 }
@@ -510,11 +524,9 @@ fn scene(
         )
         .on_mouse_move(cx.listener(move |app, ev: &MouseMoveEvent, _w, cx| {
             if app.wg3d.is_dragging() && ev.pressed_button.is_some() {
-                let moved = app.wg3d.pointer_move(
-                    f32::from(ev.position.x),
-                    f32::from(ev.position.y),
-                    h,
-                );
+                let moved =
+                    app.wg3d
+                        .pointer_move(f32::from(ev.position.x), f32::from(ev.position.y), h);
                 if moved {
                     ensure_anim(app, cx);
                     cx.notify();
@@ -659,13 +671,35 @@ fn paint_grid(
     let sx = cols as f32 / size as f32;
     let sz = rows as f32 / size as f32;
     let half = size as f32 / 2.0;
-    let center = Rgba { r: 0x44 as f32 / 255.0, g: 0x44 as f32 / 255.0, b: 0x55 as f32 / 255.0, a: 0.35 };
-    let line = Rgba { r: 0x2a as f32 / 255.0, g: 0x2a as f32 / 255.0, b: 0x34 as f32 / 255.0, a: 0.35 };
+    let center = Rgba {
+        r: 0x44 as f32 / 255.0,
+        g: 0x44 as f32 / 255.0,
+        b: 0x55 as f32 / 255.0,
+        a: 0.35,
+    };
+    let line = Rgba {
+        r: 0x2a as f32 / 255.0,
+        g: 0x2a as f32 / 255.0,
+        b: 0x34 as f32 / 255.0,
+        a: 0.35,
+    };
     for i in 0..=size {
         let k = -half + i as f32;
         let color = if i * 2 == size { center } else { line };
-        stroke_line(window, [-half * sx, 0.0, k * sz], [half * sx, 0.0, k * sz], color, to_screen);
-        stroke_line(window, [k * sx, 0.0, -half * sz], [k * sx, 0.0, half * sz], color, to_screen);
+        stroke_line(
+            window,
+            [-half * sx, 0.0, k * sz],
+            [half * sx, 0.0, k * sz],
+            color,
+            to_screen,
+        );
+        stroke_line(
+            window,
+            [k * sx, 0.0, -half * sz],
+            [k * sx, 0.0, half * sz],
+            color,
+            to_screen,
+        );
     }
 }
 
@@ -678,8 +712,19 @@ fn paint_value_axis(
     let margin = (rows.max(cols) as f32 * 0.07).max(2.5);
     let cx = -(cols as f32) / 2.0 - margin;
     let cz = -(rows as f32) / 2.0 - margin;
-    let color = Rgba { r: 0x66 as f32 / 255.0, g: 0x6a as f32 / 255.0, b: 0x7a as f32 / 255.0, a: 0.8 };
-    stroke_line(window, [cx, -HEIGHT_SCALE, cz], [cx, HEIGHT_SCALE, cz], color, to_screen);
+    let color = Rgba {
+        r: 0x66 as f32 / 255.0,
+        g: 0x6a as f32 / 255.0,
+        b: 0x7a as f32 / 255.0,
+        a: 0.8,
+    };
+    stroke_line(
+        window,
+        [cx, -HEIGHT_SCALE, cz],
+        [cx, HEIGHT_SCALE, cz],
+        color,
+        to_screen,
+    );
 }
 
 fn stroke_line(
@@ -726,12 +771,60 @@ fn paint_bar(
 
     // (normal, 4 corners). Caps last so they paint over the sides.
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-        ([1.0, 0.0, 0.0], [[x1, y_lo, z0], [x1, y_hi, z0], [x1, y_hi, z1], [x1, y_lo, z1]]),
-        ([-1.0, 0.0, 0.0], [[x0, y_lo, z0], [x0, y_lo, z1], [x0, y_hi, z1], [x0, y_hi, z0]]),
-        ([0.0, 0.0, 1.0], [[x0, y_lo, z1], [x1, y_lo, z1], [x1, y_hi, z1], [x0, y_hi, z1]]),
-        ([0.0, 0.0, -1.0], [[x0, y_lo, z0], [x0, y_hi, z0], [x1, y_hi, z0], [x1, y_lo, z0]]),
-        ([0.0, 1.0, 0.0], [[x0, y_hi, z0], [x0, y_hi, z1], [x1, y_hi, z1], [x1, y_hi, z0]]),
-        ([0.0, -1.0, 0.0], [[x0, y_lo, z0], [x1, y_lo, z0], [x1, y_lo, z1], [x0, y_lo, z1]]),
+        (
+            [1.0, 0.0, 0.0],
+            [
+                [x1, y_lo, z0],
+                [x1, y_hi, z0],
+                [x1, y_hi, z1],
+                [x1, y_lo, z1],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [x0, y_lo, z0],
+                [x0, y_lo, z1],
+                [x0, y_hi, z1],
+                [x0, y_hi, z0],
+            ],
+        ),
+        (
+            [0.0, 0.0, 1.0],
+            [
+                [x0, y_lo, z1],
+                [x1, y_lo, z1],
+                [x1, y_hi, z1],
+                [x0, y_hi, z1],
+            ],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [x0, y_lo, z0],
+                [x0, y_hi, z0],
+                [x1, y_hi, z0],
+                [x1, y_lo, z0],
+            ],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [
+                [x0, y_hi, z0],
+                [x0, y_hi, z1],
+                [x1, y_hi, z1],
+                [x1, y_hi, z0],
+            ],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [x0, y_lo, z0],
+                [x1, y_lo, z0],
+                [x1, y_lo, z1],
+                [x0, y_lo, z1],
+            ],
+        ),
     ];
 
     for (n, corners) in faces {
@@ -816,7 +909,11 @@ fn label_placements(g: &BarGrid, camera: &OrbitCamera, w: f32, h: f32) -> Vec<(S
     let cx = -cols / 2.0 - margin;
     let cz = -rows / 2.0 - margin;
     anchors.push(("0".to_string(), [cx, 0.0, cz]));
-    let mag = if g.max_abs > 0.0 { fmt_axis(g.max_abs) } else { "0".to_string() };
+    let mag = if g.max_abs > 0.0 {
+        fmt_axis(g.max_abs)
+    } else {
+        "0".to_string()
+    };
     anchors.push((format!("+{mag}"), [cx, HEIGHT_SCALE + size_lbl * 0.9, cz]));
     anchors.push((format!("−{mag}"), [cx, -HEIGHT_SCALE - size_lbl * 0.9, cz]));
 

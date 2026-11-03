@@ -69,6 +69,10 @@ pub struct CellFlags {
     pub underline: bool,
     /// Reverse video — the renderer should swap fg/bg for this cell.
     pub inverse: bool,
+    /// Set on the last cell of a row whose line continues on the next row
+    /// (the program wrote past the right edge and the terminal wrapped it).
+    /// A reader that wants the original line joins this row with the next.
+    pub wrap: bool,
 }
 
 /// One grid cell: a character plus its resolved-to-raw colors and flags.

@@ -357,10 +357,8 @@ impl WeightGrid3D {
                 return Some((bars.clone(), self.bars_generation));
             }
         }
-        let bars = std::sync::Arc::new(build_bars_capped(
-            self.current_frame()?,
-            self.view_cells(),
-        )?);
+        let bars =
+            std::sync::Arc::new(build_bars_capped(self.current_frame()?, self.view_cells())?);
         self.bars_generation = self.bars_generation.wrapping_add(1);
         self.bars_cache = Some((key, bars.clone()));
         Some((bars, self.bars_generation))

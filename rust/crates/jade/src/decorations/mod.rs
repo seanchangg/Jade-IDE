@@ -56,7 +56,10 @@ pub struct RuntimeAlloc {
 impl RuntimeAlloc {
     /// `← N calls, X.YKB[, M leaked]` (`:582-589`).
     pub fn render(&self) -> String {
-        let mut parts = vec![format!("{} calls", self.calls), format_bytes(self.bytes as f64)];
+        let mut parts = vec![
+            format!("{} calls", self.calls),
+            format_bytes(self.bytes as f64),
+        ];
         if self.leaked > 0 {
             parts.push(format!("{} leaked", self.leaked));
         }
@@ -93,12 +96,18 @@ mod tests {
         };
         let merged =
             merge_annotation(Some("[24 B]"), Some("\u{00d7}1.5K\u{2191}"), Some(&rt)).unwrap();
-        assert_eq!(merged, "  [24 B]  \u{00d7}1.5K\u{2191}  \u{2190} 3 calls, 1.2KB");
+        assert_eq!(
+            merged,
+            "  [24 B]  \u{00d7}1.5K\u{2191}  \u{2190} 3 calls, 1.2KB"
+        );
     }
 
     #[test]
     fn merge_partial_and_empty() {
-        assert_eq!(merge_annotation(Some("[8 B]"), None, None).as_deref(), Some("  [8 B]"));
+        assert_eq!(
+            merge_annotation(Some("[8 B]"), None, None).as_deref(),
+            Some("  [8 B]")
+        );
         assert_eq!(
             merge_annotation(None, Some("\u{00d7}5"), None).as_deref(),
             Some("  \u{00d7}5")

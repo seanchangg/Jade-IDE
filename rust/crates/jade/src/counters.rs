@@ -71,9 +71,13 @@ fn load_catalog() -> Option<Vec<EventInfo>> {
     // SAFETY: kperfdata is Apple's own framework; the symbols and the event
     // record layout are the ones its public header `kpep.h` declares.
     unsafe {
-        let lib = libloading::Library::new("/System/Library/PrivateFrameworks/kperfdata.framework/kperfdata").ok()?;
+        let lib = libloading::Library::new(
+            "/System/Library/PrivateFrameworks/kperfdata.framework/kperfdata",
+        )
+        .ok()?;
         let db_create: libloading::Symbol<DbCreate> = lib.get(b"kpep_db_create\0").ok()?;
-        let events_count: libloading::Symbol<EventsCount> = lib.get(b"kpep_db_events_count\0").ok()?;
+        let events_count: libloading::Symbol<EventsCount> =
+            lib.get(b"kpep_db_events_count\0").ok()?;
         let events: libloading::Symbol<Events> = lib.get(b"kpep_db_events\0").ok()?;
         let mut db: *mut c_void = std::ptr::null_mut();
         if db_create(std::ptr::null(), &mut db) != 0 || db.is_null() {
@@ -84,7 +88,12 @@ fn load_catalog() -> Option<Vec<EventInfo>> {
             return None;
         }
         let mut ptrs: Vec<*mut KpepEvent> = vec![std::ptr::null_mut(); n as usize];
-        if events(db, ptrs.as_mut_ptr(), ptrs.len() * std::mem::size_of::<*mut KpepEvent>()) != 0 {
+        if events(
+            db,
+            ptrs.as_mut_ptr(),
+            ptrs.len() * std::mem::size_of::<*mut KpepEvent>(),
+        ) != 0
+        {
             return None;
         }
         let text = |p: *const c_char| {
@@ -120,7 +129,12 @@ fn load_catalog() -> Option<Vec<EventInfo>> {
 /// Catalog rows matching a query: prefix matches first, then substring, on
 /// the name or the description. Case-insensitive. Selected names are left
 /// out. At most `limit` rows.
-pub fn search(catalog: &[EventInfo], query: &str, selected: &[String], limit: usize) -> Vec<EventInfo> {
+pub fn search(
+    catalog: &[EventInfo],
+    query: &str,
+    selected: &[String],
+    limit: usize,
+) -> Vec<EventInfo> {
     let q = query.trim().to_ascii_lowercase();
     let mut prefix = Vec::new();
     let mut rest = Vec::new();
@@ -149,7 +163,13 @@ pub fn fits(catalog: &[EventInfo], selected: &[String]) -> bool {
     }
     let masks: Vec<u32> = selected
         .iter()
-        .map(|s| catalog.iter().find(|e| &e.name == s).map(|e| e.mask).unwrap_or(u32::MAX))
+        .map(|s| {
+            catalog
+                .iter()
+                .find(|e| &e.name == s)
+                .map(|e| e.mask)
+                .unwrap_or(u32::MAX)
+        })
         .collect();
     fn assign(masks: &[u32], i: usize, used: u32) -> bool {
         if i == masks.len() {
@@ -177,7 +197,11 @@ pub fn allocation_order(catalog: &[EventInfo], events: &[String]) -> Vec<String>
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let mask = catalog.iter().find(|c| &c.name == e).map(|c| c.mask).unwrap_or(u32::MAX);
+            let mask = catalog
+                .iter()
+                .find(|c| &c.name == e)
+                .map(|c| c.mask)
+                .unwrap_or(u32::MAX);
             (mask.count_ones(), i, e.clone())
         })
         .collect();
@@ -187,7 +211,8 @@ pub fn allocation_order(catalog: &[EventInfo], events: &[String]) -> Vec<String>
 
 /// Instruments' per-user template folder.
 pub fn templates_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library/Application Support/Instruments/Templates"))
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join("Library/Application Support/Instruments/Templates"))
 }
 
 /// The newest saved template that carries a CPU Counters event list. The
@@ -198,8 +223,20 @@ pub fn find_prototype(dir: &Path) -> Option<PathBuf> {
         .filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("tracetemplate"))
-        .filter(|p| read_template(p).ok().and_then(|t| find_config(&t)).is_some())
-        .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
+        .filter(|p| {
+            read_template(p)
+                .ok()
+                .and_then(|t| find_config(&t))
+                .is_some()
+        })
+        .map(|p| {
+            (
+                std::fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::UNIX_EPOCH),
+                p,
+            )
+        })
         .collect();
     candidates.sort();
     candidates.pop().map(|(_, p)| p)
@@ -213,7 +250,9 @@ fn read_template(path: &Path) -> Result<plist::Value, String> {
 fn find_config(template: &plist::Value) -> Option<usize> {
     let objects = template.as_dictionary()?.get("$objects")?.as_array()?;
     objects.iter().position(|v| match v {
-        plist::Value::Data(d) => d.starts_with(b"{") && d.windows(20).any(|w| w == b"allEventsAndFormulas"),
+        plist::Value::Data(d) => {
+            d.starts_with(b"{") && d.windows(20).any(|w| w == b"allEventsAndFormulas")
+        }
         _ => false,
     })
 }
@@ -229,7 +268,8 @@ pub fn write_template(prototype: &Path, out: &Path, events: &[String]) -> Result
         return Err(format!("at most {MAX_EVENTS} events fit"));
     }
     let mut template = read_template(prototype)?;
-    let idx = find_config(&template).ok_or("the prototype template has no CPU Counters event list")?;
+    let idx =
+        find_config(&template).ok_or("the prototype template has no CPU Counters event list")?;
     let objects = template
         .as_dictionary_mut()
         .and_then(|d| d.get_mut("$objects"))
@@ -239,7 +279,8 @@ pub fn write_template(prototype: &Path, out: &Path, events: &[String]) -> Result
         plist::Value::Data(d) => d.clone(),
         _ => unreachable!(),
     };
-    let mut cfg: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("options JSON: {e}"))?;
+    let mut cfg: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("options JSON: {e}"))?;
     let proto_blob = cfg["allEventsAndFormulas"]
         .as_array()
         .and_then(|a| a.first())
@@ -247,10 +288,13 @@ pub fn write_template(prototype: &Path, out: &Path, events: &[String]) -> Result
         .ok_or("the prototype has no event record to clone")?
         .to_string();
     let engine = base64::engine::general_purpose::STANDARD;
-    let proto_bytes = engine.decode(&proto_blob).map_err(|e| format!("event record: {e}"))?;
+    let proto_bytes = engine
+        .decode(&proto_blob)
+        .map_err(|e| format!("event record: {e}"))?;
     let mut blobs = Vec::new();
     for e in &allocation_order(catalog(), events) {
-        let mut record: plist::Value = plist::from_bytes(&proto_bytes).map_err(|e| format!("event record: {e}"))?;
+        let mut record: plist::Value =
+            plist::from_bytes(&proto_bytes).map_err(|e| format!("event record: {e}"))?;
         set_event_strings(&mut record, e)?;
         let mut bytes = Vec::new();
         plist::to_writer_binary(&mut bytes, &record).map_err(|e| format!("event record: {e}"))?;
@@ -301,13 +345,18 @@ fn set_event_strings(record: &mut plist::Value, event: &str) -> Result<(), Strin
 }
 
 fn is_mnemonic(s: &str) -> bool {
-    s.len() > 2 && s.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') && s.contains('_')
+    s.len() > 2
+        && s.chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && s.contains('_')
 }
 
 /// The recording command for the copy button. The program must outlive the
 /// time limit: xctrace drops the counter stream when its target exits first.
 pub fn record_command(template: &Path, output: &Path, program: Option<&Path>) -> String {
-    let prog = program.map(|p| shell_quote(&p.display().to_string())).unwrap_or_else(|| "<program>".to_string());
+    let prog = program
+        .map(|p| shell_quote(&p.display().to_string()))
+        .unwrap_or_else(|| "<program>".to_string());
     format!(
         "xcrun xctrace record --template {} --time-limit 6s --output {} --launch -- {}",
         shell_quote(&template.display().to_string()),
@@ -317,7 +366,9 @@ pub fn record_command(template: &Path, output: &Path, program: Option<&Path>) ->
 }
 
 fn shell_quote(s: &str) -> String {
-    if s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@%".contains(c)) {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-+=:@%".contains(c))
+    {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', "'\\''"))
@@ -351,7 +402,9 @@ impl CountersState {
 impl JadeApp {
     /// The focus handle of the event search box, created on first use.
     pub fn counters_handle(&mut self, cx: &mut gpui::Context<Self>) -> FocusHandle {
-        self.counters_focus.get_or_insert_with(|| cx.focus_handle()).clone()
+        self.counters_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone()
     }
 
     pub fn counters_add(&mut self, name: &str) {
@@ -387,7 +440,10 @@ impl JadeApp {
                     .into_iter()
                     .next()
                     .map(|e| e.name)
-                    .or_else(|| (catalog().is_empty() && !self.counters.query.trim().is_empty()).then(|| self.counters.query.clone()));
+                    .or_else(|| {
+                        (catalog().is_empty() && !self.counters.query.trim().is_empty())
+                            .then(|| self.counters.query.clone())
+                    });
                 if let Some(name) = top {
                     self.counters_add(&name);
                 }
@@ -400,11 +456,14 @@ impl JadeApp {
                 self.counters.query.pop();
             }
             _ => {
-                let printable = ks.key_char.is_some() && !m.platform && !m.control && !m.alt && !m.function;
+                let printable =
+                    ks.key_char.is_some() && !m.platform && !m.control && !m.alt && !m.function;
                 if !printable {
                     return false;
                 }
-                self.counters.query.push_str(ks.key_char.as_deref().unwrap_or(""));
+                self.counters
+                    .query
+                    .push_str(ks.key_char.as_deref().unwrap_or(""));
             }
         }
         true
@@ -417,7 +476,9 @@ impl JadeApp {
             return;
         };
         let Some(proto) = find_prototype(&dir) else {
-            self.counters.status = Some("save any CPU Counters template from Instruments once; it is the prototype".into());
+            self.counters.status = Some(
+                "save any CPU Counters template from Instruments once; it is the prototype".into(),
+            );
             return;
         };
         if !fits(catalog(), &self.counters.events) {
@@ -427,7 +488,10 @@ impl JadeApp {
         let out = dir.join("Jade Counters.tracetemplate");
         match write_template(&proto, &out, &self.counters.events) {
             Ok(p) => {
-                self.counters.status = Some(format!("wrote {}", p.file_name().unwrap_or_default().to_string_lossy()));
+                self.counters.status = Some(format!(
+                    "wrote {}",
+                    p.file_name().unwrap_or_default().to_string_lossy()
+                ));
                 self.counters.template = Some(p);
             }
             Err(e) => self.counters.status = Some(e),
@@ -448,7 +512,11 @@ impl JadeApp {
             .as_ref()
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "run".to_string());
-        record_command(&template, &self.workspace_root.join(format!("{stem}.trace")), program.as_deref())
+        record_command(
+            &template,
+            &self.workspace_root.join(format!("{stem}.trace")),
+            program.as_deref(),
+        )
     }
 }
 
@@ -458,12 +526,36 @@ mod tests {
 
     fn cat() -> Vec<EventInfo> {
         vec![
-            EventInfo { name: "FIXED_CYCLES".into(), description: "cycles".into(), mask: 0x001 },
-            EventInfo { name: "INST_BRANCH".into(), description: "branches".into(), mask: 0x0fc },
-            EventInfo { name: "BRANCH_MISPRED_NONSPEC".into(), description: "mispredicted".into(), mask: 0x0fc },
-            EventInfo { name: "L1D_CACHE_MISS_LD".into(), description: "Loads that missed L1".into(), mask: 0x3fc },
-            EventInfo { name: "ONLY_TWO".into(), description: "narrow".into(), mask: 0x004 },
-            EventInfo { name: "ONLY_TWO_B".into(), description: "narrow too".into(), mask: 0x004 },
+            EventInfo {
+                name: "FIXED_CYCLES".into(),
+                description: "cycles".into(),
+                mask: 0x001,
+            },
+            EventInfo {
+                name: "INST_BRANCH".into(),
+                description: "branches".into(),
+                mask: 0x0fc,
+            },
+            EventInfo {
+                name: "BRANCH_MISPRED_NONSPEC".into(),
+                description: "mispredicted".into(),
+                mask: 0x0fc,
+            },
+            EventInfo {
+                name: "L1D_CACHE_MISS_LD".into(),
+                description: "Loads that missed L1".into(),
+                mask: 0x3fc,
+            },
+            EventInfo {
+                name: "ONLY_TWO".into(),
+                description: "narrow".into(),
+                mask: 0x004,
+            },
+            EventInfo {
+                name: "ONLY_TWO_B".into(),
+                description: "narrow too".into(),
+                mask: 0x004,
+            },
         ]
     }
 
@@ -473,21 +565,37 @@ mod tests {
         let r = search(&c, "l1", &[], 5);
         assert_eq!(r[0].name, "L1D_CACHE_MISS_LD");
         let r = search(&c, "miss", &[], 5);
-        assert_eq!(r.len(), 1, "name substring; its description matches the same row");
+        assert_eq!(
+            r.len(),
+            1,
+            "name substring; its description matches the same row"
+        );
         let r = search(&c, "narrow", &[], 5);
         assert_eq!(r.len(), 2, "description substring");
         let r = search(&c, "branch", &["INST_BRANCH".to_string()], 5);
-        assert_eq!(r.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), vec!["BRANCH_MISPRED_NONSPEC"]);
+        assert_eq!(
+            r.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+            vec!["BRANCH_MISPRED_NONSPEC"]
+        );
         assert_eq!(search(&c, "", &[], 2).len(), 2);
     }
 
     #[test]
     fn fit_needs_a_distinct_counter_per_event() {
         let c = cat();
-        assert!(fits(&c, &["INST_BRANCH".into(), "L1D_CACHE_MISS_LD".into()]));
+        assert!(fits(
+            &c,
+            &["INST_BRANCH".into(), "L1D_CACHE_MISS_LD".into()]
+        ));
         assert!(fits(&c, &["ONLY_TWO".into()]));
-        assert!(!fits(&c, &["ONLY_TWO".into(), "ONLY_TWO_B".into()]), "both need counter 2");
-        assert!(fits(&c, &["UNKNOWN_EVENT".into()]), "unknown events are unconstrained");
+        assert!(
+            !fits(&c, &["ONLY_TWO".into(), "ONLY_TWO_B".into()]),
+            "both need counter 2"
+        );
+        assert!(
+            fits(&c, &["UNKNOWN_EVENT".into()]),
+            "unknown events are unconstrained"
+        );
         let nine: Vec<String> = (0..9).map(|i| format!("E{i}")).collect();
         assert!(!fits(&c, &nine));
     }
@@ -495,13 +603,25 @@ mod tests {
     #[test]
     fn allocation_order_puts_narrow_masks_first_and_is_stable() {
         let c = cat();
-        let events: Vec<String> = ["L1D_CACHE_MISS_LD", "INST_BRANCH", "ONLY_TWO", "UNKNOWN", "BRANCH_MISPRED_NONSPEC"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let events: Vec<String> = [
+            "L1D_CACHE_MISS_LD",
+            "INST_BRANCH",
+            "ONLY_TWO",
+            "UNKNOWN",
+            "BRANCH_MISPRED_NONSPEC",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
         assert_eq!(
             allocation_order(&c, &events),
-            vec!["ONLY_TWO", "INST_BRANCH", "BRANCH_MISPRED_NONSPEC", "L1D_CACHE_MISS_LD", "UNKNOWN"]
+            vec![
+                "ONLY_TWO",
+                "INST_BRANCH",
+                "BRANCH_MISPRED_NONSPEC",
+                "L1D_CACHE_MISS_LD",
+                "UNKNOWN"
+            ]
         );
     }
 
@@ -512,7 +632,8 @@ mod tests {
             Path::new("/w/ob.trace"),
             Some(Path::new("/w/build/orderbook_bench")),
         );
-        assert!(cmd.starts_with("xcrun xctrace record --template '/Users/x/Library/Application Support/"));
+        assert!(cmd
+            .starts_with("xcrun xctrace record --template '/Users/x/Library/Application Support/"));
         assert!(cmd.ends_with("--output /w/ob.trace --launch -- /w/build/orderbook_bench"));
         assert!(record_command(Path::new("t"), Path::new("o"), None).ends_with("-- <program>"));
     }
@@ -523,7 +644,10 @@ mod tests {
         let record = plist::Value::Dictionary({
             let mut d = plist::Dictionary::new();
             d.insert("$version".into(), plist::Value::Integer(100000.into()));
-            d.insert("$archiver".into(), plist::Value::String("NSKeyedArchiver".into()));
+            d.insert(
+                "$archiver".into(),
+                plist::Value::String("NSKeyedArchiver".into()),
+            );
             d.insert(
                 "$objects".into(),
                 plist::Value::Array(vec![
@@ -567,26 +691,41 @@ mod tests {
         let proto = synthetic_prototype(&dir);
         assert_eq!(find_prototype(&dir).as_deref(), Some(proto.as_path()));
         let out = dir.join("Out.tracetemplate");
-        let events = vec!["INST_BRANCH".to_string(), "BRANCH_MISPRED_NONSPEC".to_string()];
+        let events = vec![
+            "INST_BRANCH".to_string(),
+            "BRANCH_MISPRED_NONSPEC".to_string(),
+        ];
         write_template(&proto, &out, &events).unwrap();
 
         let written = plist::Value::from_file(&out).unwrap();
         let idx = find_config(&written).unwrap();
-        let raw = written.as_dictionary().unwrap()["$objects"].as_array().unwrap()[idx].as_data().unwrap().to_vec();
+        let raw = written.as_dictionary().unwrap()["$objects"]
+            .as_array()
+            .unwrap()[idx]
+            .as_data()
+            .unwrap()
+            .to_vec();
         let cfg: serde_json::Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(cfg["sampleByTime"], true);
         assert_eq!(cfg["pmiEventAliasOrMnemonic"], "ARM_BR_MIS_PRED");
         let blobs = cfg["allEventsAndFormulas"].as_array().unwrap();
         assert_eq!(blobs.len(), 2);
-        let second: plist::Value =
-            plist::from_bytes(&base64::engine::general_purpose::STANDARD.decode(blobs[1].as_str().unwrap()).unwrap()).unwrap();
+        let second: plist::Value = plist::from_bytes(
+            &base64::engine::general_purpose::STANDARD
+                .decode(blobs[1].as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap();
         let strings: Vec<String> = second.as_dictionary().unwrap()["$objects"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|v| v.as_string().map(|s| s.to_string()))
             .collect();
-        assert_eq!(strings, vec!["$null", "BRANCH_MISPRED_NONSPEC", "BRANCH_MISPRED_NONSPEC"]);
+        assert_eq!(
+            strings,
+            vec!["$null", "BRANCH_MISPRED_NONSPEC", "BRANCH_MISPRED_NONSPEC"]
+        );
 
         assert!(write_template(&proto, &out, &[]).is_err());
         let _ = std::fs::remove_dir_all(&dir);
@@ -598,7 +737,11 @@ mod tests {
         // degrades to free text. Both are valid outcomes of this call.
         let c = catalog();
         if !c.is_empty() {
-            assert!(c.iter().any(|e| e.name == "FIXED_CYCLES"), "{} events, no FIXED_CYCLES", c.len());
+            assert!(
+                c.iter().any(|e| e.name == "FIXED_CYCLES"),
+                "{} events, no FIXED_CYCLES",
+                c.len()
+            );
         }
     }
 }
@@ -614,7 +757,8 @@ mod real_template_tests {
     #[ignore]
     fn write_real_template() {
         let out = PathBuf::from(std::env::var("JADE_TEMPLATE_OUT").expect("JADE_TEMPLATE_OUT"));
-        let proto = find_prototype(&templates_dir().unwrap()).expect("a GUI-saved CPU Counters template");
+        let proto =
+            find_prototype(&templates_dir().unwrap()).expect("a GUI-saved CPU Counters template");
         let events: Vec<String> = DEFAULT_EVENTS.iter().map(|s| s.to_string()).collect();
         assert!(fits(catalog(), &events));
         let p = write_template(&proto, &out, &events).unwrap();

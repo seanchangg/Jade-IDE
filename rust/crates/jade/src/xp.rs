@@ -147,10 +147,7 @@ impl XpStore {
     /// `~/Library/Application Support/Jade/jade-config.json`.
     pub fn electron_config_path() -> Option<PathBuf> {
         let home = std::env::var_os("HOME")?;
-        Some(
-            PathBuf::from(home)
-                .join("Library/Application Support/Jade/jade-config.json"),
-        )
+        Some(PathBuf::from(home).join("Library/Application Support/Jade/jade-config.json"))
     }
 
     pub fn load() -> (Self, u64) {
@@ -201,11 +198,46 @@ mod tests {
     #[test]
     fn level_curve_matches_ts() {
         // L1 needs 150, L2 needs 250, L3 needs 350…
-        assert_eq!(level_from_xp(0), LevelInfo { level: 1, progress: 0, needed: 150 });
-        assert_eq!(level_from_xp(149), LevelInfo { level: 1, progress: 149, needed: 150 });
-        assert_eq!(level_from_xp(150), LevelInfo { level: 2, progress: 0, needed: 250 });
-        assert_eq!(level_from_xp(150 + 249), LevelInfo { level: 2, progress: 249, needed: 250 });
-        assert_eq!(level_from_xp(150 + 250), LevelInfo { level: 3, progress: 0, needed: 350 });
+        assert_eq!(
+            level_from_xp(0),
+            LevelInfo {
+                level: 1,
+                progress: 0,
+                needed: 150
+            }
+        );
+        assert_eq!(
+            level_from_xp(149),
+            LevelInfo {
+                level: 1,
+                progress: 149,
+                needed: 150
+            }
+        );
+        assert_eq!(
+            level_from_xp(150),
+            LevelInfo {
+                level: 2,
+                progress: 0,
+                needed: 250
+            }
+        );
+        assert_eq!(
+            level_from_xp(150 + 249),
+            LevelInfo {
+                level: 2,
+                progress: 249,
+                needed: 250
+            }
+        );
+        assert_eq!(
+            level_from_xp(150 + 250),
+            LevelInfo {
+                level: 3,
+                progress: 0,
+                needed: 350
+            }
+        );
     }
 
     #[test]
@@ -243,7 +275,7 @@ mod tests {
         let mut s = XpState::new(0);
         s.credit(1, 0);
         s.credit(1, 5_000); // streak now 2
-        // Big gap (>10s): resets to 1 before crediting.
+                            // Big gap (>10s): resets to 1 before crediting.
         assert_eq!(s.credit(1, 25_000), 1);
         assert_eq!(s.total(), 3);
         // Idle badge shows 1 once the window lapses.

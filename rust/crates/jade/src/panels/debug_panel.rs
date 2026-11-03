@@ -62,7 +62,10 @@ fn header(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl IntoE
         DebugStatus::Idle => ("idle".to_string(), theme.muted, false, false),
     };
 
-    let mut status = div().text_xs().text_color(rgb(status_color)).child(status_text);
+    let mut status = div()
+        .text_xs()
+        .text_color(rgb(status_color))
+        .child(status_text);
     if bold {
         status = status.font_weight(FontWeight::BOLD);
     }
@@ -101,12 +104,11 @@ fn header(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl IntoE
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(crate::assets::ui_icon("bug", 13., theme.muted)),
-                )
+                .child(div().flex().items_center().child(crate::assets::ui_icon(
+                    "bug",
+                    13.,
+                    theme.muted,
+                )))
                 .child(
                     div()
                         .text_color(rgb(theme.muted))
@@ -123,9 +125,24 @@ fn header(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl IntoE
                 .items_center()
                 .gap_1()
                 .child(btn("dbg-cont", "play", |a, _| a.debug_continue(), cx))
-                .child(btn("dbg-over", "arrow-down", |a, _| a.debug_step_over(), cx))
-                .child(btn("dbg-into", "arrow-down-to-line", |a, _| a.debug_step_into(), cx))
-                .child(btn("dbg-out", "arrow-up-from-line", |a, _| a.debug_step_out(), cx))
+                .child(btn(
+                    "dbg-over",
+                    "arrow-down",
+                    |a, _| a.debug_step_over(),
+                    cx,
+                ))
+                .child(btn(
+                    "dbg-into",
+                    "arrow-down-to-line",
+                    |a, _| a.debug_step_into(),
+                    cx,
+                ))
+                .child(btn(
+                    "dbg-out",
+                    "arrow-up-from-line",
+                    |a, _| a.debug_step_out(),
+                    cx,
+                ))
                 .child(btn("dbg-stop", "square", |a, _| a.action_stop(), cx))
                 .child(btn("dbg-close", "x", |a, _| a.hide_debug(), cx)),
         )
@@ -255,7 +272,11 @@ fn variables_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
         };
         let line = line
             .child(caret)
-            .child(div().text_color(rgb(theme.periwinkle)).child(row.var.name.clone()))
+            .child(
+                div()
+                    .text_color(rgb(theme.periwinkle))
+                    .child(row.var.name.clone()),
+            )
             .child(div().text_color(rgb(theme.muted)).child(":"))
             .child(
                 div()
@@ -264,7 +285,11 @@ fn variables_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
                     .text_color(rgb(theme.text))
                     .child(row.var.value.clone()),
             )
-            .child(div().text_color(rgb(theme.muted)).child(row.var.type_.clone()));
+            .child(
+                div()
+                    .text_color(rgb(theme.muted))
+                    .child(row.var.type_.clone()),
+            );
         col = col.child(line);
     }
     col
@@ -274,7 +299,11 @@ fn console_col(app: &JadeApp, theme: &Theme) -> impl IntoElement {
     let start = app.debug.console.len().saturating_sub(300);
     let mut list = div().flex().flex_col();
     for line in &app.debug.console[start..] {
-        let text = if line.is_empty() { " ".to_string() } else { line.clone() };
+        let text = if line.is_empty() {
+            " ".to_string()
+        } else {
+            line.clone()
+        };
         list = list.child(
             div()
                 .text_size(px(11.))
@@ -303,7 +332,13 @@ fn console_col(app: &JadeApp, theme: &Theme) -> impl IntoElement {
         .h_full()
         .overflow_y_scroll()
         .child(col_label("CONSOLE", theme))
-        .child(div().px(px(10.)).py(px(4.)).font_family(crate::fonts::mono_family()).child(list))
+        .child(
+            div()
+                .px(px(10.))
+                .py(px(4.))
+                .font_family(crate::fonts::mono_family())
+                .child(list),
+        )
 }
 
 /// Shorten a path to its basename for the compact frame/status readouts.

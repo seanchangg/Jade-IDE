@@ -70,35 +70,35 @@ pub struct BeautifulTokens {
 /// The dark palette (`.dark` in the source stylesheet).
 pub fn dark() -> BeautifulTokens {
     BeautifulTokens {
-        page: rgb(0x17181A),        // oklch(20.9% .004 264.477)
-        canvas: rgb(0x1C1D1F),      // oklch(23.1% .004 264.487)
-        inset: rgb(0x1F2022),       // oklch(24.3% .004 264.492)
-        surface: rgb(0x232427),     // oklch(26%   .006 271.191)
-        hover: rgb(0x2A2B2E),       // oklch(28.9% .006 271.22)
-        hover_2: rgb(0x313236),     // oklch(31.8% .007 274.747)
-        field: rgb(0x2B2C2F),       // oklch(29.3% .006 271.223)
+        page: rgb(0x17181A),    // oklch(20.9% .004 264.477)
+        canvas: rgb(0x1C1D1F),  // oklch(23.1% .004 264.487)
+        inset: rgb(0x1F2022),   // oklch(24.3% .004 264.492)
+        surface: rgb(0x232427), // oklch(26%   .006 271.191)
+        hover: rgb(0x2A2B2E),   // oklch(28.9% .006 271.22)
+        hover_2: rgb(0x313236), // oklch(31.8% .007 274.747)
+        field: rgb(0x2B2C2F),   // oklch(29.3% .006 271.223)
 
-        ink: rgb(0xF2F3F4),         // oklch(96.4% .002 247.839)
-        ink_2: rgb(0xA5A8AD),       // oklch(73.1% .008 260.731)
-        ink_3: rgb(0x6C6F75),       // oklch(54.1% .01  264.484)
+        ink: rgb(0xF2F3F4),   // oklch(96.4% .002 247.839)
+        ink_2: rgb(0xA5A8AD), // oklch(73.1% .008 260.731)
+        ink_3: rgb(0x6C6F75), // oklch(54.1% .01  264.484)
 
         line: rgb(0x2E3033),        // oklch(30.8% .006 258.354)
         line_strong: rgb(0x3A3C40), // oklch(35.6% .007 264.474)
 
-        accent: rgb(0x3D9AFF),      // oklch(68%   .173 253.301)
-        accent_ink: rgb(0x7EC0FF),  // oklch(78.8% .113 248.33)
+        accent: rgb(0x3D9AFF),     // oklch(68%   .173 253.301)
+        accent_ink: rgb(0x7EC0FF), // oklch(78.8% .113 248.33)
         // The tints are the same color at 16%/14% alpha in the source; GPUI
         // composites them the same way CSS does.
         accent_tint: rgba(0x3D9AFF29),
 
-        green: rgb(0x3CBB72),       // oklch(70.5% .154 153.814)
+        green: rgb(0x3CBB72), // oklch(70.5% .154 153.814)
         green_tint: rgba(0x3CBB7224),
-        orange: rgb(0xF68F3C),      // oklch(74.6% .156 55.642)
+        orange: rgb(0xF68F3C), // oklch(74.6% .156 55.642)
         orange_tint: rgba(0xF68F3C24),
-        red: rgb(0xEE5C61),         // oklch(66.6% .18  21.433)
+        red: rgb(0xEE5C61), // oklch(66.6% .18  21.433)
         red_tint: rgba(0xEE5C6124),
 
-        tooltip_bg: rgb(0x111214),  // oklch(18.2% .004 264.459)
+        tooltip_bg: rgb(0x111214), // oklch(18.2% .004 264.459)
         tooltip_fg: rgb(0xF2F3F4),
     }
 }

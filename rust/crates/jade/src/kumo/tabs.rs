@@ -84,13 +84,11 @@ impl TabItem {
                 // `isSegmented && (isSm ? "rounded-sm px-2" : "rounded-md px-2.5")`,
                 // at the `my-0.5` height that leaves 2px of trough on every
                 // edge of the pill.
-                let e = el
-                    .h(size.tab_trigger_height())
-                    .px(if is_sm {
-                        scale::SPACE_2
-                    } else {
-                        scale::SPACE_2_5
-                    });
+                let e = el.h(size.tab_trigger_height()).px(if is_sm {
+                    scale::SPACE_2
+                } else {
+                    scale::SPACE_2_5
+                });
                 if self.selected {
                     // The sliding indicator: `bg-kumo-base shadow-sm ring
                     // ring-kumo-line`. GPUI has no shared layout animation, so
@@ -116,8 +114,7 @@ impl TabItem {
                         scale::SPACE_2_5
                     } else {
                         scale::SPACE_3
-                    })
-                    ;
+                    });
                 if self.selected {
                     e.font_weight(gpui::FontWeight::MEDIUM).child(
                         // `absolute bottom-0 h-0.5 bg-kumo-brand`

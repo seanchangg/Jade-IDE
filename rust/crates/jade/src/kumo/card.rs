@@ -21,7 +21,6 @@ impl Card {
     pub fn new(t: &KumoTokens) -> Div {
         div()
             .overflow_hidden()
-            
             .bg(t.base)
             .border_1()
             .border_color(t.line)
@@ -36,7 +35,6 @@ impl Card {
             .flex_col()
             .w_full()
             .overflow_hidden()
-            
             .bg(t.elevated)
             .text_size(scale::TEXT_BASE)
             .border_1()
@@ -56,7 +54,6 @@ impl CardPrimary {
             .flex_col()
             .gap(scale::SPACE_2)
             .overflow_hidden()
-            
             .bg(t.base)
             .p(scale::SPACE_4)
             .pr(scale::SPACE_3)
@@ -113,7 +110,6 @@ impl Surface {
         div()
             .bg(t.overlay)
             .text_color(t.text_default)
-            
             .border_1()
             .border_color(t.line)
             .shadow(super::shadow_md())

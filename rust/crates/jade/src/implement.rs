@@ -383,10 +383,7 @@ pub fn at_definition_scope(source: &str, offset: usize) -> bool {
         return false;
     };
     let offset = offset.min(source.len());
-    let Some(mut node) = tree
-        .root_node()
-        .descendant_for_byte_range(offset, offset)
-    else {
+    let Some(mut node) = tree.root_node().descendant_for_byte_range(offset, offset) else {
         return true;
     };
     loop {
@@ -410,7 +407,10 @@ pub fn at_definition_scope(source: &str, offset: usize) -> bool {
 /// qualify with them again.
 fn open_namespaces(source: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let words: Vec<&str> = source.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).filter(|w| !w.is_empty()).collect();
+    let words: Vec<&str> = source
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+        .filter(|w| !w.is_empty())
+        .collect();
     let mut i = 0;
     while i < words.len() {
         if words[i] == "namespace" {
@@ -557,9 +557,11 @@ pub fn replace_start_col(line: &str, ident_start_col: usize) -> usize {
     let Some(first) = first else {
         return ident_start_col;
     };
-    let typeish = before[first..]
-        .iter()
-        .all(|c| c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '*' | '&' | ':' | '<' | '>' | ','));
+    let typeish = before[first..].iter().all(|c| {
+        c.is_alphanumeric()
+            || c.is_whitespace()
+            || matches!(c, '_' | '*' | '&' | ':' | '<' | '>' | ',')
+    });
     if typeish {
         first
     } else {
@@ -618,7 +620,10 @@ mod tests {
         assert_eq!(fns[0].head, "int ");
         assert_eq!(fns[0].params, "int a, int b");
         assert_eq!(fns[0].arity, 2);
-        assert_eq!(stubs_for(h, ""), vec!["int add(int a, int b)", "void hello()"]);
+        assert_eq!(
+            stubs_for(h, ""),
+            vec!["int add(int a, int b)", "void hello()"]
+        );
     }
 
     #[test]
@@ -689,7 +694,9 @@ public:
         let h = "template <typename T>\nclass Box {\npublic:\n    T get() const;\n};\ntemplate <class U> U twice(U v);\n";
         let s = missing_stubs(&declarations(h), "");
         assert_eq!(s[0].label, "T Box<T>::get() const");
-        assert!(s[0].text.starts_with("template <typename T>\nT Box<T>::get() const {"));
+        assert!(s[0]
+            .text
+            .starts_with("template <typename T>\nT Box<T>::get() const {"));
         assert_eq!(s[1].label, "U twice(U v)");
         assert!(s[1].text.starts_with("template <class U>\nU twice(U v) {"));
     }
@@ -709,9 +716,8 @@ public:
     #[test]
     fn definition_scope_detection() {
         let src = "#include \"a.h\"\n\nint main() {\n    ad\n}\n\nad\nclass X {\n  ad\n};\nnamespace n {\nad\n}\n";
-        let at = |needle: &str, nth: usize| {
-            src.match_indices(needle).nth(nth).unwrap().0 + needle.len()
-        };
+        let at =
+            |needle: &str, nth: usize| src.match_indices(needle).nth(nth).unwrap().0 + needle.len();
         assert!(!at_definition_scope(src, at("    ad", 0)), "inside main");
         assert!(at_definition_scope(src, at("\nad", 0)), "file scope");
         assert!(!at_definition_scope(src, at("  ad", 1)), "class body");
@@ -744,9 +750,18 @@ public:
         std::fs::write(dir.join("src/a.h"), "").unwrap();
         std::fs::write(dir.join("include/b.h"), "").unwrap();
         let src = dir.join("src/main.cpp");
-        assert_eq!(resolve_include(&src, &dir, "a.h", true), Some(dir.join("src/a.h")));
-        assert_eq!(resolve_include(&src, &dir, "b.h", true), Some(dir.join("include/b.h")));
-        assert_eq!(resolve_include(&src, &dir, "b.h", false), Some(dir.join("include/b.h")));
+        assert_eq!(
+            resolve_include(&src, &dir, "a.h", true),
+            Some(dir.join("src/a.h"))
+        );
+        assert_eq!(
+            resolve_include(&src, &dir, "b.h", true),
+            Some(dir.join("include/b.h"))
+        );
+        assert_eq!(
+            resolve_include(&src, &dir, "b.h", false),
+            Some(dir.join("include/b.h"))
+        );
         assert_eq!(resolve_include(&src, &dir, "vector", false), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

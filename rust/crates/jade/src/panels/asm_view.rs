@@ -117,7 +117,11 @@ fn asm_list(n: usize, app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElem
             };
             for i in range {
                 let text = view.lines.get(i).cloned().unwrap_or_default();
-                let text = if text.is_empty() { " ".to_string() } else { text };
+                let text = if text.is_empty() {
+                    " ".to_string()
+                } else {
+                    text
+                };
                 let hot = view.asm_row_highlighted(i);
                 let mut row = div()
                     .id(("asm-row", i))
@@ -158,5 +162,10 @@ fn asm_list(n: usize, app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElem
     .line_height(px(ASM_LINE_H))
     .font_family(crate::fonts::mono_family());
 
-    div().flex().flex_1().size_full().child(list).into_any_element()
+    div()
+        .flex()
+        .flex_1()
+        .size_full()
+        .child(list)
+        .into_any_element()
 }

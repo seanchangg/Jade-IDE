@@ -50,10 +50,13 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> impl IntoElement {
         }
     }
 
-    div()
-        .flex()
-        .flex_col()
-        .child(div().id("file-tree-scroll").flex_1().overflow_y_scroll().child(list))
+    div().flex().flex_col().child(
+        div()
+            .id("file-tree-scroll")
+            .flex_1()
+            .overflow_y_scroll()
+            .child(list),
+    )
 }
 
 fn tree_row(
@@ -74,7 +77,11 @@ fn tree_row(
     // per file kind (see `kind_glyph`). The color inherits into the icon via
     // text_color.
     let (icon_name, glyph_color) = if row.is_dir {
-        let name = if row.expanded { "folder-open" } else { "folder" };
+        let name = if row.expanded {
+            "folder-open"
+        } else {
+            "folder"
+        };
         (name, theme.muted)
     } else {
         kind_glyph(row.kind, theme)
@@ -166,4 +173,3 @@ fn row_id(path: &std::path::Path) -> u64 {
     path.hash(&mut h);
     h.finish()
 }
-

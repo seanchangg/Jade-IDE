@@ -226,11 +226,7 @@ fn analyze_segments(lines: &[&str]) -> Vec<FlowSegment> {
                 }
                 if cur_depth <= 0 {
                     let name = cur_func.take().unwrap();
-                    let short = name
-                        .rsplit("::")
-                        .next()
-                        .unwrap_or(&name)
-                        .to_string();
+                    let short = name.rsplit("::").next().unwrap_or(&name).to_string();
                     let class_name = class_for_line(cur_start_line);
                     let def = FuncDef {
                         start_line: cur_start_line,
@@ -492,11 +488,13 @@ fn derive_glyphs(segments: &[FlowSegment]) -> HashMap<usize, FlowGlyph> {
             line_types.insert(seg.to_line, kind);
         }
         // The from-line: call → call glyph, else sequential (don't clobber).
-        line_types.entry(seg.from_line).or_insert(if seg.kind == SegKind::Call {
-            GlyphKind::Call
-        } else {
-            GlyphKind::Sequential
-        });
+        line_types
+            .entry(seg.from_line)
+            .or_insert(if seg.kind == SegKind::Call {
+                GlyphKind::Call
+            } else {
+                GlyphKind::Sequential
+            });
     }
 
     // Collect Cmd+Click navigation targets per line (priority order matches the
@@ -587,11 +585,7 @@ int main() {
         // main calls helper → one call + one return segment pair.
         assert_eq!(count(&a.segments, SegKind::Call), 1);
         assert_eq!(count(&a.segments, SegKind::Return), 1);
-        let call = a
-            .segments
-            .iter()
-            .find(|s| s.kind == SegKind::Call)
-            .unwrap();
+        let call = a.segments.iter().find(|s| s.kind == SegKind::Call).unwrap();
         assert_eq!(call.to_line, 1); // helper starts at line 1
         assert_eq!(call.from_line, 6); // called from line 6
         assert_eq!(call.label.as_deref(), Some("helper"));
@@ -622,7 +616,7 @@ void run() {
             .find(|s| s.kind == SegKind::LoopBack)
             .unwrap();
         assert_eq!(lb.to_line, 2); // back to the for-head
-        // The loop head carries a loop glyph.
+                                   // The loop head carries a loop glyph.
         assert_eq!(a.glyphs.get(&2).map(|g| g.kind), Some(GlyphKind::Loop));
     }
 

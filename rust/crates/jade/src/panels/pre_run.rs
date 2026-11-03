@@ -80,8 +80,11 @@ fn item_row(
             div()
                 .id(gpui::ElementId::Name(format!("prerun-stage-{name}").into()))
                 .px_1()
-                
-                .text_color(rgb(if is_staged { theme.periwinkle } else { theme.muted }))
+                .text_color(rgb(if is_staged {
+                    theme.periwinkle
+                } else {
+                    theme.muted
+                }))
                 .hover(|s| s.text_color(rgb(theme.periwinkle)))
                 .on_click(cx.listener(move |app, _e, _w, cx| {
                     cx.stop_propagation(); // don't also toggle the checkbox
@@ -185,7 +188,9 @@ fn bundles_card(
         let dissolve = gname.clone();
         col = col.child(
             div()
-                .id(gpui::ElementId::Name(format!("prerun-group-{gname}").into()))
+                .id(gpui::ElementId::Name(
+                    format!("prerun-group-{gname}").into(),
+                ))
                 .flex()
                 .flex_row()
                 .items_center()
@@ -218,7 +223,6 @@ fn bundles_card(
                             format!("prerun-group-del-{gname}").into(),
                         ))
                         .px_1()
-                        
                         .text_color(rgb(theme.muted))
                         .hover(|s| s.text_color(rgb(theme.red)))
                         .on_click(cx.listener(move |app, _e, _w, cx| {
@@ -242,7 +246,6 @@ fn bundles_card(
                 .mt(px(6.))
                 .px(px(8.))
                 .py(px(6.))
-                
                 .bg(rgb(theme.bg))
                 .text_xs()
                 // Title row: NEW BUNDLE ……… "7 timers"
@@ -252,15 +255,15 @@ fn bundles_card(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .child(
-                            div()
-                                .text_color(rgb(theme.periwinkle))
-                                .child("NEW BUNDLE"),
-                        )
+                        .child(div().text_color(rgb(theme.periwinkle)).child("NEW BUNDLE"))
                         .child(div().text_color(rgb(theme.muted)).child(format!(
                             "{} timer{}",
                             app.group_staging.len(),
-                            if app.group_staging.len() == 1 { "" } else { "s" }
+                            if app.group_staging.len() == 1 {
+                                ""
+                            } else {
+                                "s"
+                            }
                         ))),
                 )
                 // Name input, framed like a real field.
@@ -268,7 +271,6 @@ fn bundles_card(
                     div()
                         .px(px(6.))
                         .py(px(3.))
-                        
                         .bg(rgb(theme.panel))
                         .border_1()
                         .border_color(rgb(theme.border))
@@ -363,7 +365,6 @@ fn section(
                 .my(px(2.))
                 .px(px(6.))
                 .py(px(2.))
-                
                 .bg(rgb(theme.bg))
                 .border_1()
                 .border_color(rgb(theme.border))
@@ -396,7 +397,9 @@ fn section(
         );
     }
     for (name, enabled, seeded, detail) in items {
-        col = col.child(item_row(kind, &name, enabled, seeded, detail, None, theme, cx));
+        col = col.child(item_row(
+            kind, &name, enabled, seeded, detail, None, theme, cx,
+        ));
     }
     col.into_any_element()
 }
@@ -417,10 +420,11 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
         // Past the normal window with no telemetry flowing yet → the app is
         // still starting (e.g. Metal is cold-compiling a heavy pipeline).
         let label = match (app.discovery_warm_at, app.discovery_started) {
-            (None, Some(start))
-                if start.elapsed().as_secs() > crate::app::DISCOVERY_SECS =>
-            {
-                format!("scanning… app still starting ({}s)", start.elapsed().as_secs())
+            (None, Some(start)) if start.elapsed().as_secs() > crate::app::DISCOVERY_SECS => {
+                format!(
+                    "scanning… app still starting ({}s)",
+                    start.elapsed().as_secs()
+                )
             }
             _ => "scanning…".to_string(),
         };
@@ -536,12 +540,7 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
 
     // Panel + optional BUNDLES side card, laid out as a row so the card sits
     // next to the panel instead of pushing the lists down.
-    let mut cluster = div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap_2()
-        .child(panel);
+    let mut cluster = div().flex().flex_row().items_start().gap_2().child(panel);
     if let Some(card) = bundles_card(app, &theme, cx) {
         cluster = cluster.child(card);
     }

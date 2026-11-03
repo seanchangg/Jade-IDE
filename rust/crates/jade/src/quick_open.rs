@@ -73,7 +73,9 @@ fn hint_for(entry: &FileEntry, root: &Path) -> Option<String> {
         .strip_prefix(root)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| entry.path.to_string_lossy().into_owned());
-    let rel = rel.trim_start_matches(std::path::MAIN_SEPARATOR).to_string();
+    let rel = rel
+        .trim_start_matches(std::path::MAIN_SEPARATOR)
+        .to_string();
     if rel == entry.name || rel.is_empty() {
         None
     } else {
@@ -126,7 +128,13 @@ impl QuickOpenState {
     /// A printable char is appended only when `key_char` is a single printable
     /// character and no command/control/alt modifier is set (`printable`), so
     /// ⌘P bubbles past the overlay to the global toggle instead of typing "p".
-    pub fn on_key(&mut self, key: &str, key_char: Option<&str>, printable: bool, results: &[Match]) -> KeyAction {
+    pub fn on_key(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        printable: bool,
+        results: &[Match],
+    ) -> KeyAction {
         match key {
             "escape" => KeyAction::Close,
             "enter" => {
@@ -181,10 +189,22 @@ mod tests {
 
     fn entries() -> Vec<FileEntry> {
         vec![
-            FileEntry { name: "main.cpp".into(), path: "/ws/main.cpp".into() },
-            FileEntry { name: "Widget.cpp".into(), path: "/ws/src/Widget.cpp".into() },
-            FileEntry { name: "widget.h".into(), path: "/ws/src/widget.h".into() },
-            FileEntry { name: "notes.txt".into(), path: "/ws/docs/notes.txt".into() },
+            FileEntry {
+                name: "main.cpp".into(),
+                path: "/ws/main.cpp".into(),
+            },
+            FileEntry {
+                name: "Widget.cpp".into(),
+                path: "/ws/src/Widget.cpp".into(),
+            },
+            FileEntry {
+                name: "widget.h".into(),
+                path: "/ws/src/widget.h".into(),
+            },
+            FileEntry {
+                name: "notes.txt".into(),
+                path: "/ws/docs/notes.txt".into(),
+            },
         ]
     }
 

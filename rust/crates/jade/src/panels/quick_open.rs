@@ -85,7 +85,11 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
                     a.quick_open_open(path.clone());
                     cx.notify();
                 }))
-                .child(div().text_color(theme.kumo.text_default).child(m.name.clone()));
+                .child(
+                    div()
+                        .text_color(theme.kumo.text_default)
+                        .child(m.name.clone()),
+                );
             if is_sel {
                 row = row.bg(theme.kumo.tint);
             } else {

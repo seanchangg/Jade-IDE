@@ -19,6 +19,8 @@ mod asm;
 mod cmake;
 mod compile;
 mod dylib;
+// Embedded mode (docs/embedded-mode.md): the Arduino and ESP-IDF drivers.
+pub mod embedded;
 // Visualize (§4.15): the private Manim venv and the sandboxed render.
 pub mod manim;
 mod parse;

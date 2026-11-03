@@ -101,6 +101,9 @@ mod tests {
         let out = collect_exec_annotations(&executed, &prev);
         assert_eq!(out.get(&10).map(String::as_str), Some("\u{00d7}5"));
         assert_eq!(out.get(&11), None);
-        assert_eq!(out.get(&12).map(String::as_str), Some("\u{00d7}2.3M\u{2191}"));
+        assert_eq!(
+            out.get(&12).map(String::as_str),
+            Some("\u{00d7}2.3M\u{2191}")
+        );
     }
 }

@@ -21,8 +21,8 @@ use gpui::{div, prelude::*, px, Context, MouseButton};
 
 use crate::app::JadeApp;
 use crate::beautiful::{
-    self, chip, icon_button, pixel_loader, status_pill, stream, text, BeautifulTokens,
-    Card, LoaderPattern,
+    self, chip, icon_button, pixel_loader, status_pill, stream, text, BeautifulTokens, Card,
+    LoaderPattern,
 };
 use crate::explain::{ExplainCard, ExplainPhase};
 
@@ -222,17 +222,13 @@ fn elapsed_timer(t: &BeautifulTokens, elapsed_ms: u64) -> impl IntoElement {
 
 /// A failure, told as a sentence rather than a status code.
 fn failure_body(t: &BeautifulTokens, err: &jade_ai::ChatError) -> impl IntoElement {
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .child(
-            div()
-                .text_size(text::LG)
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(t.ink)
-                .child(err.headline()),
-        );
+    let mut col = div().flex().flex_col().gap(px(6.)).child(
+        div()
+            .text_size(text::LG)
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .text_color(t.ink)
+            .child(err.headline()),
+    );
     if let Some(detail) = err.detail() {
         col = col.child(
             div()
@@ -300,14 +296,12 @@ fn header(
                 },
             )),
         )
-        .child(
-            icon_button("explain-close", "x", t).on_click(cx.listener(
-                |app: &mut JadeApp, _e, _w, cx| {
-                    app.close_explain(cx);
-                    cx.notify();
-                },
-            )),
-        )
+        .child(icon_button("explain-close", "x", t).on_click(cx.listener(
+            |app: &mut JadeApp, _e, _w, cx| {
+                app.close_explain(cx);
+                cx.notify();
+            },
+        )))
 }
 
 /// A zero-size underlay that records the card's painted height.
@@ -356,8 +350,7 @@ pub fn render(
     let (_, view_h) = app.editor_size();
     let anchor_y = park_offscreen_anchor(anchor_y, view_h);
     let measured = app.explain_card_height();
-    let (left, top, max_h) =
-        clamp_card((anchor_x, anchor_y), CARD_W, app.editor_size(), measured);
+    let (left, top, max_h) = clamp_card((anchor_x, anchor_y), CARD_W, app.editor_size(), measured);
 
     let mut el = Card::new(&t)
         .id("explain-card")
@@ -369,7 +362,6 @@ pub fn render(
         .top(px(top))
         .w(px(CARD_W))
         .max_h(px(max_h))
-        
         // Clicks belong to the card, not to the buffer underneath it.
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -417,7 +409,10 @@ mod tests {
         let short = clamp_card(anchor, W, VIEW, Some(120.0)).1;
         let tall = clamp_card(anchor, W, VIEW, Some(400.0)).1;
         assert_eq!(short, 600.0, "a short card stays at the anchor");
-        assert!(tall < short, "a taller card must move up: {tall} vs {short}");
+        assert!(
+            tall < short,
+            "a taller card must move up: {tall} vs {short}"
+        );
         assert_eq!(tall, 800.0 - MARGIN - 400.0);
     }
 

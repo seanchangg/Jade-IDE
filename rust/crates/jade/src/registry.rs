@@ -311,13 +311,10 @@ impl TelemetryRegistry {
         if rows == 0 || cols == 0 {
             return false;
         }
-        let item = self
-            .items
-            .entry(key_of(kind, name))
-            .or_insert_with(|| {
-                self.order.push(key_of(kind, name));
-                RegistryItem::new(kind, name)
-            });
+        let item = self.items.entry(key_of(kind, name)).or_insert_with(|| {
+            self.order.push(key_of(kind, name));
+            RegistryItem::new(kind, name)
+        });
         if item.shape_rows == Some(rows) && item.shape_cols == Some(cols) {
             return false;
         }
@@ -454,7 +451,7 @@ mod tests {
                 "MetalMLP::MetalMLP #118",
                 "blocks.attn.QBuffer",
                 "blocks.attn.XBuffer",
-                "blocks.attn.XBuffer#2",  // natural: #2 before #10
+                "blocks.attn.XBuffer#2", // natural: #2 before #10
                 "blocks.attn.XBuffer#10",
                 "blocks.ln1.xBuffer",
                 "blocks.ln1.xBuffer#2",

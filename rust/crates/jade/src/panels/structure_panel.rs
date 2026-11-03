@@ -22,7 +22,11 @@ pub fn tab_switcher(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> 
     // a 2px brand rule under the active one, a hairline under the row.
     let t = &theme.kumo;
     let tab = |id: &'static str, label: &'static str, which: SidebarTab, active: bool| {
-        let ink = if active { t.text_default } else { t.text_subtle };
+        let ink = if active {
+            t.text_default
+        } else {
+            t.text_subtle
+        };
         let hover_ink = t.text_default;
         let mut cell = div()
             .id(id)

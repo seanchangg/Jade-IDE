@@ -173,8 +173,8 @@ impl RunStore {
             }
         }
         {
-            let mut ins = tx
-                .prepare("INSERT INTO timings (run_id, name, step, ms) VALUES (?1, ?2, ?3, ?4)")?;
+            let mut ins =
+                tx.prepare("INSERT INTO timings (run_id, name, step, ms) VALUES (?1, ?2, ?3, ?4)")?;
             for t in &data.timings {
                 ins.execute(params![run_id, t.name, t.step, t.ms])?;
             }
@@ -218,7 +218,9 @@ impl RunStore {
     pub fn load_run(&self, id: i64) -> rusqlite::Result<Option<RunData>> {
         let exists: bool = self
             .conn
-            .query_row("SELECT 1 FROM runs WHERE id = ?1", params![id], |_| Ok(true))
+            .query_row("SELECT 1 FROM runs WHERE id = ?1", params![id], |_| {
+                Ok(true)
+            })
             .unwrap_or(false);
         if !exists {
             return Ok(None);
@@ -232,7 +234,10 @@ impl RunStore {
         let mut rows = stmt.query(params![id])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get(0)?;
-            let p = ScalarPoint { step: row.get(1)?, value: row.get(2)? };
+            let p = ScalarPoint {
+                step: row.get(1)?,
+                value: row.get(2)?,
+            };
             let st = data.scalar_stats.entry(name.clone()).or_insert(Stats {
                 min: f64::INFINITY,
                 max: f64::NEG_INFINITY,
@@ -271,7 +276,8 @@ impl RunStore {
 
     /// Delete a stored run (series rows cascade).
     pub fn delete_run(&self, id: i64) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM runs WHERE id = ?1", params![id])?;
+        self.conn
+            .execute("DELETE FROM runs WHERE id = ?1", params![id])?;
         Ok(())
     }
 }
@@ -422,7 +428,11 @@ mod tests {
         // Cascade removed the series rows too.
         let n: i64 = store
             .conn
-            .query_row("SELECT COUNT(*) FROM scalars WHERE run_id = ?1", params![a], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM scalars WHERE run_id = ?1",
+                params![a],
+                |r| r.get(0),
+            )
             .unwrap();
         assert_eq!(n, 0);
     }

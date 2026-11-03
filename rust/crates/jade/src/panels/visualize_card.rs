@@ -24,8 +24,8 @@ use gpui::{div, prelude::*, px, Context, MouseButton};
 
 use crate::app::JadeApp;
 use crate::beautiful::{
-    self, chip, icon_button, pixel_loader, status_pill, stream, text, BeautifulTokens,
-    Card, LoaderPattern,
+    self, chip, icon_button, pixel_loader, status_pill, stream, text, BeautifulTokens, Card,
+    LoaderPattern,
 };
 use crate::video::Transport;
 use crate::visualize::{format_time, VisualizeCard, VisualizeError, VisualizePhase};
@@ -138,9 +138,7 @@ pub fn body(
             col = col.child(transport_footer(app, t, cx));
         } else if let Some(tr) = app.visualize_transport() {
             // The pop-out shows the times without the controls.
-            col = col.child(
-                Card::footer(t).w_full().child(time_label(t, &tr)),
-            );
+            col = col.child(Card::footer(t).w_full().child(time_label(t, &tr)));
         }
     } else if let Some(cx) = cx {
         // Consent buttons / retry live in the footer band too.
@@ -148,16 +146,14 @@ pub fn body(
             VisualizePhase::Consent => col = col.child(consent_footer(t, cx)),
             VisualizePhase::Failed(e) if card.can_retry() => {
                 let _ = e;
-                col = col.child(
-                    Card::footer(t).w_full().child(
-                        icon_button("visualize-retry", "rotate-ccw", t).on_click(cx.listener(
-                            |app: &mut JadeApp, _e, _w, cx| {
-                                app.visualize_retry(cx);
-                                cx.notify();
-                            },
-                        )),
-                    ),
-                );
+                col = col.child(Card::footer(t).w_full().child(
+                    icon_button("visualize-retry", "rotate-ccw", t).on_click(cx.listener(
+                        |app: &mut JadeApp, _e, _w, cx| {
+                            app.visualize_retry(cx);
+                            cx.notify();
+                        },
+                    )),
+                ));
             }
             _ => {}
         }
@@ -168,7 +164,11 @@ pub fn body(
 
 /// The playing (or paused) clip. Falls back to a text line when playback
 /// degraded or the platform has no decoder.
-fn ready_area(app: &JadeApp, area: gpui::Stateful<gpui::Div>, t: &BeautifulTokens) -> gpui::Stateful<gpui::Div> {
+fn ready_area(
+    app: &JadeApp,
+    area: gpui::Stateful<gpui::Div>,
+    t: &BeautifulTokens,
+) -> gpui::Stateful<gpui::Div> {
     if let Some(reason) = app.visualize_player.as_ref().and_then(|p| p.degraded()) {
         return area.child(
             div()
@@ -226,8 +226,14 @@ fn transport_footer(
     let bw = app.visualize_scrub_bounds[1].clone();
     let probe = gpui::canvas(
         move |bounds, _window, _cx| {
-            bx.store(f32::from(bounds.origin.x).to_bits(), std::sync::atomic::Ordering::Relaxed);
-            bw.store(f32::from(bounds.size.width).to_bits(), std::sync::atomic::Ordering::Relaxed);
+            bx.store(
+                f32::from(bounds.origin.x).to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            bw.store(
+                f32::from(bounds.size.width).to_bits(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         },
         |_, _, _, _| {},
     )
@@ -250,15 +256,8 @@ fn transport_footer(
             div()
                 .w_full()
                 .h(px(4.))
-                
                 .bg(t.field)
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative(frac))
-                        
-                        .bg(t.accent),
-                ),
+                .child(div().h_full().w(gpui::relative(frac)).bg(t.accent)),
         )
         .on_mouse_down(
             MouseButton::Left,
@@ -359,7 +358,6 @@ fn consent_footer(t: &BeautifulTokens, cx: &mut Context<JadeApp>) -> impl IntoEl
         .items_center()
         .h(px(26.))
         .px(px(10.))
-        
         .bg(t.accent_tint)
         .text_size(text::BODY)
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -376,7 +374,6 @@ fn consent_footer(t: &BeautifulTokens, cx: &mut Context<JadeApp>) -> impl IntoEl
         .items_center()
         .h(px(26.))
         .px(px(10.))
-        
         .text_size(text::BODY)
         .text_color(t.ink_3)
         .cursor_pointer()
@@ -386,7 +383,11 @@ fn consent_footer(t: &BeautifulTokens, cx: &mut Context<JadeApp>) -> impl IntoEl
             app.close_visualize(cx);
             cx.notify();
         }));
-    Card::footer(t).w_full().gap(px(8.)).child(accept).child(decline)
+    Card::footer(t)
+        .w_full()
+        .gap(px(8.))
+        .child(accept)
+        .child(decline)
 }
 
 /// A failure, told as a sentence rather than a status code.
@@ -509,14 +510,12 @@ fn header(
                 },
             )),
         )
-        .child(
-            icon_button("visualize-close", "x", t).on_click(cx.listener(
-                |app: &mut JadeApp, _e, _w, cx| {
-                    app.close_visualize(cx);
-                    cx.notify();
-                },
-            )),
-        )
+        .child(icon_button("visualize-close", "x", t).on_click(cx.listener(
+            |app: &mut JadeApp, _e, _w, cx| {
+                app.close_visualize(cx);
+                cx.notify();
+            },
+        )))
 }
 
 /// A zero-size underlay that records the card's painted height.
@@ -572,7 +571,6 @@ pub fn render(
         .top(px(top))
         .w(px(CARD_W))
         .max_h(px(max_h))
-        
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(height_probe(app.visualize_card_h.clone()))

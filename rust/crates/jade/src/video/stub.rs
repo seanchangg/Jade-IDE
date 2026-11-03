@@ -13,7 +13,11 @@ pub struct Player {
 impl Player {
     pub fn open(_path: &Path) -> Result<Player, String> {
         Ok(Player {
-            transport: Transport { playing: false, duration: 0.0, position: 0.0 },
+            transport: Transport {
+                playing: false,
+                duration: 0.0,
+                position: 0.0,
+            },
         })
     }
 

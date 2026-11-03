@@ -141,8 +141,7 @@ impl OrbitCamera {
             + self.d_pan[1] * self.d_pan[1]
             + self.d_pan[2] * self.d_pan[2])
             .sqrt();
-        let moving =
-            self.d_yaw.abs() + self.d_pitch.abs() > 1e-4 || pan_mag > self.dist * 1e-4;
+        let moving = self.d_yaw.abs() + self.d_pitch.abs() > 1e-4 || pan_mag > self.dist * 1e-4;
         if !moving {
             self.d_yaw = 0.0;
             self.d_pitch = 0.0;
@@ -200,7 +199,7 @@ mod tests {
         let y0 = c.yaw;
         assert!(c.update()); // still moving
         assert_ne!(c.yaw, y0); // yaw advanced
-        // A finite number of frames returns it to rest.
+                               // A finite number of frames returns it to rest.
         let mut frames = 1;
         while c.update() {
             frames += 1;
@@ -221,7 +220,10 @@ mod tests {
         approx(e[0], 0.55 * d);
         approx(e[1], 0.7 * d);
         approx(e[2], 0.85 * d);
-        approx(c.dist, d * (0.55f32 * 0.55 + 0.7 * 0.7 + 0.85 * 0.85).sqrt());
+        approx(
+            c.dist,
+            d * (0.55f32 * 0.55 + 0.7 * 0.7 + 0.85 * 0.85).sqrt(),
+        );
         assert_eq!(c.target, [0.0, 0.0, 0.0]);
         // Small matrices floor at max(.,4).
         c.frame(1, 1);

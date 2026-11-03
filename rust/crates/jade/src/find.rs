@@ -358,7 +358,7 @@ mod tests {
         s.query = "x".into();
         s.recompute("x.x.x");
         s.current = Some(2); // byte 4
-        // Same text: the match at byte 4 stays selected.
+                             // Same text: the match at byte 4 stays selected.
         s.recompute("x.x.x");
         assert_eq!(s.current, Some(2));
     }

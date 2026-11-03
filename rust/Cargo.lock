@@ -2948,6 +2948,7 @@ dependencies = [
 name = "jade-build"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "jade-telemetry",
  "libc",
  "regex",

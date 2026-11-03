@@ -182,10 +182,8 @@ fn evict_timings(timings: &mut Vec<TimingPoint>) {
 
     // Per-name cap: the classic 500, shrunk when many distinct names would
     // otherwise exceed the low-water total.
-    let names: std::collections::HashSet<&str> =
-        timings.iter().map(|t| t.name.as_str()).collect();
-    let per_name = (LOW_WATER / names.len().max(1))
-        .clamp(1, MAX_TIMINGS_PER_NAME);
+    let names: std::collections::HashSet<&str> = timings.iter().map(|t| t.name.as_str()).collect();
+    let per_name = (LOW_WATER / names.len().max(1)).clamp(1, MAX_TIMINGS_PER_NAME);
 
     let mut counts: HashMap<&str, usize> = HashMap::new();
     let mut keep = vec![true; timings.len()];
@@ -294,8 +292,18 @@ mod tests {
         for i in 0..3000 {
             d.push_timing("slow", 2.0, i); // crosses 5000 at the 2001st slow
         }
-        let fast = d.current.timings.iter().filter(|t| t.name == "fast").count();
-        let slow = d.current.timings.iter().filter(|t| t.name == "slow").count();
+        let fast = d
+            .current
+            .timings
+            .iter()
+            .filter(|t| t.name == "fast")
+            .count();
+        let slow = d
+            .current
+            .timings
+            .iter()
+            .filter(|t| t.name == "slow")
+            .count();
         // "fast" was trimmed to exactly its last 500 (not wiped), proving the
         // per-name floor; "slow" keeps 500 kept at eviction + the 999 pushed
         // afterward (no further eviction until 5000 is crossed again).

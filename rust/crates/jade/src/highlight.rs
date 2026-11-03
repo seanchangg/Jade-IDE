@@ -258,8 +258,8 @@ pub enum Grammar {
 pub fn grammar_for(path: &Path) -> Option<Grammar> {
     match ext_lower(path).as_deref() {
         Some(
-            "cpp" | "cc" | "cxx" | "c++" | "c" | "h" | "hpp" | "hxx" | "hh" | "inl"
-            | "metal" | "cu" | "cuh" | "mm" | "m",
+            "cpp" | "cc" | "cxx" | "c++" | "c" | "h" | "hpp" | "hxx" | "hh" | "inl" | "metal"
+            | "cu" | "cuh" | "mm" | "m" | "ino",
         ) => Some(Grammar::Cpp),
         Some("v" | "sv" | "svh" | "vh") => Some(Grammar::Verilog),
         _ => None,
@@ -277,8 +277,7 @@ pub fn indent_lang_for(path: &Path) -> jade_buffer::IndentLang {
         None => match ext_lower(path).as_deref() {
             Some("py") => IndentLang::Python,
             Some(
-                "rs" | "js" | "jsx" | "ts" | "tsx" | "java" | "cs" | "go" | "json" | "swift"
-                | "kt",
+                "rs" | "js" | "jsx" | "ts" | "tsx" | "java" | "cs" | "go" | "json" | "swift" | "kt",
             ) => IndentLang::CFamily,
             _ => IndentLang::None,
         },
@@ -608,7 +607,13 @@ mod tests {
         // Each span end must be <= its line length.
         for (i, line) in text.lines().enumerate() {
             for s in &spans[i] {
-                assert!(s.end <= line.len(), "span {:?} exceeds line {} len {}", s, i, line.len());
+                assert!(
+                    s.end <= line.len(),
+                    "span {:?} exceeds line {} len {}",
+                    s,
+                    i,
+                    line.len()
+                );
                 assert!(s.start < s.end);
             }
         }

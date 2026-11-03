@@ -42,8 +42,22 @@ pub(crate) struct Label {
 
 impl Series {
     /// A series for another panel's chart (the trace popup).
-    pub(crate) fn new(color: Rgba, width: f32, fill: bool, values: Vec<f32>, min: f32, max: f32) -> Self {
-        Self { color, width, fill, values, min, max }
+    pub(crate) fn new(
+        color: Rgba,
+        width: f32,
+        fill: bool,
+        values: Vec<f32>,
+        min: f32,
+        max: f32,
+    ) -> Self {
+        Self {
+            color,
+            width,
+            fill,
+            values,
+            min,
+            max,
+        }
     }
 }
 
@@ -144,6 +158,7 @@ fn training_header(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> i
         .child(
             div()
                 .id("wg3d-open")
+                .debug_selector(|| "wg3d-open".into())
                 .h(px(20.))
                 .px_2()
                 .flex()
@@ -152,7 +167,11 @@ fn training_header(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> i
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .border_1()
                 .border_color(theme.kumo.line)
-                .text_color(rgb(if has_buffers { theme.accent } else { theme.muted }))
+                .text_color(rgb(if has_buffers {
+                    theme.accent
+                } else {
+                    theme.muted
+                }))
                 .hover(|s| s.bg(theme.kumo.tint))
                 .cursor_pointer()
                 .on_click(cx.listener(|app, _e, _w, cx| {
@@ -257,7 +276,6 @@ fn runs_section(
             .items_center()
             .gap_1()
             .px_1()
-            
             .text_xs()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(theme.bg)))
@@ -265,7 +283,14 @@ fn runs_section(
                 app.toggle_run_overlay(id);
                 cx.notify();
             }))
-            .child(div().w(px(7.)).h(px(7.)).rounded_full().flex_none().bg(chip))
+            .child(
+                div()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .rounded_full()
+                    .flex_none()
+                    .bg(chip),
+            )
             .child(div().text_color(rgb(id_color)).child(format!("#{id}")))
             .child(
                 div()
@@ -275,7 +300,11 @@ fn runs_section(
                     .child(run_title(meta)),
             );
         if let Some(ms) = meta.duration_ms {
-            row = row.child(div().text_color(rgb(theme.muted)).child(fmt_duration_ms(ms)));
+            row = row.child(
+                div()
+                    .text_color(rgb(theme.muted))
+                    .child(fmt_duration_ms(ms)),
+            );
         }
         row = row
             .child(
@@ -287,7 +316,6 @@ fn runs_section(
                 div()
                     .id(("run-del", id as u64))
                     .px_1()
-                    
                     .text_color(rgb(theme.muted))
                     .hover(|s| s.text_color(rgb(theme.red)))
                     .on_click(cx.listener(move |app, _e, _w, cx| {
@@ -559,11 +587,14 @@ pub(crate) fn loss_data(app: &JadeApp) -> (Vec<Series>, Vec<Label>) {
     names.sort();
 
     // Per-name range across every source that will plot (≥2 points).
-    let mut range: std::collections::HashMap<&str, (f64, f64)> =
-        std::collections::HashMap::new();
+    let mut range: std::collections::HashMap<&str, (f64, f64)> = std::collections::HashMap::new();
     {
         let mut fold = |name: &str, data: &crate::training::RunData| {
-            let plotted = data.scalars.get(name).map(|v| v.len() >= 2).unwrap_or(false);
+            let plotted = data
+                .scalars
+                .get(name)
+                .map(|v| v.len() >= 2)
+                .unwrap_or(false);
             if !plotted {
                 return;
             }
@@ -590,8 +621,12 @@ pub(crate) fn loss_data(app: &JadeApp) -> (Vec<Series>, Vec<Label>) {
     for (oi, (id, data)) in app.run_overlays.iter().enumerate() {
         let ocolor = overlay_color(&app.theme, oi);
         for name in &names {
-            let Some(v) = data.scalars.get(name) else { continue };
-            let Some(&(min, max)) = range.get(name.as_str()) else { continue };
+            let Some(v) = data.scalars.get(name) else {
+                continue;
+            };
+            let Some(&(min, max)) = range.get(name.as_str()) else {
+                continue;
+            };
             if v.len() < 2 {
                 continue;
             }
@@ -610,7 +645,10 @@ pub(crate) fn loss_data(app: &JadeApp) -> (Vec<Series>, Vec<Label>) {
             .find(|r| r.id == *id)
             .map(run_title)
             .unwrap_or_default();
-        labels.push(Label { text: format!("#{id} {title}"), color: ocolor });
+        labels.push(Label {
+            text: format!("#{id} {title}"),
+            color: ocolor,
+        });
     }
 
     let mut ci = 0usize;
@@ -868,18 +906,25 @@ fn kernel_charts(
         return None;
     }
 
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .child(section_label_row("Kernel time (ms)", MetricSection::Kernels, theme, cx));
+    let mut col = div().flex().flex_col().gap_1().child(section_label_row(
+        "Kernel time (ms)",
+        MetricSection::Kernels,
+        theme,
+        cx,
+    ));
     for k in charts {
         let sel = k.name.clone();
         col = col.child(
             div()
                 .w_full()
                 .debug_selector(move || format!("kernel-chart-{sel}"))
-                .child(chart_box(theme, vec![k.series], vec![k.label], grid, KERNEL_CHART_H)),
+                .child(chart_box(
+                    theme,
+                    vec![k.series],
+                    vec![k.label],
+                    grid,
+                    KERNEL_CHART_H,
+                )),
         );
     }
     Some(col.into_any_element())
@@ -910,8 +955,13 @@ pub(crate) fn timing_rows(app: &JadeApp) -> Vec<TimingRow> {
         e.0 += t.ms;
         e.1 += 1;
     }
-    let mut rows: Vec<(String, f64, u32)> =
-        order.into_iter().map(|n| { let (t, c) = agg[&n]; (n, t, c) }).collect();
+    let mut rows: Vec<(String, f64, u32)> = order
+        .into_iter()
+        .map(|n| {
+            let (t, c) = agg[&n];
+            (n, t, c)
+        })
+        .collect();
     rows.sort_by(|a, b| b.1.total_cmp(&a.1));
     let max_total = rows.first().map(|r| r.1).unwrap_or(1.0).max(1.0);
 
@@ -947,24 +997,14 @@ fn timing_breakdown(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> 
                         .child(row.name),
                 )
                 .child(
-                    div()
-                        .w(px(TRACK_W))
-                        .h(px(6.))
-                        
-                        .bg(rgb(theme.panel))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(px(TRACK_W * row.frac))
-                                
-                                .bg(rgb(theme.accent)),
-                        ),
+                    div().w(px(TRACK_W)).h(px(6.)).bg(rgb(theme.panel)).child(
+                        div()
+                            .h_full()
+                            .w(px(TRACK_W * row.frac))
+                            .bg(rgb(theme.accent)),
+                    ),
                 )
-                .child(
-                    div()
-                        .text_color(rgb(theme.muted))
-                        .child(row.avg),
-                ),
+                .child(div().text_color(rgb(theme.muted)).child(row.avg)),
         );
     }
 
@@ -972,7 +1012,12 @@ fn timing_breakdown(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> 
         .flex()
         .flex_col()
         .gap_1()
-        .child(section_label_row("Timing", MetricSection::Timing, theme, cx))
+        .child(section_label_row(
+            "Timing",
+            MetricSection::Timing,
+            theme,
+            cx,
+        ))
         .child(list)
 }
 
@@ -1083,7 +1128,6 @@ fn tensor_previews(
                     div()
                         .w_full()
                         .h(px(box_h))
-                        
                         .bg(rgb(theme.bg))
                         .overflow_hidden()
                         .child(
@@ -1102,7 +1146,12 @@ fn tensor_previews(
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(section_label_row("Tensors", MetricSection::Tensors, theme, cx))
+                .child(section_label_row(
+                    "Tensors",
+                    MetricSection::Tensors,
+                    theme,
+                    cx,
+                ))
                 .child(previews),
         )
     } else {

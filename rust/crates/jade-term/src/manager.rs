@@ -305,7 +305,7 @@ impl TermManager {
     /// the caller degrades gracefully (`pty-manager.ts:22`, `:96`).
     pub fn create(&self, cwd: &Path) -> Result<TermId, TermError> {
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
-        self.spawn(cwd, Shell::new(shell, Vec::new()))
+        self.spawn(cwd, Shell::new(shell, Vec::new()), &[], false)
     }
 
     /// Spawn with an explicit shell program (production uses [`create`], which
@@ -314,10 +314,43 @@ impl TermManager {
     ///
     /// [`create`]: Self::create
     pub fn create_with_shell(&self, cwd: &Path, shell: &Path) -> Result<TermId, TermError> {
-        self.spawn(cwd, Shell::new(shell.to_string_lossy().into_owned(), Vec::new()))
+        self.spawn(cwd, Shell::new(shell.to_string_lossy().into_owned(), Vec::new()), &[], false)
     }
 
-    fn spawn(&self, cwd: &Path, shell: Shell) -> Result<TermId, TermError> {
+    /// Run one program in a PTY instead of a shell, and return its id.
+    ///
+    /// The app uses this for a serial monitor (`arduino-cli monitor ...`,
+    /// `idf.py ... monitor`) and for `idf.py menuconfig`, which need a real
+    /// PTY (`docs/embedded-mode.md` §3.7). `program` is a path or a name that
+    /// the child finds on `$PATH`. `env` adds to the inherited environment and
+    /// `TERM`/`COLORTERM`; a key in `env` replaces the same key there.
+    ///
+    /// The instance reads the last PTY output after the program exits, so a
+    /// short program (or a monitor that fails at once) keeps its final lines on
+    /// screen. The instance stays until [`destroy`]; its snapshot stays valid.
+    ///
+    /// [`destroy`]: Self::destroy
+    pub fn create_with_command(
+        &self,
+        cwd: &Path,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+    ) -> Result<TermId, TermError> {
+        self.spawn(cwd, Shell::new(program.to_string(), args.to_vec()), env, true)
+    }
+
+    /// Allocate a PTY, start `shell` in `cwd`, and register the instance.
+    ///
+    /// `extra_env` goes on top of `TERM`/`COLORTERM`. `drain_on_exit` makes the
+    /// event loop read the remaining PTY output after the child exits.
+    fn spawn(
+        &self,
+        cwd: &Path,
+        shell: Shell,
+        extra_env: &[(String, String)],
+        drain_on_exit: bool,
+    ) -> Result<TermId, TermError> {
         let mut inner = self.inner.lock().unwrap();
         let id = inner.next_id;
         let scrollback = inner.scrollback;
@@ -326,13 +359,16 @@ impl TermManager {
         let mut env = std::collections::HashMap::new();
         env.insert("TERM".to_string(), "xterm-256color".to_string());
         env.insert("COLORTERM".to_string(), "truecolor".to_string());
+        for (key, value) in extra_env {
+            env.insert(key.clone(), value.clone());
+        }
 
         // NB: on Windows `PtyOptions` also has `escape_args`; this crate is the
         // Unix (macOS) PTY engine, so all fields are specified explicitly.
         let options = PtyOptions {
             shell: Some(shell),
             working_directory: Some(cwd.to_path_buf()),
-            drain_on_exit: false,
+            drain_on_exit,
             env,
         };
 
@@ -365,8 +401,8 @@ impl TermManager {
         let term = Arc::new(FairMutex::new(term));
 
         // The event loop reads the PTY, drives the parser into `term`, and
-        // notifies `proxy`. `drain_on_exit=false`, `ref_test=false`.
-        let event_loop = EventLoop::new(Arc::clone(&term), proxy, pty, false, false)
+        // notifies `proxy`. `drain_on_exit` as given, `ref_test=false`.
+        let event_loop = EventLoop::new(Arc::clone(&term), proxy, pty, drain_on_exit, false)
             .map_err(TermError::PtyUnavailable)?;
         let sender = event_loop.channel();
         // Fill the answerback channel before the reader thread starts, so no
@@ -571,6 +607,7 @@ fn convert_cell(cell: &AlacCell) -> Cell {
         italic: cell.flags.intersects(Flags::ITALIC),
         underline: cell.flags.intersects(Flags::ALL_UNDERLINES),
         inverse: cell.flags.contains(Flags::INVERSE),
+        wrap: cell.flags.contains(Flags::WRAPLINE),
     };
     Cell { ch: cell.c, fg: cell.fg.into(), bg: cell.bg.into(), flags }
 }

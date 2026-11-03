@@ -27,10 +27,10 @@ use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::CFString;
 use core_video::metal_texture::CVMetalTextureGetTexture;
 use core_video::metal_texture_cache::CVMetalTextureCache;
-use metal::foreign_types::ForeignTypeRef;
 use core_video::pixel_buffer::{
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, CVPixelBuffer, CVPixelBufferKeys,
 };
+use metal::foreign_types::ForeignTypeRef;
 use metal::{
     CompileOptions, DepthStencilDescriptor, Device, MTLClearColor, MTLCompareFunction,
     MTLIndexType, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLResourceOptions,
@@ -44,7 +44,11 @@ use super::grid::BarGrid;
 /// Backdrop clear color — the overlay's near-opaque `#111214` (render.rs).
 /// The scene clear — the jade-dark canvas (#1E1F22), so the GPU frame and
 /// the GPUI backdrop around it are one surface.
-const CLEAR: (f64, f64, f64) = (0x1E as f64 / 255.0, 0x1F as f64 / 255.0, 0x22 as f64 / 255.0);
+const CLEAR: (f64, f64, f64) = (
+    0x1E as f64 / 255.0,
+    0x1F as f64 / 255.0,
+    0x22 as f64 / 255.0,
+);
 
 /// How many pixel buffers rotate (gpui may sample frame N while N+1 renders).
 const POOL: usize = 3;
@@ -173,12 +177,30 @@ fn box_geometry() -> ([f32; 24 * 6], [u16; 36]) {
     const X: f32 = 0.45;
     const Z: f32 = 0.45;
     let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
-        ([0., 1., 0.], [[-X, 1., -Z], [-X, 1., Z], [X, 1., Z], [X, 1., -Z]]),
-        ([0., -1., 0.], [[-X, 0., -Z], [X, 0., -Z], [X, 0., Z], [-X, 0., Z]]),
-        ([1., 0., 0.], [[X, 0., -Z], [X, 1., -Z], [X, 1., Z], [X, 0., Z]]),
-        ([-1., 0., 0.], [[-X, 0., -Z], [-X, 0., Z], [-X, 1., Z], [-X, 1., -Z]]),
-        ([0., 0., 1.], [[-X, 0., Z], [X, 0., Z], [X, 1., Z], [-X, 1., Z]]),
-        ([0., 0., -1.], [[-X, 0., -Z], [-X, 1., -Z], [X, 1., -Z], [X, 0., -Z]]),
+        (
+            [0., 1., 0.],
+            [[-X, 1., -Z], [-X, 1., Z], [X, 1., Z], [X, 1., -Z]],
+        ),
+        (
+            [0., -1., 0.],
+            [[-X, 0., -Z], [X, 0., -Z], [X, 0., Z], [-X, 0., Z]],
+        ),
+        (
+            [1., 0., 0.],
+            [[X, 0., -Z], [X, 1., -Z], [X, 1., Z], [X, 0., Z]],
+        ),
+        (
+            [-1., 0., 0.],
+            [[-X, 0., -Z], [-X, 0., Z], [-X, 1., Z], [-X, 1., -Z]],
+        ),
+        (
+            [0., 0., 1.],
+            [[-X, 0., Z], [X, 0., Z], [X, 1., Z], [-X, 1., Z]],
+        ),
+        (
+            [0., 0., -1.],
+            [[-X, 0., -Z], [-X, 1., -Z], [X, 1., -Z], [X, 0., -Z]],
+        ),
     ];
     let mut verts = [0.0f32; 24 * 6];
     let mut indices = [0u16; 36];
@@ -206,8 +228,16 @@ fn line_geometry(rows: u32, cols: u32) -> (Vec<f32>, usize) {
     let sx = cols as f32 / size as f32;
     let sz = rows as f32 / size as f32;
     let half = size as f32 / 2.0;
-    const CENTER: [f32; 3] = [0x44 as f32 / 255.0, 0x44 as f32 / 255.0, 0x55 as f32 / 255.0];
-    const LINE: [f32; 3] = [0x2a as f32 / 255.0, 0x2a as f32 / 255.0, 0x34 as f32 / 255.0];
+    const CENTER: [f32; 3] = [
+        0x44 as f32 / 255.0,
+        0x44 as f32 / 255.0,
+        0x55 as f32 / 255.0,
+    ];
+    const LINE: [f32; 3] = [
+        0x2a as f32 / 255.0,
+        0x2a as f32 / 255.0,
+        0x34 as f32 / 255.0,
+    ];
     let mut v: Vec<f32> = Vec::with_capacity((size + 1) * 4 * 6 + 12);
     let mut push = |x: f32, y: f32, z: f32, c: &[f32; 3]| {
         v.extend_from_slice(&[x, y, z, c[0], c[1], c[2]]);
@@ -225,7 +255,11 @@ fn line_geometry(rows: u32, cols: u32) -> (Vec<f32>, usize) {
     let margin = (rows.max(cols) as f32 * 0.07).max(2.5);
     let ax = -(cols as f32) / 2.0 - margin;
     let az = -(rows as f32) / 2.0 - margin;
-    const AXIS: [f32; 3] = [0x66 as f32 / 255.0, 0x6a as f32 / 255.0, 0x7a as f32 / 255.0];
+    const AXIS: [f32; 3] = [
+        0x66 as f32 / 255.0,
+        0x6a as f32 / 255.0,
+        0x7a as f32 / 255.0,
+    ];
     push(ax, -HEIGHT_SCALE, az, &AXIS);
     push(ax, HEIGHT_SCALE, az, &AXIS);
     (v, grid_count)
@@ -271,7 +305,12 @@ impl MetalWg3d {
             .map_err(|e| eprintln!("[jade] wg3d metal shader compile failed: {e}"))
             .ok()?;
 
-        let pso = |vs: &str, fs: &str, samples: u64, color: MTLPixelFormat, depth: bool, blend: bool| {
+        let pso = |vs: &str,
+                   fs: &str,
+                   samples: u64,
+                   color: MTLPixelFormat,
+                   depth: bool,
+                   blend: bool| {
             let desc = RenderPipelineDescriptor::new();
             let vf = library.get_function(vs, None).ok()?;
             let ff = library.get_function(fs, None).ok()?;
@@ -292,10 +331,38 @@ impl MetalWg3d {
             }
             device.new_render_pipeline_state(&desc).ok()
         };
-        let bars_pso = pso("bars_vs", "bars_fs", 4, MTLPixelFormat::BGRA8Unorm, true, false)?;
-        let lines_pso = pso("lines_vs", "lines_fs", 4, MTLPixelFormat::BGRA8Unorm, true, true)?;
-        let luma_pso = pso("fsq_vs", "luma_fs", 1, MTLPixelFormat::R8Unorm, false, false)?;
-        let chroma_pso = pso("fsq_vs", "chroma_fs", 1, MTLPixelFormat::RG8Unorm, false, false)?;
+        let bars_pso = pso(
+            "bars_vs",
+            "bars_fs",
+            4,
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+            false,
+        )?;
+        let lines_pso = pso(
+            "lines_vs",
+            "lines_fs",
+            4,
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+            true,
+        )?;
+        let luma_pso = pso(
+            "fsq_vs",
+            "luma_fs",
+            1,
+            MTLPixelFormat::R8Unorm,
+            false,
+            false,
+        )?;
+        let chroma_pso = pso(
+            "fsq_vs",
+            "chroma_fs",
+            1,
+            MTLPixelFormat::RG8Unorm,
+            false,
+            false,
+        )?;
 
         let ds = DepthStencilDescriptor::new();
         ds.set_depth_compare_function(MTLCompareFunction::Less);
@@ -409,8 +476,16 @@ impl MetalWg3d {
             d.set_storage_mode(MTLStorageMode::Private);
             self.device.new_texture(&d)
         };
-        self.msaa_tex = Some(tex(MTLPixelFormat::BGRA8Unorm, 4, MTLTextureUsage::RenderTarget));
-        self.depth_tex = Some(tex(MTLPixelFormat::Depth32Float, 4, MTLTextureUsage::RenderTarget));
+        self.msaa_tex = Some(tex(
+            MTLPixelFormat::BGRA8Unorm,
+            4,
+            MTLTextureUsage::RenderTarget,
+        ));
+        self.depth_tex = Some(tex(
+            MTLPixelFormat::Depth32Float,
+            4,
+            MTLTextureUsage::RenderTarget,
+        ));
         self.resolve_tex = Some(tex(
             MTLPixelFormat::BGRA8Unorm,
             1,
@@ -648,6 +723,9 @@ mod tests {
         pb.unlock_base_address(kCVPixelBufferLock_ReadOnly);
         // Backdrop #111214 has luma ~18; bars (white→red/blue) reach far higher.
         assert!(max > 100, "expected bright bar pixels, max luma {max}");
-        assert!(min > 0 && min < 40, "expected dark backdrop, min luma {min}");
+        assert!(
+            min > 0 && min < 40,
+            "expected dark backdrop, min luma {min}"
+        );
     }
 }

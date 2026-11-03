@@ -58,11 +58,7 @@ pub fn shimmer_weight(pos: f32, phase: f32) -> f32 {
 /// GPUI styles a whole text run at once, so the gradient is approximated by
 /// splitting on words and coloring each by its position. At these label lengths
 /// that is three or four segments, which is enough to read as a sweep.
-pub fn shimmer_text(
-    t: &BeautifulTokens,
-    label: impl Into<SharedString>,
-    elapsed_ms: u64,
-) -> Div {
+pub fn shimmer_text(t: &BeautifulTokens, label: impl Into<SharedString>, elapsed_ms: u64) -> Div {
     let label: SharedString = label.into();
     let phase = (elapsed_ms % SHIMMER_PERIOD_MS) as f32 / SHIMMER_PERIOD_MS as f32;
     let words: Vec<&str> = label.split(' ').collect();
@@ -106,12 +102,7 @@ pub fn word_progress(index: usize, elapsed_ms: u64) -> f32 {
 /// `settled` text is drawn as whole styled runs; only the tail animates,
 /// because re-animating the whole body on every delta would make a long
 /// explanation flicker. `elapsed_ms` is measured from when text began arriving.
-pub fn streaming_body(
-    t: &BeautifulTokens,
-    body: &str,
-    elapsed_ms: u64,
-    done: bool,
-) -> Div {
+pub fn streaming_body(t: &BeautifulTokens, body: &str, elapsed_ms: u64, done: bool) -> Div {
     use super::markdown::{self, Block};
 
     let mut col = div().flex().flex_col().w_full().gap(px(8.));
@@ -168,9 +159,7 @@ pub fn streaming_body(
                                 .text_color(t.ink_3)
                                 .child(marker),
                         )
-                        .child(
-                            span_row(t, &spans, first_animated, elapsed_ms, &mut seen).flex_1(),
-                        ),
+                        .child(span_row(t, &spans, first_animated, elapsed_ms, &mut seen).flex_1()),
                 );
             }
         }
@@ -267,7 +256,6 @@ fn styled(t: &BeautifulTokens, text: &str, style: super::markdown::Style) -> Div
             .text_size(text::CHIP)
             .text_color(t.ink)
             .bg(t.field)
-            
             .px(px(3.));
     }
     if style.bold {
@@ -286,7 +274,6 @@ fn styled(t: &BeautifulTokens, text: &str, style: super::markdown::Style) -> Div
 fn code_block(t: &BeautifulTokens, code: &str) -> Div {
     div()
         .w_full()
-        
         .bg(t.inset)
         .border_1()
         .border_color(t.line)
@@ -376,8 +363,18 @@ mod tests {
 
     #[test]
     fn mix_interpolates_both_ends() {
-        let a = Rgba { r: 0., g: 0., b: 0., a: 1. };
-        let b = Rgba { r: 1., g: 1., b: 1., a: 1. };
+        let a = Rgba {
+            r: 0.,
+            g: 0.,
+            b: 0.,
+            a: 1.,
+        };
+        let b = Rgba {
+            r: 1.,
+            g: 1.,
+            b: 1.,
+            a: 1.,
+        };
         assert_eq!(mix(a, b, 0.0).r, 0.0);
         assert_eq!(mix(a, b, 1.0).r, 1.0);
         assert!((mix(a, b, 0.5).r - 0.5).abs() < 1e-6);

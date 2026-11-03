@@ -27,7 +27,10 @@ fn test_workspace() -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "jade-itest-{}-{}",
         std::process::id(),
-        std::thread::current().name().unwrap_or("t").replace("::", "-")
+        std::thread::current()
+            .name()
+            .unwrap_or("t")
+            .replace("::", "-")
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -42,7 +45,12 @@ fn test_workspace() -> (PathBuf, PathBuf) {
 
 /// Assemble real AppDeps against the throwaway workspace. The tokio runtime is
 /// leaked so engine handles stay valid for the life of the test process.
-fn test_deps(workspace: PathBuf) -> (AppDeps, tokio::sync::mpsc::UnboundedReceiver<crate::app::AppEvent>) {
+fn test_deps(
+    workspace: PathBuf,
+) -> (
+    AppDeps,
+    tokio::sync::mpsc::UnboundedReceiver<crate::app::AppEvent>,
+) {
     // A current-thread runtime that is never driven: tasks (telemetry accept
     // loop, engine futures) queue but never poll, so no foreign thread runs
     // during the test — gpui's determinism checker requires that. The editor
@@ -118,7 +126,10 @@ fn test_hw_workspace() -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "jade-hwtest-{}-{}",
         std::process::id(),
-        std::thread::current().name().unwrap_or("t").replace("::", "-")
+        std::thread::current()
+            .name()
+            .unwrap_or("t")
+            .replace("::", "-")
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -308,7 +319,10 @@ fn run_lifecycle_persists_and_overlays() {
     app.persist_finished_run(Some(1500), Some(0));
     assert_eq!(app.stored_runs.len(), 1);
     let meta = &app.stored_runs[0];
-    assert_eq!((meta.label.as_str(), meta.duration_ms), ("a.out", Some(1500)));
+    assert_eq!(
+        (meta.label.as_str(), meta.duration_ms),
+        ("a.out", Some(1500))
+    );
     let id = meta.id;
 
     // Overlay round-trip loads the stored series.
@@ -361,8 +375,13 @@ fn timer_bundle_aggregates_and_persists() {
     // Two forward kernels stream; bundle them as "Forward".
     app.apply_app_event(timing("embedForward", 1.0, 0));
     app.apply_app_event(timing("linearForward", 2.0, 1));
-    app.create_timer_group("Forward", vec!["embedForward".into(), "linearForward".into()]);
-    assert!(app.registry.is_enabled(jade_telemetry::Kind::Timer, "Forward"));
+    app.create_timer_group(
+        "Forward",
+        vec!["embedForward".into(), "linearForward".into()],
+    );
+    assert!(app
+        .registry
+        .is_enabled(jade_telemetry::Kind::Timer, "Forward"));
 
     // A full cycle → one summed "Forward" point; members don't chart raw.
     let before = app.training.current.timings.len();
@@ -400,16 +419,28 @@ fn timer_bundle_aggregates_and_persists() {
     assert_eq!(app.buffer_search, "d_");
     assert!(app.pre_run_key("backspace", None, false));
     assert_eq!(app.buffer_search, "d");
-    assert!(app.pre_run_key("escape", None, false), "esc clears the filter");
+    assert!(
+        app.pre_run_key("escape", None, false),
+        "esc clears the filter"
+    );
     assert!(app.buffer_search.is_empty());
-    assert!(!app.pre_run_key("escape", None, false), "second esc falls through");
+    assert!(
+        !app.pre_run_key("escape", None, false),
+        "second esc falls through"
+    );
 
     // Staging keystrokes: type a name, enter creates from staged members.
     app.toggle_group_staging("embedForward");
     app.toggle_group_staging("linearForward");
     assert!(app.pre_run_key("f", Some("F"), true));
-    assert!(app.pre_run_key("enter", None, false), "needs name — consumed");
-    assert!(app.timer_groups.get("F").is_some(), "bundle created via keys");
+    assert!(
+        app.pre_run_key("enter", None, false),
+        "needs name — consumed"
+    );
+    assert!(
+        app.timer_groups.get("F").is_some(),
+        "bundle created via keys"
+    );
     assert!(app.group_staging.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -447,7 +478,10 @@ fn prefs_seed_registry_at_startup() {
     // Session B: the selection is visible before any run or discovery…
     let (deps, _rx) = test_deps(dir.clone());
     let mut app = JadeApp::assemble(deps);
-    let item = app.registry.get(Kind::Timer, "attnForward").expect("seeded from pref");
+    let item = app
+        .registry
+        .get(Kind::Timer, "attnForward")
+        .expect("seeded from pref");
     assert!(item.enabled, "seeded item shows checked");
     assert!(item.seeded);
 
@@ -462,7 +496,10 @@ fn prefs_seed_registry_at_startup() {
         project_root: Some(dir.clone()),
     });
     app.open_pre_run(crate::app::PreRunLaunch::Run);
-    assert!(!app.discovery_active, "seeded list must not auto-launch a scan");
+    assert!(
+        !app.discovery_active,
+        "seeded list must not auto-launch a scan"
+    );
     app.start_discovery();
     assert!(app.discovery_active, "explicit Rescan still scans");
 
@@ -578,7 +615,12 @@ fn stale_joined_timer_pref_migrates_to_bundle() {
     // Session B (per-encoder probe): only the member kernels are declared.
     let (deps, _rx) = test_deps(dir.clone());
     let mut app = JadeApp::assemble(deps);
-    assert!(app.registry.get(Kind::Timer, "qkv+flashFwd").unwrap().seeded);
+    assert!(
+        app.registry
+            .get(Kind::Timer, "qkv+flashFwd")
+            .unwrap()
+            .seeded
+    );
 
     app.apply_app_event(decl("qkv"));
     assert!(
@@ -586,7 +628,10 @@ fn stale_joined_timer_pref_migrates_to_bundle() {
         "no migration until every member is live"
     );
     app.apply_app_event(decl("flashFwd"));
-    let def = app.timer_groups.get("qkv+flashFwd").expect("migrated to a bundle");
+    let def = app
+        .timer_groups
+        .get("qkv+flashFwd")
+        .expect("migrated to a bundle");
     assert_eq!(def.members, vec!["qkv".to_string(), "flashFwd".to_string()]);
     assert!(app.registry.is_enabled(Kind::Timer, "qkv+flashFwd"));
 
@@ -632,7 +677,10 @@ fn timer_bundle_survives_restart() {
         let mut app = JadeApp::assemble(deps);
         app.apply_app_event(timing("embedForward", 1.0, 0));
         app.apply_app_event(timing("linearForward", 2.0, 1));
-        app.create_timer_group("Forward", vec!["embedForward".into(), "linearForward".into()]);
+        app.create_timer_group(
+            "Forward",
+            vec!["embedForward".into(), "linearForward".into()],
+        );
     }
 
     // Session B: fresh assemble from the same workspace.
@@ -643,7 +691,8 @@ fn timer_bundle_survives_restart() {
         "bundle def reloads from workspace.json"
     );
     assert!(
-        app.registry.is_enabled(jade_telemetry::Kind::Timer, "Forward"),
+        app.registry
+            .is_enabled(jade_telemetry::Kind::Timer, "Forward"),
         "synthetic timer re-declared with its enabled pref"
     );
 
@@ -668,7 +717,8 @@ fn timer_bundle_survives_restart() {
         "shadowing bundle def dissolved by the real probe timer"
     );
     assert!(
-        app.registry.is_enabled(jade_telemetry::Kind::Timer, "Forward"),
+        app.registry
+            .is_enabled(jade_telemetry::Kind::Timer, "Forward"),
         "enabled pref survives the dissolve"
     );
     assert!(
@@ -763,7 +813,10 @@ async fn kernel_charts_render_per_enabled_timer(cx: &mut TestAppContext) {
 /// gpui's determinism checker.
 fn test_deps_driven(
     workspace: PathBuf,
-) -> (AppDeps, tokio::sync::mpsc::UnboundedReceiver<crate::app::AppEvent>) {
+) -> (
+    AppDeps,
+    tokio::sync::mpsc::UnboundedReceiver<crate::app::AppEvent>,
+) {
     let runtime = Box::leak(Box::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -870,7 +923,10 @@ fn pre_run_panel_discovers_then_launches() {
     // The child exits on its own; discovery cleanup runs on its RunDone.
     drain(&mut app, &mut rx, &|a| !a.discovery_active);
     assert_eq!(app.pre_run.map(|p| p.discovering), Some(false));
-    assert!(app.stored_runs.is_empty(), "discovery never hits the run store");
+    assert!(
+        app.stored_runs.is_empty(),
+        "discovery never hits the run store"
+    );
 
     // Confirm → the real run launches and finishes.
     assert_eq!(app.pre_run.map(|p| p.launch), Some(PreRunLaunch::Run));
@@ -878,7 +934,10 @@ fn pre_run_panel_discovers_then_launches() {
     assert!(app.pre_run.is_none(), "panel closed on confirm");
     assert!(app.running, "real run launched");
     drain(&mut app, &mut rx, &|a| !a.running);
-    assert!(app.stored_runs.is_empty(), "no telemetry → still nothing stored");
+    assert!(
+        app.stored_runs.is_empty(),
+        "no telemetry → still nothing stored"
+    );
 
     // Cancel path: reopen and Esc out without launching.
     app.action_run_tracked();
@@ -921,7 +980,11 @@ fn open_project_transitions_state() {
     app.open_project(dir_b.clone());
 
     assert!(app.workspace_opened);
-    assert_eq!(app.tree.as_ref().unwrap().root, dir_b, "tree repointed to B");
+    assert_eq!(
+        app.tree.as_ref().unwrap().root,
+        dir_b,
+        "tree repointed to B"
+    );
     assert_eq!(
         app.active_file.as_deref(),
         Some(dir_b.join("util.cpp").as_path()),
@@ -1017,7 +1080,9 @@ async fn page_position_survives_project_switch(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir_a);
     std::fs::create_dir_all(&dir_a).unwrap();
     let file_a = dir_a.join("main.cpp");
-    let body: String = (0..300).map(|i| format!("static int line_{i} = {i};\n")).collect();
+    let body: String = (0..300)
+        .map(|i| format!("static int line_{i} = {i};\n"))
+        .collect();
     std::fs::write(&file_a, body).unwrap();
 
     let (deps, app_rx) = test_deps(dir_a.clone());
@@ -1030,7 +1095,8 @@ async fn page_position_survives_project_switch(cx: &mut TestAppContext) {
 
     // Scroll deep into the file, then read where the viewport landed.
     app.update_in(cx, |app, _w, cx| {
-        app.code_scroll.scroll_to_item(150, gpui::ScrollStrategy::Top);
+        app.code_scroll
+            .scroll_to_item(150, gpui::ScrollStrategy::Top);
         cx.notify();
     });
     cx.run_until_parked();
@@ -1103,7 +1169,8 @@ async fn page_position_is_per_tab(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     app.update_in(cx, |app, _w, cx| {
-        app.code_scroll.scroll_to_item(150, gpui::ScrollStrategy::Top);
+        app.code_scroll
+            .scroll_to_item(150, gpui::ScrollStrategy::Top);
         cx.notify();
     });
     cx.run_until_parked();
@@ -1155,22 +1222,41 @@ fn close_project_switches_and_removes() {
     // assemble seeds [A]; open B then C → [A, B, C] with C active.
     app.open_project(dir_b.clone());
     app.open_project(dir_c.clone());
-    assert_eq!(app.open_projects, vec![dir_a.clone(), dir_b.clone(), dir_c.clone()]);
-    assert_eq!(app.tree.as_ref().unwrap().root, dir_c, "last-opened project is active");
+    assert_eq!(
+        app.open_projects,
+        vec![dir_a.clone(), dir_b.clone(), dir_c.clone()]
+    );
+    assert_eq!(
+        app.tree.as_ref().unwrap().root,
+        dir_c,
+        "last-opened project is active"
+    );
 
     // Close a background project (B): removed; C stays active.
     app.close_project(&dir_b);
     assert_eq!(app.open_projects, vec![dir_a.clone(), dir_c.clone()]);
-    assert_eq!(app.tree.as_ref().unwrap().root, dir_c, "closing a background project keeps the active root");
+    assert_eq!(
+        app.tree.as_ref().unwrap().root,
+        dir_c,
+        "closing a background project keeps the active root"
+    );
 
     // Close the active project (C): switches to the remaining neighbor (A).
     app.close_project(&dir_c);
     assert_eq!(app.open_projects, vec![dir_a.clone()]);
-    assert_eq!(app.tree.as_ref().unwrap().root, dir_a, "closing the active project switches to a neighbor");
+    assert_eq!(
+        app.tree.as_ref().unwrap().root,
+        dir_a,
+        "closing the active project switches to a neighbor"
+    );
 
     // The only remaining project can't be closed — nowhere to switch to.
     app.close_project(&dir_a);
-    assert_eq!(app.open_projects, vec![dir_a.clone()], "the last project is never closed");
+    assert_eq!(
+        app.open_projects,
+        vec![dir_a.clone()],
+        "the last project is never closed"
+    );
     assert_eq!(app.tree.as_ref().unwrap().root, dir_a);
 
     for d in [dir_a, dir_b, dir_c] {
@@ -1198,7 +1284,11 @@ fn ai_menu_toggle_and_model_selection() {
     assert!(app.ai_menu_open, "sparkle opens the menu");
 
     app.set_ai_model(AiModelId::Balanced);
-    assert_eq!(app.ai_model, AiModelId::Balanced, "selecting a tier updates it");
+    assert_eq!(
+        app.ai_model,
+        AiModelId::Balanced,
+        "selecting a tier updates it"
+    );
     // …and the choice was persisted to the redirected prefs file.
     assert_eq!(
         crate::ai_prefs::AiPrefs::load_from(&prefs_path).model,
@@ -1227,7 +1317,10 @@ fn run_menu_toggles_and_closes() {
 
     app.toggle_run_menu();
     app.close_run_menu();
-    assert!(!app.run_menu_open, "Esc / backdrop / a choice closes the menu");
+    assert!(
+        !app.run_menu_open,
+        "Esc / backdrop / a choice closes the menu"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1245,7 +1338,11 @@ fn sparkle_starts_idle_ai_backend() {
     // Fresh launch: completion defaults on, but the backend is Disabled — this
     // was the bug (ghost text stayed dead until you toggled off/on).
     assert!(app.ai_completion_enabled, "completion on by default");
-    assert_eq!(app.ai_status.state, AiState::Disabled, "backend idle at launch");
+    assert_eq!(
+        app.ai_status.state,
+        AiState::Disabled,
+        "backend idle at launch"
+    );
 
     // Opening the sparkle menu kicks off the backend.
     app.toggle_ai_menu();
@@ -1253,7 +1350,10 @@ fn sparkle_starts_idle_ai_backend() {
     // A second ensure while still idle would re-issue (idempotent at the backend),
     // but once the backend reports Ready it must NOT restart.
     app.ai_status.state = AiState::Ready;
-    assert!(!app.ensure_ai_started(), "no restart once the backend is running");
+    assert!(
+        !app.ensure_ai_started(),
+        "no restart once the backend is running"
+    );
 
     // Error is treated as idle → the sparkle retries it.
     app.ai_status.state = AiState::Error;
@@ -1280,7 +1380,10 @@ async fn ai_menu_renders(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     app.update_in(cx, |app, _window, _cx| {
-        assert!(app.ai_menu_open, "menu open after toggle → it painted a frame");
+        assert!(
+            app.ai_menu_open,
+            "menu open after toggle → it painted a frame"
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1339,7 +1442,10 @@ async fn signature_hint_renders(cx: &mut TestAppContext) {
     assert!(
         hint_bottom <= row_top || hint.origin.y >= row_bottom,
         "signature hint overlaps the caret line: hint=[{:?},{:?}] row=[{:?},{:?}]",
-        hint.origin.y, hint_bottom, row_top, row_bottom
+        hint.origin.y,
+        hint_bottom,
+        row_top,
+        row_bottom
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1414,7 +1520,10 @@ async fn hover_survives_line_deletion(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     app.update_in(cx, |app, _w, _cx| {
-        assert!(app.hover.is_some(), "the frame painted with a stale hover row");
+        assert!(
+            app.hover.is_some(),
+            "the frame painted with a stale hover row"
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1448,7 +1557,9 @@ async fn horizontal_scroll_click_maps_to_shifted_column(cx: &mut TestAppContext)
         cell.origin.y + px(crate::panels::code_view::LINE_H / 2.0),
     );
     cx.simulate_click(click, Modifiers::default());
-    let col0 = app.update_in(cx, |app, _w, _cx| app.editor.active_tab().unwrap().caret_point().col);
+    let col0 = app.update_in(cx, |app, _w, _cx| {
+        app.editor.active_tab().unwrap().caret_point().col
+    });
 
     // Scroll right by ~30 columns, then click the SAME physical pixel.
     let shift_cols = 30.0;
@@ -1462,7 +1573,9 @@ async fn horizontal_scroll_click_maps_to_shifted_column(cx: &mut TestAppContext)
     });
     cx.run_until_parked();
     cx.simulate_click(click, Modifiers::default());
-    let col1 = app.update_in(cx, |app, _w, _cx| app.editor.active_tab().unwrap().caret_point().col);
+    let col1 = app.update_in(cx, |app, _w, _cx| {
+        app.editor.active_tab().unwrap().caret_point().col
+    });
 
     assert!(
         (col1 as i64 - col0 as i64 - shift_cols as i64).abs() <= 1,
@@ -1489,11 +1602,18 @@ async fn typing_open_paren_triggers_signature_help(cx: &mut TestAppContext) {
     let before = app.read_with(cx, |app, _| app.sig_help_requests);
     cx.simulate_input("(");
     let after_paren = app.read_with(cx, |app, _| app.sig_help_requests);
-    assert_eq!(after_paren, before + 1, "typing `(` requests signature help");
+    assert_eq!(
+        after_paren,
+        before + 1,
+        "typing `(` requests signature help"
+    );
 
     cx.simulate_input("x"); // an identifier char must NOT trigger it
     let after_ident = app.read_with(cx, |app, _| app.sig_help_requests);
-    assert_eq!(after_ident, after_paren, "identifier chars don't trigger it");
+    assert_eq!(
+        after_ident, after_paren,
+        "identifier chars don't trigger it"
+    );
 
     cx.simulate_input(","); // a new argument re-triggers
     let after_comma = app.read_with(cx, |app, _| app.sig_help_requests);
@@ -1555,7 +1675,10 @@ async fn typing_inserts_through_input_pipeline(cx: &mut TestAppContext) {
     // Backspace through the key pipeline.
     cx.simulate_keystrokes("backspace");
     app.update_in(cx, |app, _w, _cx| {
-        assert_eq!(app.editor.active_tab().unwrap().line(2), "z    int beta = 2;");
+        assert_eq!(
+            app.editor.active_tab().unwrap().line(2),
+            "z    int beta = 2;"
+        );
     });
 }
 
@@ -1757,7 +1880,10 @@ async fn click_past_eol_and_type_follow_scroll(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let top_before = app.update_in(cx, |app, _w, _cx| app.editor_scroll_top());
-    assert!(top_before > 100, "precondition: scrolled deep ({top_before})");
+    assert!(
+        top_before > 100,
+        "precondition: scrolled deep ({top_before})"
+    );
 
     cx.simulate_input("z");
     cx.run_until_parked();
@@ -1858,7 +1984,12 @@ async fn find_bar_opens_types_navigates_and_replaces(cx: &mut TestAppContext) {
         assert_eq!(st.count(), 2, "two matches for alpha");
         // The current match is selected in the buffer (row 1's alpha).
         let sel = app.editor.active_tab().unwrap().buffer.selection();
-        let start = app.editor.active_tab().unwrap().buffer.offset_to_point(sel.start());
+        let start = app
+            .editor
+            .active_tab()
+            .unwrap()
+            .buffer
+            .offset_to_point(sel.start());
         assert_eq!(start.row, 1, "first match selected on row 1");
     });
 
@@ -1866,13 +1997,23 @@ async fn find_bar_opens_types_navigates_and_replaces(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     app.update_in(cx, |app, _w, _cx| {
         let sel = app.editor.active_tab().unwrap().buffer.selection();
-        let start = app.editor.active_tab().unwrap().buffer.offset_to_point(sel.start());
+        let start = app
+            .editor
+            .active_tab()
+            .unwrap()
+            .buffer
+            .offset_to_point(sel.start());
         assert_eq!(start.row, 3, "enter advances to the row-3 match");
     });
     cx.simulate_keystrokes("enter");
     app.update_in(cx, |app, _w, _cx| {
         let sel = app.editor.active_tab().unwrap().buffer.selection();
-        let start = app.editor.active_tab().unwrap().buffer.offset_to_point(sel.start());
+        let start = app
+            .editor
+            .active_tab()
+            .unwrap()
+            .buffer
+            .offset_to_point(sel.start());
         assert_eq!(start.row, 1, "enter wraps back to the row-1 match");
     });
 
@@ -1903,16 +2044,36 @@ async fn find_bar_opens_types_navigates_and_replaces(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     app.update_in(cx, |app, _w, _cx| {
         let tab = app.editor.active_tab().unwrap();
-        assert_eq!(tab.line(1), "    int gamma = 1;", "row 1 replaced via Enter");
-        assert_eq!(tab.line(3), "    return alpha + beta;", "row 3 not yet replaced");
-        assert_eq!(app.find.as_ref().unwrap().count(), 1, "one alpha match left");
+        assert_eq!(
+            tab.line(1),
+            "    int gamma = 1;",
+            "row 1 replaced via Enter"
+        );
+        assert_eq!(
+            tab.line(3),
+            "    return alpha + beta;",
+            "row 3 not yet replaced"
+        );
+        assert_eq!(
+            app.find.as_ref().unwrap().count(),
+            1,
+            "one alpha match left"
+        );
     });
     // Enter again replaces the remaining match (row 3).
     cx.simulate_keystrokes("enter");
     app.update_in(cx, |app, _w, _cx| {
         let tab = app.editor.active_tab().unwrap();
-        assert_eq!(tab.line(3), "    return gamma + beta;", "row 3 replaced via Enter");
-        assert_eq!(app.find.as_ref().unwrap().count(), 0, "no alpha matches remain");
+        assert_eq!(
+            tab.line(3),
+            "    return gamma + beta;",
+            "row 3 replaced via Enter"
+        );
+        assert_eq!(
+            app.find.as_ref().unwrap().count(),
+            0,
+            "no alpha matches remain"
+        );
     });
 
     // Esc closes the bar and returns focus to the editor.
@@ -1976,7 +2137,9 @@ async fn find_bar_tracks_edits_and_clicks_place_the_caret(cx: &mut TestAppContex
 
     // Click between the 2nd and 3rd chars of the query ("al|pha") using the
     // geometry the field's canvas captured (same data the real handler reads).
-    let qf = cx.debug_bounds("find-query-field").expect("query field painted");
+    let qf = cx
+        .debug_bounds("find-query-field")
+        .expect("query field painted");
     let (left, cw) = app.update_in(cx, |app, _w, _cx| {
         use std::sync::atomic::Ordering;
         (
@@ -2051,7 +2214,10 @@ async fn ghost_text_paints_on_indented_line_and_tab_accepts(cx: &mut TestAppCont
         let tab = app.editor.active_tab().unwrap();
         assert_eq!(tab.line(2), "    ", "Enter auto-indented the new row");
         assert_eq!(tab.caret_point().col, 4, "caret sits after the indent");
-        assert!(app.ghost.is_none(), "no ghost yet — request still in flight");
+        assert!(
+            app.ghost.is_none(),
+            "no ghost yet — request still in flight"
+        );
         let full = tab.buffer.to_string();
         let caret = tab.buffer.selection().caret();
         (full[..caret].to_string(), full[caret..].to_string())
@@ -2237,7 +2403,8 @@ async fn non_finite_scalars_render_without_crashing(cx: &mut TestAppContext) {
         // exact shape that crashed. (An inf sample would poison the stored max
         // and get the whole series skipped upstream, never reaching the chart.)
         for (step, v) in [(0, 1.0), (1, f64::NAN), (2, 0.5), (3, 0.25)] {
-            app.registry.note_scalar("loss", step, v, &app.prefs.clone());
+            app.registry
+                .note_scalar("loss", step, v, &app.prefs.clone());
             app.training.push_scalar("loss", step, v);
         }
         app.registry.set_enabled(Kind::Scalar, "loss", true);
@@ -2287,9 +2454,17 @@ async fn sync_suggestions_detect_and_apply(cx: &mut TestAppContext) {
         tab.buffer.edit(at..at + "embedForward".len(), "embedFwd");
         // A direct buffer edit skips after_edit; promote the preview tab as it would.
         tab.preview = false;
-        assert!(app.sync_detect(idx), "kernel rename must produce a suggestion");
+        assert!(
+            app.sync_detect(idx),
+            "kernel rename must produce a suggestion"
+        );
         match app.sync_suggestion.as_ref() {
-            Some(crate::sync::SyncSuggestion::RenameKernel { old, new, refs, files }) => {
+            Some(crate::sync::SyncSuggestion::RenameKernel {
+                old,
+                new,
+                refs,
+                files,
+            }) => {
                 assert_eq!((old.as_str(), new.as_str()), ("embedForward", "embedFwd"));
                 assert_eq!((*refs, *files), (1, 1));
             }
@@ -2298,9 +2473,15 @@ async fn sync_suggestions_detect_and_apply(cx: &mut TestAppContext) {
         app.sync_apply(cx);
     });
     let host_text = std::fs::read_to_string(&host).unwrap();
-    assert!(host_text.contains("\"embedFwd\""), "host literal updated on disk");
+    assert!(
+        host_text.contains("\"embedFwd\""),
+        "host literal updated on disk"
+    );
     assert!(!host_text.contains("\"embedForward\""), "old literal gone");
-    assert!(host_text.contains("\"embedBackward\""), "other kernel untouched");
+    assert!(
+        host_text.contains("\"embedBackward\""),
+        "other kernel untouched"
+    );
 
     // 2. Hyperparameter: 384 → 512 in the host propagates to the shader.
     app.update_in(cx, |app, _window, cx| {
@@ -2312,9 +2493,17 @@ async fn sync_suggestions_detect_and_apply(cx: &mut TestAppContext) {
         tab.buffer.edit(at..at + 3, "512");
         // A direct buffer edit skips after_edit; promote the preview tab as it would.
         tab.preview = false;
-        assert!(app.sync_detect(idx), "value change must produce a suggestion");
+        assert!(
+            app.sync_detect(idx),
+            "value change must produce a suggestion"
+        );
         match app.sync_suggestion.as_ref() {
-            Some(crate::sync::SyncSuggestion::Hyperparam { name, to, sites, files }) => {
+            Some(crate::sync::SyncSuggestion::Hyperparam {
+                name,
+                to,
+                sites,
+                files,
+            }) => {
                 assert_eq!(name, "N_EMBED_CFG");
                 assert_eq!(to, "512");
                 assert_eq!((*sites, *files), (1, 1));
@@ -2404,7 +2593,8 @@ async fn sync_rename_chains_and_renames_derived_idents(cx: &mut TestAppContext) 
         let tab = app.editor.active_tab_mut().unwrap();
         let text = tab.buffer.to_string();
         let at = text.find("residualAdd(").unwrap();
-        tab.buffer.edit(at + "residualAdd".len()..at + "residualAdd".len(), "V");
+        tab.buffer
+            .edit(at + "residualAdd".len()..at + "residualAdd".len(), "V");
         assert!(app.sync_detect(idx), "first step must suggest");
 
         // Second window: residualAddV → residualAddV2. The host has no
@@ -2417,7 +2607,12 @@ async fn sync_rename_chains_and_renames_derived_idents(cx: &mut TestAppContext) 
             .edit(at + "residualAddV".len()..at + "residualAddV".len(), "2");
         assert!(app.sync_detect(idx), "second step must re-suggest");
         match app.sync_suggestion.as_ref() {
-            Some(crate::sync::SyncSuggestion::RenameKernel { old, new, refs, files }) => {
+            Some(crate::sync::SyncSuggestion::RenameKernel {
+                old,
+                new,
+                refs,
+                files,
+            }) => {
                 assert_eq!(old, "residualAdd", "anchored on the original name");
                 assert_eq!(new, "residualAddV2");
                 // The string literal + two residualAddPipeline identifiers.
@@ -2442,12 +2637,14 @@ async fn sync_rename_chains_and_renames_derived_idents(cx: &mut TestAppContext) 
         let tab = app.editor.active_tab_mut().unwrap();
         let text = tab.buffer.to_string();
         let at = text.find("residualAddV2").unwrap();
-        tab.buffer.edit(at..at + "residualAddV2".len(), "residualAddV3");
+        tab.buffer
+            .edit(at..at + "residualAddV2".len(), "residualAddV3");
         assert!(app.sync_detect(idx), "rename after apply suggests again");
         let tab = app.editor.active_tab_mut().unwrap();
         let text = tab.buffer.to_string();
         let at = text.find("residualAddV3").unwrap();
-        tab.buffer.edit(at..at + "residualAddV3".len(), "residualAddV2");
+        tab.buffer
+            .edit(at..at + "residualAddV3".len(), "residualAddV2");
         assert!(app.sync_detect(idx), "revert must clear the banner");
         assert!(app.sync_suggestion.is_none(), "no suggestion after revert");
         cx.notify();
@@ -2487,7 +2684,8 @@ async fn sync_scope_follows_tree_selection(cx: &mut TestAppContext) {
         let tab = app.editor.active_tab_mut().unwrap();
         let text = tab.buffer.to_string();
         let at = text.find("residualAdd").unwrap();
-        tab.buffer.edit(at..at + "residualAdd".len(), "residualAddTiled");
+        tab.buffer
+            .edit(at..at + "residualAdd".len(), "residualAddTiled");
         assert!(app.sync_detect(idx));
         match app.sync_suggestion.as_ref() {
             Some(crate::sync::SyncSuggestion::RenameKernel { refs, files, .. }) => {
@@ -2520,7 +2718,9 @@ async fn sync_scope_follows_tree_selection(cx: &mut TestAppContext) {
             .edit(at..at + "residualAddTiled".len(), "residualAddWide");
         assert!(app.sync_detect(idx));
         match app.sync_suggestion.as_ref() {
-            Some(crate::sync::SyncSuggestion::RenameKernel { old, refs, files, .. }) => {
+            Some(crate::sync::SyncSuggestion::RenameKernel {
+                old, refs, files, ..
+            }) => {
                 // level_1/host.cpp now holds residualAddTiled (2 refs); the
                 // untouched other.cpp still holds residualAdd, which no longer
                 // matches — so the workspace-wide scan finds the 2 in-level refs.
@@ -2572,7 +2772,11 @@ async fn tab_indented_line_places_the_caret_on_the_glyph(cx: &mut TestAppContext
     cx.simulate_click(point(x, y), Modifiers::default());
     app.update_in(cx, |app, _window, _cx| {
         let caret = app.editor.active_tab().unwrap().caret_point();
-        assert_eq!((caret.row, caret.col), (1, 4), "click on a tab-indented row");
+        assert_eq!(
+            (caret.row, caret.col),
+            (1, 4),
+            "click on a tab-indented row"
+        );
     });
     cx.run_until_parked();
 
@@ -2595,9 +2799,7 @@ async fn tab_indented_line_places_the_caret_on_the_glyph(cx: &mut TestAppContext
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
 // ── Explain card (§4.14) ─────────────────────────────────────────────────────
-
 
 /// Give the app's chat backend a credential so `explain_trigger` takes the
 /// real request path instead of parking the card on "no model available".
@@ -2882,8 +3084,9 @@ async fn explain_reports_setup_only_when_nothing_can_serve(cx: &mut TestAppConte
             app.chat.effective_provider(),
             Err(jade_ai::ChatError::NoCredential)
         );
-        app.chat
-            .set_local_status(jade_ai::LocalStatus::Ready { endpoint: "http://127.0.0.1:8630".into() });
+        app.chat.set_local_status(jade_ai::LocalStatus::Ready {
+            endpoint: "http://127.0.0.1:8630".into(),
+        });
         assert_eq!(
             app.chat.effective_provider(),
             Ok(jade_ai::ChatProviderId::LlamaServer),
@@ -3116,7 +3319,9 @@ async fn visualize_pipeline_reaches_ready(cx: &mut TestAppContext) {
         });
         app.apply_app_event(AppEvent::Visualize {
             generation: 1,
-            delta: jade_ai::ChatDelta::Done { stop_reason: jade_ai::StopReason::EndTurn },
+            delta: jade_ai::ChatDelta::Done {
+                stop_reason: jade_ai::StopReason::EndTurn,
+            },
         });
         let c = app.visualize.as_ref().unwrap();
         assert_eq!(c.status().0, "Rendering…", "{:?}", c.phase);
@@ -3127,7 +3332,9 @@ async fn visualize_pipeline_reaches_ready(cx: &mut TestAppContext) {
         });
         app.apply_app_event(AppEvent::VisualizeRender {
             generation: 1,
-            ev: jade_build::manim::RenderEvent::Done { video: video.clone() },
+            ev: jade_build::manim::RenderEvent::Done {
+                video: video.clone(),
+            },
         });
         cx.notify();
         let c = app.visualize.as_ref().unwrap();
@@ -3166,7 +3373,9 @@ async fn visualize_unsuitable_verdict_shows_skipped(cx: &mut TestAppContext) {
         });
         app.apply_app_event(AppEvent::Visualize {
             generation: 1,
-            delta: jade_ai::ChatDelta::Done { stop_reason: jade_ai::StopReason::EndTurn },
+            delta: jade_ai::ChatDelta::Done {
+                stop_reason: jade_ai::StopReason::EndTurn,
+            },
         });
         cx.notify();
         let c = app.visualize.as_ref().unwrap();
@@ -3174,7 +3383,10 @@ async fn visualize_unsuitable_verdict_shows_skipped(cx: &mut TestAppContext) {
         // No render task was started for a declined verdict — the phase
         // stayed terminal without touching manim.
     });
-    assert!(cx.debug_bounds("visualize-card").is_some(), "the reason is shown");
+    assert!(
+        cx.debug_bounds("visualize-card").is_some(),
+        "the reason is shown"
+    );
 }
 
 /// Esc closes the card from the keyboard, and a queued stale delta cannot
@@ -3300,7 +3512,10 @@ async fn visualize_without_credential_is_a_setup_step(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     app.update_in(cx, |app, _w, _cx| {
-        let c = app.visualize.as_ref().expect("a card reports the setup step");
+        let c = app
+            .visualize
+            .as_ref()
+            .expect("a card reports the setup step");
         match c.failure() {
             Some(crate::visualize::VisualizeError::Chat(e)) => {
                 assert_eq!(e.headline(), "No model available");
@@ -3338,11 +3553,17 @@ async fn hidden_consent_card_leaves_enter_to_the_editor(cx: &mut TestAppContext)
     cx.run_until_parked();
 
     app.update_in(cx, |app, _w, _cx| {
-        assert!(!app.ai_prefs.visualize_enabled, "consent must not be recorded blind");
+        assert!(
+            !app.ai_prefs.visualize_enabled,
+            "consent must not be recorded blind"
+        );
         assert!(app.visualize.as_ref().unwrap().awaiting_consent());
         // Enter went to the editor as a newline in the VISIBLE buffer.
         let text = app.editor.active_tab().unwrap().buffer.to_string();
-        assert!(text.starts_with('\n'), "the newline landed in the editor: {text:?}");
+        assert!(
+            text.starts_with('\n'),
+            "the newline landed in the editor: {text:?}"
+        );
     });
 }
 
@@ -3384,7 +3605,11 @@ async fn retry_reads_the_owning_tab_not_the_active_one(cx: &mut TestAppContext) 
         let i = app.editor.tabs.iter().position(|t| t.path == file).unwrap();
         app.close_tab(i);
         app.visualize_retry(cx);
-        assert_eq!(app.visualize.as_ref().unwrap().generation, 2, "no blind retry");
+        assert_eq!(
+            app.visualize.as_ref().unwrap().generation,
+            2,
+            "no blind retry"
+        );
     });
 }
 
@@ -3431,7 +3656,11 @@ async fn tab_inserts_a_hard_tab_and_shift_tab_outdents(cx: &mut TestAppContext) 
     app.update_in(cx, |app, _w, _cx| {
         let tab = app.editor.active_tab().unwrap();
         assert_eq!(tab.line(0), "\tint main() {", "Tab inserted a hard tab");
-        assert_eq!(tab.caret_point().col, 1, "the tab is one column of caret travel");
+        assert_eq!(
+            tab.caret_point().col,
+            1,
+            "the tab is one column of caret travel"
+        );
     });
 
     // One Backspace takes the whole indent step back.
@@ -3451,7 +3680,11 @@ async fn tab_inserts_a_hard_tab_and_shift_tab_outdents(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("tab");
     app.update_in(cx, |app, _w, _cx| {
         let tab = app.editor.active_tab().unwrap();
-        assert_eq!(tab.line(1), "\t    int alpha = 1;", "row 1 gained an indent");
+        assert_eq!(
+            tab.line(1),
+            "\t    int alpha = 1;",
+            "row 1 gained an indent"
+        );
         assert_eq!(tab.line(2), "\t    int beta = 2;", "row 2 gained an indent");
         assert_eq!(tab.line(3), "    return alpha + beta;", "row 3 is outside");
     });
@@ -3521,7 +3754,11 @@ async fn undo_takes_back_a_typing_burst_not_one_letter(cx: &mut TestAppContext) 
     cx.simulate_keystrokes("cmd-z");
     app.update_in(cx, |app, _w, _cx| {
         let tab = app.editor.active_tab().unwrap();
-        assert_eq!(tab.line(1), "int main() {", "only the second burst came off");
+        assert_eq!(
+            tab.line(1),
+            "int main() {",
+            "only the second burst came off"
+        );
         assert_eq!(tab.line(0), "hello", "the first burst stayed");
     });
 }
@@ -3552,7 +3789,166 @@ async fn welcome_keys_choose_mode_without_scanning_a_tree(cx: &mut TestAppContex
     app.update_in(cx, |app, _w, _cx| {
         assert_eq!(app.pending_mode, Some(AppMode::Software));
         assert!(app.tree.is_none());
+        assert!(!app.pending_embedded);
     });
+
+    // `3` picks Embedded: software mode plus the embedded mark.
+    cx.simulate_keystrokes("3");
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.pending_mode, Some(AppMode::Software));
+        assert!(app.pending_embedded);
+        assert!(app.tree.is_none());
+    });
+
+    // A plain mode pick clears the mark again.
+    cx.simulate_keystrokes("h");
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.pending_mode, Some(AppMode::Hardware));
+        assert!(!app.pending_embedded);
+    });
+}
+
+/// The Embedded pick opens the runtime sidebar once a sketch folder opens, so
+/// the BOARD section shows without a trip to the gauge button.
+#[gpui::test]
+async fn embedded_pick_opens_the_runtime_sidebar_for_a_sketch(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "jade-emb-pick-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = dir.join("blink");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("blink.ino"), "void setup() {}\nvoid loop() {}\n").unwrap();
+    let (mut deps, app_rx) = test_deps(dir.clone());
+    deps.workspace_opened = false;
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("e");
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.pending_embedded);
+        assert!(!app.runtime_visible);
+        app.open_project(root.clone());
+        assert!(
+            app.embedded_project.is_some(),
+            "the sketch folder is an embedded project"
+        );
+        assert!(app.runtime_visible, "the BOARD section must show at once");
+        assert!(
+            !app.pending_embedded,
+            "the mark is consumed by open_project"
+        );
+    });
+}
+
+/// An embedded project trims the chrome to the board flow: one Upload button
+/// in place of Build, Run, and Debug; no ASM, CLion, or Markdown controls; and
+/// a right sidebar with the BOARD section alone (docs/embedded-mode.md §3.13).
+#[gpui::test]
+async fn embedded_project_trims_the_action_bar_and_the_sidebar(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!(
+        "jade-emb-bar-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let root = dir.join("blink");
+    std::fs::create_dir_all(&root).unwrap();
+    let ino = root.join("blink.ino");
+    std::fs::write(&ino, "void setup() {}\nvoid loop() {}\n").unwrap();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(ino.clone());
+        assert!(
+            app.embedded_project.is_some(),
+            "the sketch is an embedded project"
+        );
+        app.runtime_visible = true;
+        // ⌘⇧A is a no-op for a target: the host ASM view never opens.
+        app.toggle_asm(cx);
+        assert!(!app.asm_visible, "no ASM view for an embedded project");
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("btn-upload").is_some(),
+        "the Upload button must render"
+    );
+    assert!(cx.debug_bounds("btn-stop").is_some(), "Stop must render");
+    for id in [
+        "btn-build",
+        "btn-run",
+        "btn-run-menu",
+        "btn-debug",
+        "chip-asm",
+        "chip-clion",
+        "tgl-md",
+        "tgl-flow",
+    ] {
+        assert!(
+            cx.debug_bounds(id).is_none(),
+            "no {id} for an embedded project"
+        );
+    }
+    assert!(
+        cx.debug_bounds("runtime-sidebar").is_some(),
+        "the sidebar must render"
+    );
+    assert!(
+        cx.debug_bounds("board-build").is_some(),
+        "BOARD has a Build button"
+    );
+    assert!(
+        cx.debug_bounds("board-upload").is_some(),
+        "BOARD has an Upload only button"
+    );
+    assert!(
+        cx.debug_bounds("board-run").is_none(),
+        "BOARD has no Run button"
+    );
+    assert!(
+        cx.debug_bounds("wg3d-open").is_none(),
+        "no TRAINING section"
+    );
+    assert!(
+        cx.debug_bounds("counters-write").is_none(),
+        "no COUNTERS section"
+    );
+
+    // A host file in a plain folder brings the full chrome back.
+    let host = dir.join("host");
+    std::fs::create_dir_all(&host).unwrap();
+    let cpp = host.join("main.cpp");
+    std::fs::write(&cpp, "int main() { return 0; }\n").unwrap();
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(cpp.clone());
+        assert!(
+            app.embedded_project.is_none(),
+            "a plain folder is a host project"
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("btn-upload").is_none(),
+        "no Upload button for a host project"
+    );
+    assert!(cx.debug_bounds("btn-build").is_some(), "Build is back");
+    assert!(cx.debug_bounds("btn-run").is_some(), "Run is back");
+    assert!(cx.debug_bounds("board-build").is_none(), "no BOARD section");
+    assert!(cx.debug_bounds("wg3d-open").is_some(), "TRAINING is back");
+    assert!(
+        cx.debug_bounds("counters-write").is_some(),
+        "COUNTERS is back"
+    );
 }
 
 /// Hardware mode swaps the runtime sidebar for the wave panel and drops the
@@ -3568,10 +3964,22 @@ async fn hardware_mode_swaps_wave_panel_for_runtime_sidebar(cx: &mut TestAppCont
     });
     cx.run_until_parked();
 
-    assert!(cx.debug_bounds("wave-panel").is_some(), "wave panel must render");
-    assert!(cx.debug_bounds("wave-run-tb").is_some(), "Run testbench must render");
-    assert!(cx.debug_bounds("hw-run").is_some(), "the sim Run/Pause must render");
-    assert!(cx.debug_bounds("runtime-sidebar").is_none(), "no runtime sidebar");
+    assert!(
+        cx.debug_bounds("wave-panel").is_some(),
+        "wave panel must render"
+    );
+    assert!(
+        cx.debug_bounds("wave-run-tb").is_some(),
+        "Run testbench must render"
+    );
+    assert!(
+        cx.debug_bounds("hw-run").is_some(),
+        "the sim Run/Pause must render"
+    );
+    assert!(
+        cx.debug_bounds("runtime-sidebar").is_none(),
+        "no runtime sidebar"
+    );
     assert!(cx.debug_bounds("btn-build").is_none(), "no Build button");
     assert!(cx.debug_bounds("btn-run").is_none(), "no Run button");
     assert!(cx.debug_bounds("btn-debug").is_none(), "no Debug button");
@@ -3634,16 +4042,34 @@ async fn wave_panel_lists_rows_and_a_click_sets_the_cursor(cx: &mut TestAppConte
 
     app.update_in(cx, |app, _w, _cx| {
         let wave = &app.hw.as_ref().unwrap().wave;
-        assert_eq!(wave.rows, vec![0, 1], "the testbench scope's signals are the rows");
+        assert_eq!(
+            wave.rows,
+            vec![0, 1],
+            "the testbench scope's signals are the rows"
+        );
         assert!(wave.cursor.is_none());
-        assert_eq!(wave.read_time(), 20, "with no cursor the values read at the end");
+        assert_eq!(
+            wave.read_time(),
+            20,
+            "with no cursor the values read at the end"
+        );
     });
     assert!(cx.debug_bounds("wave-row-0").is_some(), "clk row renders");
     assert!(cx.debug_bounds("wave-row-1").is_some(), "cnt row renders");
 
-    let canvas = cx.debug_bounds("wave-canvas").expect("trace canvas painted");
-    cx.simulate_mouse_down(canvas.center(), gpui::MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_up(canvas.center(), gpui::MouseButton::Left, Modifiers::default());
+    let canvas = cx
+        .debug_bounds("wave-canvas")
+        .expect("trace canvas painted");
+    cx.simulate_mouse_down(
+        canvas.center(),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_up(
+        canvas.center(),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
     cx.run_until_parked();
     app.update_in(cx, |app, _w, _cx| {
         let wave = &app.hw.as_ref().unwrap().wave;
@@ -3653,7 +4079,10 @@ async fn wave_panel_lists_rows_and_a_click_sets_the_cursor(cx: &mut TestAppConte
         // The row that reads `cnt` at the cursor shows the value in force.
         let file = wave.file.as_ref().unwrap();
         let cnt = file.signals[1].value_at(c).map(|v| v.label(4));
-        assert!(matches!(cnt.as_deref(), Some("0") | Some("5")), "cnt reads at the cursor: {cnt:?}");
+        assert!(
+            matches!(cnt.as_deref(), Some("0") | Some("5")),
+            "cnt reads at the cursor: {cnt:?}"
+        );
     });
 }
 
@@ -3699,7 +4128,11 @@ async fn wave_rows_reset_when_the_signal_set_changes(cx: &mut TestAppContext) {
             .iter()
             .map(|&i| wave.file.as_ref().unwrap().signals[i].name.clone())
             .collect();
-        assert_eq!(names, vec!["clk", "a", "out"], "rows restart from the new testbench scope");
+        assert_eq!(
+            names,
+            vec!["clk", "a", "out"],
+            "rows restart from the new testbench scope"
+        );
     });
 }
 
@@ -3739,9 +4172,12 @@ async fn save_in_hardware_mode_triggers_recompile_command(cx: &mut TestAppContex
     cx.run_until_parked();
     while hw_rx.try_recv().is_ok() {}
 
-    app.update_in(cx, |app, _w, _cx| {
-        app.editor_save();
-        assert!(app.hw.as_ref().unwrap().compiling, "save marks the panel compiling");
+    app.update_in(cx, |app, _w, cx| {
+        app.editor_save(cx);
+        assert!(
+            app.hw.as_ref().unwrap().compiling,
+            "save marks the panel compiling"
+        );
     });
     let mut cmds = Vec::new();
     while let Ok(c) = hw_rx.try_recv() {
@@ -3853,14 +4289,54 @@ async fn schematic_tab_renders_the_netlist(cx: &mut TestAppContext) {
         let nl = Netlist {
             top: "blink".into(),
             nodes: vec![
-                NetNode { id: 0, kind: NodeKind::Input, label: "clk".into(), width: 1, clock: None, layer: 0 },
-                NetNode { id: 1, kind: NodeKind::Reg, label: "count".into(), width: 26, clock: Some("clk".into()), layer: 1 },
-                NetNode { id: 2, kind: NodeKind::Op, label: "~".into(), width: 5, clock: None, layer: 1 },
-                NetNode { id: 3, kind: NodeKind::Output, label: "led".into(), width: 5, clock: None, layer: 2 },
+                NetNode {
+                    id: 0,
+                    kind: NodeKind::Input,
+                    label: "clk".into(),
+                    width: 1,
+                    clock: None,
+                    layer: 0,
+                },
+                NetNode {
+                    id: 1,
+                    kind: NodeKind::Reg,
+                    label: "count".into(),
+                    width: 26,
+                    clock: Some("clk".into()),
+                    layer: 1,
+                },
+                NetNode {
+                    id: 2,
+                    kind: NodeKind::Op,
+                    label: "~".into(),
+                    width: 5,
+                    clock: None,
+                    layer: 1,
+                },
+                NetNode {
+                    id: 3,
+                    kind: NodeKind::Output,
+                    label: "led".into(),
+                    width: 5,
+                    clock: None,
+                    layer: 2,
+                },
             ],
             edges: vec![
-                NetEdge { from: 1, to: 2, to_pin: 0, label: Some("[25:21]".into()), width: 5 },
-                NetEdge { from: 2, to: 3, to_pin: 0, label: None, width: 5 },
+                NetEdge {
+                    from: 1,
+                    to: 2,
+                    to_pin: 0,
+                    label: Some("[25:21]".into()),
+                    width: 5,
+                },
+                NetEdge {
+                    from: 2,
+                    to: 3,
+                    to_pin: 0,
+                    label: None,
+                    width: 5,
+                },
             ],
         };
         app.apply_app_event(AppEvent::Hw(HwEvent::Netlist(nl)));
@@ -3901,16 +4377,68 @@ async fn schematic_gate_view_toggles_and_renders(cx: &mut TestAppContext) {
         let nl = Netlist {
             top: "blink".into(),
             nodes: vec![
-                NetNode { id: 0, kind: NodeKind::Input, label: "a".into(), width: 2, clock: None, layer: 0 },
-                NetNode { id: 1, kind: NodeKind::Op, label: "&".into(), width: 1, clock: None, layer: 1 },
-                NetNode { id: 2, kind: NodeKind::Reg, label: "q".into(), width: 1, clock: Some("clk".into()), layer: 0 },
-                NetNode { id: 3, kind: NodeKind::Output, label: "y".into(), width: 1, clock: None, layer: 2 },
+                NetNode {
+                    id: 0,
+                    kind: NodeKind::Input,
+                    label: "a".into(),
+                    width: 2,
+                    clock: None,
+                    layer: 0,
+                },
+                NetNode {
+                    id: 1,
+                    kind: NodeKind::Op,
+                    label: "&".into(),
+                    width: 1,
+                    clock: None,
+                    layer: 1,
+                },
+                NetNode {
+                    id: 2,
+                    kind: NodeKind::Reg,
+                    label: "q".into(),
+                    width: 1,
+                    clock: Some("clk".into()),
+                    layer: 0,
+                },
+                NetNode {
+                    id: 3,
+                    kind: NodeKind::Output,
+                    label: "y".into(),
+                    width: 1,
+                    clock: None,
+                    layer: 2,
+                },
             ],
             edges: vec![
-                NetEdge { from: 0, to: 1, to_pin: 0, label: Some("[0]".into()), width: 1 },
-                NetEdge { from: 0, to: 1, to_pin: 1, label: Some("[1]".into()), width: 1 },
-                NetEdge { from: 1, to: 2, to_pin: 0, label: None, width: 1 },
-                NetEdge { from: 2, to: 3, to_pin: 0, label: None, width: 1 },
+                NetEdge {
+                    from: 0,
+                    to: 1,
+                    to_pin: 0,
+                    label: Some("[0]".into()),
+                    width: 1,
+                },
+                NetEdge {
+                    from: 0,
+                    to: 1,
+                    to_pin: 1,
+                    label: Some("[1]".into()),
+                    width: 1,
+                },
+                NetEdge {
+                    from: 1,
+                    to: 2,
+                    to_pin: 0,
+                    label: None,
+                    width: 1,
+                },
+                NetEdge {
+                    from: 2,
+                    to: 3,
+                    to_pin: 0,
+                    label: None,
+                    width: 1,
+                },
             ],
         };
         app.apply_app_event(AppEvent::Hw(HwEvent::GateNetlist(nl)));
@@ -3968,8 +4496,14 @@ async fn markdown_preview_edits_in_both_views(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     // The preview opens by itself on a Markdown tab.
-    assert!(cx.debug_bounds("markdown-panel").is_some(), "panel opens on the .md tab");
-    assert!(cx.debug_bounds("md-block-0").is_some(), "heading block rendered");
+    assert!(
+        cx.debug_bounds("markdown-panel").is_some(),
+        "panel opens on the .md tab"
+    );
+    assert!(
+        cx.debug_bounds("md-block-0").is_some(),
+        "heading block rendered"
+    );
 
     // A click on the heading block enters preview-edit mode: the caret moves
     // to the block's first row and the block shows raw source.
@@ -3980,7 +4514,10 @@ async fn markdown_preview_edits_in_both_views(cx: &mut TestAppContext) {
         assert!(app.md_edit, "preview click enters edit mode");
         assert_eq!(app.editor.active_tab().unwrap().caret_point().row, 0);
     });
-    assert!(cx.debug_bounds("md-raw-0").is_some(), "clicked block shows raw source");
+    assert!(
+        cx.debug_bounds("md-raw-0").is_some(),
+        "clicked block shows raw source"
+    );
 
     // Typing goes through the editor pipeline into the shared buffer.
     cx.simulate_keystrokes("cmd-right");
@@ -4402,7 +4939,10 @@ async fn header_stub_completion_fills_a_definition(cx: &mut TestAppContext) {
     );
     cx.simulate_input("int ad");
     app.update_in(cx, |app, _w, _cx| {
-        let c = app.completion.as_ref().expect("popup opened for the header stub");
+        let c = app
+            .completion
+            .as_ref()
+            .expect("popup opened for the header stub");
         let item = c.current().expect("a stub is selected");
         assert_eq!(item.label, "int add(int a, int b)");
         assert_eq!(item.detail.as_deref(), Some("implement · math.h"));
@@ -4421,7 +4961,11 @@ async fn header_stub_completion_fills_a_definition(cx: &mut TestAppContext) {
         assert_eq!(tab.line(4), "    ");
         assert_eq!(tab.line(5), "}");
         let caret = tab.caret_point();
-        assert_eq!((caret.row, caret.col), (4, 4), "caret sits on the body line");
+        assert_eq!(
+            (caret.row, caret.col),
+            (4, 4),
+            "caret sits on the body line"
+        );
     });
 }
 
@@ -4507,7 +5051,10 @@ async fn header_stub_hands_off_to_ghost_body(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     app.update_in(cx, |app, _w, _cx| {
         assert!(app.completion.is_none(), "popup closed on stub accept");
-        assert!(app.ghost.is_none(), "old ghost cleared; body request in flight");
+        assert!(
+            app.ghost.is_none(),
+            "old ghost cleared; body request in flight"
+        );
         let tab = app.editor.active_tab().unwrap();
         assert_eq!(tab.line(2), "int add(int a, int b) {");
         assert_eq!((tab.caret_point().row, tab.caret_point().col), (3, 4));
@@ -4520,7 +5067,10 @@ async fn header_stub_hands_off_to_ghost_body(cx: &mut TestAppContext) {
         assert_eq!(g.anchor, (3, 4), "ghost sits on the stub's body line");
         assert!(app.completion.is_none(), "no popup reopened by the ghost");
     });
-    assert!(cx.debug_bounds("ghost-run").is_some(), "ghost paints on the body line");
+    assert!(
+        cx.debug_bounds("ghost-run").is_some(),
+        "ghost paints on the body line"
+    );
 
     cx.simulate_keystrokes("tab");
     app.update_in(cx, |app, _w, _cx| {
@@ -4544,14 +5094,20 @@ async fn ghost_tab_closes_the_stub_popup(cx: &mut TestAppContext) {
     deliver_ghost(&app, cx, "d(int a, int b) {");
     app.update_in(cx, |app, _w, _cx| {
         assert!(app.ghost.is_some(), "ghost shows next to the open popup");
-        assert!(app.completion.is_some(), "popup stays open beside the ghost");
+        assert!(
+            app.completion.is_some(),
+            "popup stays open beside the ghost"
+        );
     });
 
     cx.simulate_keystrokes("tab");
     app.update_in(cx, |app, _w, _cx| {
         let tab = app.editor.active_tab().unwrap();
         assert_eq!(tab.line(2), "int add(int a, int b) {", "Tab took the ghost");
-        assert!(app.completion.is_none(), "popup closed with the ghost accept");
+        assert!(
+            app.completion.is_none(),
+            "popup closed with the ghost accept"
+        );
     });
 
     // A second Enter now only inserts a newline: nothing stale is applied.
@@ -4560,7 +5116,9 @@ async fn ghost_tab_closes_the_stub_popup(cx: &mut TestAppContext) {
         let tab = app.editor.active_tab().unwrap();
         assert_eq!(tab.line(2), "int add(int a, int b) {");
         assert!(
-            !tab.buffer.to_string().contains("int add(int a, int b) {int add"),
+            !tab.buffer
+                .to_string()
+                .contains("int add(int a, int b) {int add"),
             "no stub landed on top of the ghost text"
         );
     });
@@ -4582,7 +5140,10 @@ async fn enter_prefers_stub_while_ghost_is_up(cx: &mut TestAppContext) {
         assert_eq!(tab.line(3), "    ");
         assert_eq!(tab.line(4), "}");
         assert!(app.completion.is_none());
-        assert!(app.ghost.is_none(), "the pre-accept ghost never survives the stub");
+        assert!(
+            app.ghost.is_none(),
+            "the pre-accept ghost never survives the stub"
+        );
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4610,18 +5171,27 @@ async fn trace_bundle_opens_runtime_trace_section(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     app.update_in(cx, |app, _w, cx| {
-        assert!(app.runtime_visible, "the sidebar opens so the section is visible");
+        assert!(
+            app.runtime_visible,
+            "the sidebar opens so the section is visible"
+        );
         let state = app.trace.as_ref().expect("a TRACE section is pending");
         assert_eq!(state.path, bundle);
         assert!(state.result.is_none(), "still exporting");
-        assert!(app.editor.active_tab().is_none(), "a bundle never becomes a buffer");
+        assert!(
+            app.editor.active_tab().is_none(),
+            "a bundle never becomes a buffer"
+        );
 
         let stale = app.trace_gen - 1;
         app.apply_app_event(AppEvent::Trace {
             generation: stale,
             result: Err("old".into()),
         });
-        assert!(app.trace.as_ref().unwrap().result.is_none(), "stale generations drop");
+        assert!(
+            app.trace.as_ref().unwrap().result.is_none(),
+            "stale generations drop"
+        );
 
         let analysis = TraceAnalysis {
             path: bundle.clone(),
@@ -4633,7 +5203,15 @@ async fn trace_bundle_opens_runtime_trace_section(cx: &mut TestAppContext) {
             generation: app.trace_gen,
             result: Ok(Arc::new(analysis)),
         });
-        let got = app.trace.as_ref().unwrap().result.as_ref().unwrap().as_ref().unwrap();
+        let got = app
+            .trace
+            .as_ref()
+            .unwrap()
+            .result
+            .as_ref()
+            .unwrap()
+            .as_ref()
+            .unwrap();
         assert_eq!(got.describe(), "CPU Counters");
 
         app.clear_trace();
@@ -4668,7 +5246,11 @@ async fn counters_picker_adds_removes_and_persists(cx: &mut TestAppContext) {
         }
         assert_eq!(app.counters.query, "inst_branch");
         assert!(app.counters_key(&Keystroke::parse("enter").unwrap()));
-        assert!(app.counters.events.iter().any(|e| e == "INST_BRANCH"), "{:?}", app.counters.events);
+        assert!(
+            app.counters.events.iter().any(|e| e == "INST_BRANCH"),
+            "{:?}",
+            app.counters.events
+        );
         assert!(app.counters.query.is_empty());
 
         let cmd = app.counters_command();
@@ -4723,7 +5305,10 @@ async fn csv_tab_toggles_chart_and_cycles_columns(cx: &mut TestAppContext) {
         // Same version, same config: prepare keeps both caches.
         let before = std::sync::Arc::as_ptr(&chart);
         app.csv_prepare();
-        assert_eq!(std::sync::Arc::as_ptr(&app.csv.chart.as_ref().unwrap().3), before);
+        assert_eq!(
+            std::sync::Arc::as_ptr(&app.csv.chart.as_ref().unwrap().3),
+            before
+        );
         assert_eq!(app.csv.table.as_ref().unwrap().1, v1);
 
         // A menu pick rebuilds the chart from the cached table and closes
@@ -4751,12 +5336,33 @@ async fn csv_tab_toggles_chart_and_cycles_columns(cx: &mut TestAppContext) {
         let full = app.csv_view_range().unwrap();
         app.csv_zoom(300.0, 0.5); // cursor at the middle
         let v = app.csv_view_range().unwrap();
-        assert!(v.0 > full.0 && v.1 < full.1, "zoomed in: {v:?} inside {full:?}");
+        assert!(
+            v.0 > full.0 && v.1 < full.1,
+            "zoomed in: {v:?} inside {full:?}"
+        );
         assert!(app.csv.view.is_some());
-        app.csv.drag = Some((300.0, v));
-        app.csv_pan_to(200.0); // mouse moved left: view moves right
+        app.csv_pan_by(-100.0); // wheel moved left: view moves right
         let p = app.csv_view_range().unwrap();
-        assert!(p.0 > v.0 && p.1 - p.0 - (v.1 - v.0) < 1e-9, "panned: {p:?} from {v:?}");
+        assert!(
+            p.0 > v.0 && p.1 - p.0 - (v.1 - v.0) < 1e-9,
+            "panned: {p:?} from {v:?}"
+        );
+        // A drag over the right half of the plot zooms to that half.
+        app.csv_select_start(300.0);
+        app.csv_select_to(500.0);
+        assert_eq!(app.csv.select, Some((300.0, 500.0)));
+        app.csv_select_end();
+        let z = app.csv_view_range().unwrap();
+        assert!(app.csv.select.is_none());
+        assert!(
+            (z.0 - (p.0 + p.1) / 2.0).abs() < 1e-9 && (z.1 - p.1).abs() < 1e-9,
+            "selected: {z:?} of {p:?}"
+        );
+        // A click without travel keeps the view.
+        app.csv_select_start(400.0);
+        app.csv_select_to(402.0);
+        app.csv_select_end();
+        assert_eq!(app.csv_view_range().unwrap(), z, "a short drag is a click");
         app.csv.hover_x = Some(300.0);
         let (_, pts) = app.csv_hover_points().expect("a readout at the hover");
         assert_eq!(pts.len(), 1, "one series after group none");
@@ -4801,16 +5407,1126 @@ async fn clean_tabs_reload_when_the_file_changes_on_disk(cx: &mut TestAppContext
     });
     cx.run_until_parked();
     app.update_in(cx, |app, _w, cx| {
-        assert_eq!(app.csv.chart.as_ref().unwrap().3.series[0].sum_y, 10000.0, "the chart follows the disk");
+        assert_eq!(
+            app.csv.chart.as_ref().unwrap().3.series[0].sum_y,
+            10000.0,
+            "the chart follows the disk"
+        );
 
         // A dirty tab is left alone.
         app.open_file(src.clone());
-        app.editor.active_tab_mut().unwrap().buffer.edit(0..0, "// edit\n");
+        app.editor
+            .active_tab_mut()
+            .unwrap()
+            .buffer
+            .edit(0..0, "// edit\n");
         assert!(app.editor.active_tab().unwrap().buffer.is_dirty());
         std::fs::write(&src, "int changed;\n").unwrap();
         app.apply_app_event(AppEvent::TreeChanged);
-        assert!(app.editor.active_tab().unwrap().buffer.to_string().starts_with("// edit"), "edits survive");
+        assert!(
+            app.editor
+                .active_tab()
+                .unwrap()
+                .buffer
+                .to_string()
+                .starts_with("// edit"),
+            "edits survive"
+        );
         cx.notify();
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ── Terminal click-to-run ────────────────────────────────────────────────────
+
+/// The lines a Claude Code reply leaves in the grid: a bullet, three
+/// commands (one in a two-line block), prose, and the prompt at the bottom.
+/// Row indices are into this list; `TERM_SCRIPT_FILLER` prose rows follow the
+/// reply so the commands can end up in scrollback at a small panel height.
+const TERM_SCRIPT_HEAD: &[&str] = &[
+    "⏺ Build it first.",
+    "",
+    "  cargo build --release",
+    "",
+    "  Then check the tree.",
+    "",
+    "  git status",
+    "  ls -la probe",
+    "",
+    "✻ Worked for 2s",
+];
+const TERM_SCRIPT_FILLER: usize = 30;
+
+fn term_script() -> Vec<String> {
+    let mut lines: Vec<String> = TERM_SCRIPT_HEAD.iter().map(|s| s.to_string()).collect();
+    for i in 0..TERM_SCRIPT_FILLER {
+        lines.push(format!("  output line {i} of the tool"));
+    }
+    lines.push("❯ ".to_string());
+    lines
+}
+
+/// Lay the script out the way the engine would for a `cols`×`rows` grid: the
+/// last `rows` lines are the viewport, everything above is scrollback.
+fn term_snapshot(cols: usize, rows: usize) -> jade_term::GridSnapshot {
+    use jade_term::{Cell, CellFlags, Color, Cursor, GridSnapshot};
+    let row = |s: &str| -> Vec<Cell> {
+        let mut r: Vec<Cell> = s
+            .chars()
+            .map(|ch| Cell {
+                ch,
+                fg: Color::Default,
+                bg: Color::Default,
+                flags: CellFlags::default(),
+            })
+            .collect();
+        r.resize(cols, Cell::default());
+        r
+    };
+    let lines = term_script();
+    let split = lines.len().saturating_sub(rows);
+    let mut cells: Vec<Vec<Cell>> = lines[split..].iter().map(|s| row(s)).collect();
+    while cells.len() < rows {
+        cells.push(row(""));
+    }
+    GridSnapshot {
+        cols,
+        rows,
+        cursor: Cursor {
+            col: 2,
+            line: (lines.len() - split).saturating_sub(1),
+            visible: true,
+        },
+        cells,
+        scrollback: lines[..split].iter().map(|s| row(s)).collect(),
+        app_cursor: false,
+        bracketed_paste: true,
+    }
+}
+
+/// The grid geometry the panel's resize canvas last derived (what the engine
+/// would be told), unpacked to `(cols, rows)`.
+fn term_fit(app: &JadeApp) -> (usize, usize) {
+    let packed = app
+        .term_last_size
+        .load(std::sync::atomic::Ordering::Relaxed);
+    ((packed >> 16) as usize, (packed & 0xffff) as usize)
+}
+
+/// Replace the synthetic terminal's snapshot with one that fits the grid the
+/// panel last measured, like the engine does after a resize.
+fn term_refit(app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext) -> (usize, usize) {
+    let (cols, rows) = app.update_in(cx, |app, _w, cx| {
+        let (cols, rows) = term_fit(app);
+        assert!(
+            cols > 10 && rows > 2,
+            "panel measured a grid: {cols}x{rows}"
+        );
+        app.terms[0].snapshot = Some(term_snapshot(cols, rows));
+        cx.notify();
+        (cols, rows)
+    });
+    cx.run_until_parked();
+    (cols, rows)
+}
+
+/// Logical row of a script line, and its display row for a `rows`-high
+/// viewport scrolled up by `back` rows (`None` when off screen).
+fn term_display_row(line: usize, rows: usize, back: usize) -> Option<usize> {
+    let total = term_script().len();
+    let top = total.saturating_sub(rows).saturating_sub(back);
+    (line >= top && line < top + rows).then(|| line - top)
+}
+
+/// A window point in the middle of display row `disp`, a couple of cells in.
+fn term_point(body: gpui::Bounds<gpui::Pixels>, disp: usize) -> gpui::Point<gpui::Pixels> {
+    use crate::panels::terminal_panel::CELL_H;
+    point(
+        body.origin.x + px(20.),
+        body.origin.y + px(disp as f32 * CELL_H + CELL_H / 2.0),
+    )
+}
+
+/// Open the TERMINAL strip on a synthetic session (no PTY, no threads) with a
+/// deterministic command set, and paint once so the grid is measured.
+fn term_open(app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext, file: &PathBuf) {
+    use crate::panels::term_commands::KnownCommands;
+    use crate::panels::terminal_panel::TermSession;
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        app.known_commands = Arc::new(KnownCommands::from_names(&["cargo", "git", "ls"]));
+        // The app opened a real shell at startup; close it so the only
+        // session is the synthetic one and no PTY thread feeds the grid.
+        for id in app.terms.iter().map(|s| s.id).collect::<Vec<_>>() {
+            app.term.destroy(id);
+        }
+        app.terms.clear();
+        app.terms.push(TermSession::new(99, "jade-ide".into(), 0));
+        app.term_index = 0;
+        app.bottom_view = crate::app::BottomView::Terminal;
+        app.output_visible = true;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // The strip slides open on the wall clock (`SIDEBAR_SLIDE_MS`); wait it
+    // out and paint twice so the body, the resize canvas, and the hit math all
+    // see the strip at its full height.
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    for _ in 0..2 {
+        app.update_in(cx, |_app, _w, cx| cx.notify());
+        cx.run_until_parked();
+    }
+}
+
+/// Hover over a command line in the terminal grid shows the run mark on that
+/// display row; prose rows show nothing. The mark follows the row through a
+/// panel resize (rows change, commands move or leave the viewport), a window
+/// resize (the body moves), and scrollback (rows shift by one cell height per
+/// wheel line, and the row leaves at the top).
+#[gpui::test]
+async fn terminal_run_mark_tracks_resize_and_scroll(cx: &mut TestAppContext) {
+    use crate::panels::terminal_panel::CELL_H;
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    term_open(&app, cx, &file);
+
+    // A tall panel: every script line fits, the commands sit in the viewport.
+    app.update_in(cx, |app, _w, cx| {
+        app.bottom_height = 900.;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (_, rows) = term_refit(&app, cx);
+    assert!(
+        rows >= term_script().len(),
+        "tall panel shows the whole script ({rows} rows)"
+    );
+    let body = cx
+        .debug_bounds("terminal-body")
+        .expect("terminal body painted");
+
+    // Hover the `cargo build --release` row: the mark sits on that row.
+    let disp = term_display_row(2, rows, 0).unwrap();
+    cx.simulate_mouse_move(term_point(body, disp), None, Modifiers::default());
+    let mark = cx
+        .debug_bounds("term-run-mark")
+        .expect("mark on hover over a command");
+    assert_eq!(
+        mark.origin.y,
+        body.origin.y + px(disp as f32 * CELL_H),
+        "mark on the hovered row"
+    );
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(
+            app.terms[0].hover.as_ref().map(|h| h.text.as_str()),
+            Some("cargo build --release")
+        );
+    });
+
+    // Prose rows and the prompt show nothing.
+    for line in [0usize, 4, 9, 12, term_script().len() - 1] {
+        let d = term_display_row(line, rows, 0).unwrap();
+        cx.simulate_mouse_move(term_point(body, d), None, Modifiers::default());
+        assert!(
+            cx.debug_bounds("term-run-mark").is_none(),
+            "no mark over script line {line}"
+        );
+    }
+
+    // The second command block: both rows are their own targets.
+    for (line, text) in [(6usize, "git status"), (7usize, "ls -la probe")] {
+        let d = term_display_row(line, rows, 0).unwrap();
+        cx.simulate_mouse_move(term_point(body, d), None, Modifiers::default());
+        let m = cx
+            .debug_bounds("term-run-mark")
+            .expect("mark over the block");
+        assert_eq!(m.origin.y, body.origin.y + px(d as f32 * CELL_H));
+        app.update_in(cx, |app, _w, _cx| {
+            assert_eq!(
+                app.terms[0].hover.as_ref().map(|h| h.text.as_str()),
+                Some(text)
+            );
+        });
+    }
+
+    // Off the grid (above the body) the hover clears.
+    cx.simulate_mouse_move(
+        point(body.origin.x + px(20.), body.origin.y - px(40.)),
+        None,
+        Modifiers::default(),
+    );
+    assert!(
+        cx.debug_bounds("term-run-mark").is_none(),
+        "no mark when the mouse leaves the grid"
+    );
+
+    // Window resize: the panel keeps its height but the body moves with the
+    // window's bottom edge; the mark re-anchors to the new body origin.
+    cx.simulate_resize(gpui::size(px(1100.), px(1000.)));
+    cx.run_until_parked();
+    let (_, rows2) = term_refit(&app, cx);
+    let body2 = cx
+        .debug_bounds("terminal-body")
+        .expect("terminal body after window resize");
+    assert_ne!(
+        body2.origin.y, body.origin.y,
+        "the body moved with the window"
+    );
+    let disp2 = term_display_row(2, rows2, 0).unwrap();
+    cx.simulate_mouse_move(term_point(body2, disp2), None, Modifiers::default());
+    let mark2 = cx
+        .debug_bounds("term-run-mark")
+        .expect("mark after window resize");
+    assert_eq!(mark2.origin.y, body2.origin.y + px(disp2 as f32 * CELL_H));
+
+    // Panel resize to a short strip: fewer rows, the commands fall into
+    // scrollback, and no display row carries a mark any more.
+    app.update_in(cx, |app, _w, cx| {
+        app.bottom_height = 160.;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (_, rows3) = term_refit(&app, cx);
+    assert!(rows3 < rows2, "the strip shrank ({rows2} -> {rows3} rows)");
+    assert!(
+        term_display_row(2, rows3, 0).is_none(),
+        "the build command is now in scrollback"
+    );
+    let body3 = cx
+        .debug_bounds("terminal-body")
+        .expect("terminal body after panel resize");
+    for d in 0..rows3 {
+        cx.simulate_mouse_move(term_point(body3, d), None, Modifiers::default());
+        assert!(
+            cx.debug_bounds("term-run-mark").is_none(),
+            "no mark on display row {d} of the short strip"
+        );
+    }
+
+    // Scroll up until the build command is the top row: the mark returns on
+    // row 0. One more wheel line moves it down by one cell height.
+    let total = term_script().len();
+    let back = total - rows3 - 2; // logical row 2 becomes the top row
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: term_point(body3, 1),
+        delta: gpui::ScrollDelta::Lines(point(0., back as f32)),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.terms[0].scroll_back, back)
+    });
+    assert_eq!(term_display_row(2, rows3, back), Some(0));
+    cx.simulate_mouse_move(term_point(body3, 0), None, Modifiers::default());
+    let m = cx
+        .debug_bounds("term-run-mark")
+        .expect("mark once scrolled into view");
+    assert_eq!(m.origin.y, body3.origin.y);
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(
+            app.terms[0].hover.as_ref().map(|h| h.text.as_str()),
+            Some("cargo build --release")
+        );
+    });
+
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: term_point(body3, 1),
+        delta: gpui::ScrollDelta::Lines(point(0., 1.)),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    assert_eq!(term_display_row(2, rows3, back + 1), Some(1));
+    // The mouse did not move, so row 0 is now the blank line above: no mark.
+    cx.simulate_mouse_move(term_point(body3, 0), None, Modifiers::default());
+    assert!(
+        cx.debug_bounds("term-run-mark").is_none(),
+        "the blank line above took row 0"
+    );
+    cx.simulate_mouse_move(term_point(body3, 1), None, Modifiers::default());
+    let m = cx.debug_bounds("term-run-mark").expect("mark one row down");
+    assert_eq!(m.origin.y, body3.origin.y + px(CELL_H));
+
+    // Scroll back to the live bottom: the command leaves through the top.
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: term_point(body3, 1),
+        delta: gpui::ScrollDelta::Lines(point(0., -((back + 1) as f32))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| assert_eq!(app.terms[0].scroll_back, 0));
+    cx.simulate_mouse_move(term_point(body3, 1), None, Modifiers::default());
+    assert!(
+        cx.debug_bounds("term-run-mark").is_none(),
+        "back at the bottom the command is gone"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A single click on a command runs it at once, with the `!` prefix because
+/// the grid is a Claude Code session; a click on prose does nothing; a drag
+/// selects and never runs. A sensitive command ignores a single click and
+/// runs on the second click of a double click. ⌘-click asks for a new tab.
+#[gpui::test]
+async fn terminal_click_runs_and_sensitive_needs_a_double_click(cx: &mut TestAppContext) {
+    use crate::panels::term_run::RunTarget;
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    term_open(&app, cx, &file);
+    app.update_in(cx, |app, _w, cx| {
+        app.known_commands = Arc::new(crate::panels::term_commands::KnownCommands::from_names(&[
+            "cargo", "git", "ls", "rm",
+        ]));
+        app.bottom_height = 900.;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (cols, rows) = term_refit(&app, cx);
+    // Put a sensitive command on the blank line after `ls -la probe`.
+    app.update_in(cx, |app, _w, cx| {
+        let snap = app.terms[0].snapshot.as_mut().unwrap();
+        let n = snap.scrollback.len();
+        let line = 8usize; // blank line in the script head
+        let row = if line < n {
+            &mut snap.scrollback[line]
+        } else {
+            &mut snap.cells[line - n]
+        };
+        for (i, ch) in "  rm -rf target".chars().enumerate() {
+            row[i].ch = ch;
+        }
+        assert!(cols > 20);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let body = cx
+        .debug_bounds("terminal-body")
+        .expect("terminal body painted");
+
+    // Click prose: nothing runs.
+    cx.simulate_click(
+        term_point(body, term_display_row(4, rows, 0).unwrap()),
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.term_last_run.is_none(), "prose click runs nothing")
+    });
+
+    // Click the build command: it runs at once through the `!` prefix.
+    let target = term_point(body, term_display_row(2, rows, 0).unwrap());
+    cx.simulate_click(target, Modifiers::default());
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        let plan = app
+            .term_last_run
+            .take()
+            .expect("a single click runs a plain command");
+        assert_eq!(plan.target, RunTarget::Same);
+        assert_eq!(
+            plan.stages,
+            vec![
+                b"!".to_vec(),
+                b" cargo build --release".to_vec(),
+                b"\r".to_vec()
+            ]
+        );
+        assert!(
+            app.terms[0].sel.is_none(),
+            "a plain click leaves no selection"
+        );
+    });
+
+    // A drag across the command selects text and runs nothing.
+    let from = target;
+    let to = point(from.x + px(60.), from.y);
+    cx.simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.term_last_run.is_none(), "a drag never runs");
+        assert!(app.terms[0].sel.is_some(), "a drag selects");
+    });
+
+    // The sensitive command: hover says so, a single click does nothing, the
+    // second click of a double click runs it.
+    let danger = term_point(body, term_display_row(8, rows, 0).unwrap());
+    cx.simulate_mouse_move(danger, None, Modifiers::default());
+    app.update_in(cx, |app, _w, _cx| {
+        let h = app.terms[0].hover.as_ref().expect("hover over rm");
+        assert_eq!(h.text, "rm -rf target");
+        assert!(h.sensitive);
+    });
+    assert!(
+        cx.debug_bounds("term-run-mark").is_some(),
+        "mark over the sensitive command"
+    );
+    cx.simulate_click(danger, Modifiers::default());
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.term_last_run.is_none(), "one click must not run rm")
+    });
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: danger,
+        modifiers: Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: danger,
+        modifiers: Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        let plan = app
+            .term_last_run
+            .take()
+            .expect("the double click runs the sensitive command");
+        assert_eq!(plan.stages[1], b" rm -rf target".to_vec());
+    });
+
+    // A double click on a plain command runs it once, on the first click only.
+    cx.simulate_click(target, Modifiers::default());
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.term_last_run.take().is_some())
+    });
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: target,
+        modifiers: Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: target,
+        modifiers: Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(
+            app.term_last_run.is_none(),
+            "the second click of a double click does not run a plain command again"
+        );
+        assert_eq!(app.terms.len(), 1, "no new tab without ⌘");
+    });
+
+    // The plan for a new tab drops the prefix (checked without a real shell).
+    let plan = crate::panels::term_run::run_plan("git status", true, RunTarget::NewTab);
+    assert_eq!(plan.stages, vec![b"git status".to_vec(), b"\r".to_vec()]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ⌘S on a C++ file under a `.clang-format` runs clang-format: the disk file,
+/// the buffer, and clangd all get the formatted text, the caret stays on the
+/// same token, and one undo brings the typed text back. Skips (passes) on a
+/// machine without clang-format.
+#[gpui::test]
+async fn save_formats_with_clang_format_when_a_config_exists(cx: &mut TestAppContext) {
+    if crate::clang_format::binary().is_none() {
+        eprintln!("clang-format not found; skipping");
+        return;
+    }
+    let (dir, file) = test_workspace();
+    std::fs::write(dir.join(".clang-format"), "BasedOnStyle: LLVM\n").unwrap();
+    let messy = "int main(){int alpha=1;\nreturn alpha;}\n";
+    std::fs::write(&file, messy).unwrap();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        cx.notify();
+    });
+    app.update_in(cx, |app, _w, cx| {
+        // Caret on the `a` of `alpha=1`.
+        let caret = messy.find("alpha=1").unwrap();
+        app.editor.active_tab_mut().unwrap().buffer.set_caret(caret);
+        app.editor_save(cx);
+        let tidy = "int main() {\n  int alpha = 1;\n  return alpha;\n}\n";
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(
+            tab.buffer.to_string(),
+            tidy,
+            "buffer holds the formatted text"
+        );
+        assert!(!tab.buffer.is_dirty(), "the save marks the buffer clean");
+        let new_caret = tab.buffer.selection().caret();
+        assert_eq!(
+            &tidy[new_caret..new_caret + 5],
+            "alpha",
+            "caret stays on alpha"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            tidy,
+            "disk holds the formatted text"
+        );
+        assert!(
+            app.output.iter().any(|l| l.contains("Saved")),
+            "the status line reports the save: {:?}",
+            app.output
+        );
+    });
+    app.update_in(cx, |app, _w, cx| {
+        assert!(
+            app.editor.active_tab_mut().unwrap().buffer.undo(),
+            "undo has a step"
+        );
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(
+            tab.buffer.to_string(),
+            messy,
+            "one undo restores the typed text"
+        );
+    });
+}
+
+/// With the switch off, ⌘S writes the buffer as typed even under a `.clang-format`.
+#[gpui::test]
+async fn save_skips_clang_format_when_the_switch_is_off(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    std::fs::write(dir.join(".clang-format"), "BasedOnStyle: LLVM\n").unwrap();
+    let messy = "int main(){int alpha=1;\nreturn alpha;}\n";
+    std::fs::write(&file, messy).unwrap();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.format_style = crate::clang_format::FormatStyle::Off;
+        app.open_file(file.clone());
+        app.editor_save(cx);
+        assert_eq!(app.editor.active_tab().unwrap().buffer.to_string(), messy);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), messy);
+    });
+}
+
+/// A built-in style chosen from the Format menu formats on ⌘S with no
+/// `.clang-format` in the project, and the choice persists in the `ui` blob.
+/// Skips (passes) on a machine without clang-format.
+#[gpui::test]
+async fn builtin_style_formats_on_save_and_persists(cx: &mut TestAppContext) {
+    use crate::clang_format::FormatStyle;
+
+    let (dir, file) = test_workspace();
+    let messy = "int main(){int alpha=1;\nreturn alpha;}\n";
+    std::fs::write(&file, messy).unwrap();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        assert!(
+            app.active_tab_formattable(),
+            "a .cpp tab shows the Format item"
+        );
+        assert_eq!(
+            app.format_style,
+            FormatStyle::Project,
+            "default is the project file"
+        );
+        app.toggle_format_menu();
+        assert!(app.format_menu_open);
+        app.set_format_style(FormatStyle::Google, cx);
+        assert!(!app.format_menu_open, "a choice closes the menu");
+        app.save_ui_state();
+    });
+    let ui = crate::workspace_state::load(&dir);
+    assert_eq!(
+        ui.format_style.as_deref(),
+        Some("google"),
+        "the style persists per workspace"
+    );
+
+    if crate::clang_format::binary().is_none() {
+        eprintln!("clang-format not found; skipping the save half");
+        return;
+    }
+    app.update_in(cx, |app, _w, cx| {
+        app.editor_save(cx);
+        let tidy = "int main() {\n  int alpha = 1;\n  return alpha;\n}\n";
+        assert_eq!(app.editor.active_tab().unwrap().buffer.to_string(), tidy);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), tidy);
+    });
+}
+
+// ── Embedded mode (docs/embedded-mode.md §3) ────────────────────────────────
+// These tests use no tool chain: the drivers are made but never run. The test
+// runtime is never driven, so a spawned driver job only queues.
+
+/// Put an Arduino sketch `blink/blink.ino` in `dir` and return the folder and
+/// the file.
+fn test_sketch(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+    let sketch = dir.join("blink");
+    std::fs::create_dir_all(&sketch).unwrap();
+    let ino = sketch.join("blink.ino");
+    std::fs::write(&ino, "void setup() {}\nvoid loop() {}\n").unwrap();
+    (sketch, ino)
+}
+
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.canonicalize().unwrap() == b.canonicalize().unwrap()
+}
+
+/// §3.1: a sketch folder is an Arduino project, a plain `.cpp` file is not,
+/// and hardware mode never detects.
+#[test]
+fn embedded_detection_follows_the_active_file() {
+    use jade_build::embedded::DriverId;
+
+    let (dir, file) = test_workspace();
+    let (sketch, ino) = test_sketch(&dir);
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+
+    app.open_file(file.clone());
+    assert_eq!(
+        app.embedded_project, None,
+        "a plain .cpp file is a host project"
+    );
+    assert!(app.embedded_driver.is_none());
+    assert!(app.embedded_clangd_args().is_empty());
+
+    app.open_file(ino.clone());
+    let (id, root) = app
+        .embedded_project
+        .clone()
+        .expect("the sketch is a project");
+    assert_eq!(id, DriverId::Arduino);
+    assert!(
+        same_dir(&root, &sketch),
+        "the root is the sketch folder: {root:?}"
+    );
+    assert_eq!(
+        app.embedded_driver.as_ref().map(|d| d.id()),
+        Some(DriverId::Arduino)
+    );
+    assert_eq!(
+        app.embedded.as_ref().and_then(|s| s.driver.as_deref()),
+        Some("arduino"),
+        "detection writes the driver setting when the user set none"
+    );
+    // §3.10: clangd gets the build directory and the cross compiler glob.
+    let args = app.embedded_clangd_args();
+    assert_eq!(args.len(), 2);
+    assert!(args[0].starts_with("--compile-commands-dir=") && args[0].ends_with(".jade-build"));
+    assert!(args[1].starts_with("--query-driver="));
+
+    // Back to the host file: the project goes away.
+    app.open_file(file.clone());
+    assert_eq!(app.embedded_project, None);
+
+    // Hardware mode never detects.
+    app.mode = crate::app::AppMode::Hardware;
+    app.open_file(ino);
+    assert_eq!(app.embedded_project, None);
+}
+
+/// §3.10: `.ino` goes to clangd as C++, and the editor highlights it as C++.
+#[test]
+fn ino_is_cpp_for_clangd_and_the_highlighter() {
+    let ino = std::path::Path::new("/w/blink/blink.ino");
+    assert!(crate::app::lsp_eligible(ino));
+    assert_eq!(jade_lsp::language_id(ino), "cpp");
+    assert_eq!(
+        crate::highlight::grammar_for(ino),
+        Some(crate::highlight::Grammar::Cpp)
+    );
+}
+
+/// §3.10: a sketch with a board and no compile database starts the index
+/// job at detection. Build waits for it. Its end restarts clangd when clangd
+/// started without the database, and a board change during the job starts
+/// the job again.
+#[test]
+fn embedded_index_job_runs_before_the_first_build() {
+    use crate::app::embedded_mode::EmbeddedTask;
+    use crate::app::AppEvent;
+    use jade_build::EmbeddedSettings;
+
+    let (dir, _file) = test_workspace();
+    let (sketch, ino) = test_sketch(&dir);
+    let settings = EmbeddedSettings {
+        driver: Some("arduino".into()),
+        board: "esp32:esp32:esp32da".into(),
+        ..EmbeddedSettings::default()
+    };
+    let mut ui = crate::workspace_state::load(&dir);
+    ui.embedded = Some(settings);
+    crate::workspace_state::save(&dir, &ui);
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+    assert!(app.embedded_indexing.is_none());
+
+    app.open_file(ino);
+    let root = app
+        .embedded_project
+        .clone()
+        .expect("the sketch is a project")
+        .1;
+    let (r, b) = app
+        .embedded_indexing
+        .clone()
+        .expect("a board and no database: the job starts");
+    assert!(same_dir(&r, &sketch));
+    assert_eq!(b, "esp32:esp32:esp32da");
+    assert!(app
+        .output
+        .iter()
+        .any(|l| l.contains("indexing the headers of esp32:esp32:esp32da")));
+
+    // Build waits for the job.
+    assert!(!app.start_embedded(EmbeddedTask::Build));
+    assert!(app
+        .output
+        .iter()
+        .any(|l| l.contains("Wait: the header index")));
+    assert!(!app.building);
+
+    // The job ends with the database on disk, and clangd had started
+    // without it: clangd restarts.
+    let db = root.join(".jade-build/compile_commands.json");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    std::fs::write(&db, "[]").unwrap();
+    app.lsp_init_started = true;
+    app.apply_app_event(AppEvent::EmbeddedIndexed {
+        root: root.clone(),
+        board: "esp32:esp32:esp32da".into(),
+        ok: true,
+    });
+    assert!(app.embedded_indexing.is_none());
+    assert!(app
+        .output
+        .iter()
+        .any(|l| l.contains("clangd: restart with the target compile database")));
+    assert!(
+        app.start_embedded(EmbeddedTask::Build),
+        "Build runs after the job"
+    );
+    app.embedded_busy = None;
+    app.building = false;
+
+    // A database on disk: no job at a repeat detection, but a new board
+    // makes the database again.
+    app.ensure_compile_database(false);
+    assert!(app.embedded_indexing.is_none());
+    app.ensure_compile_database(true);
+    assert!(app.embedded_indexing.is_some());
+    // The board changes while the job runs: the end of the job starts it again.
+    app.embedded.as_mut().unwrap().board = "arduino:avr:uno".into();
+    app.apply_app_event(AppEvent::EmbeddedIndexed {
+        root: root.clone(),
+        board: "esp32:esp32:esp32da".into(),
+        ok: false,
+    });
+    assert_eq!(
+        app.embedded_indexing.as_ref().map(|(_, b)| b.as_str()),
+        Some("arduino:avr:uno")
+    );
+    // A result for another project changes nothing.
+    app.apply_app_event(AppEvent::EmbeddedIndexed {
+        root: PathBuf::from("/elsewhere"),
+        board: "x".into(),
+        ok: true,
+    });
+    assert!(app.embedded_indexing.is_some());
+}
+
+/// §3.7 step 4: the monitor opens in a terminal tab named `monitor <port>`,
+/// the tab becomes active, and a new monitor replaces the old one. The
+/// upload job's stop request removes it. The command is a plain shell line,
+/// not a tool chain.
+#[test]
+fn monitor_opens_in_a_terminal_tab_named_for_the_port() {
+    use crate::app::{AppEvent, BottomView};
+    use jade_build::embedded::MonitorCommand;
+
+    let (dir, _file) = test_workspace();
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+    let command = |word: &str| MonitorCommand {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), format!("echo {word}")],
+        env: Vec::new(),
+        cwd: dir.clone(),
+    };
+    let monitors = |app: &JadeApp| -> Vec<String> {
+        app.terms
+            .iter()
+            .filter(|s| s.title.starts_with("monitor "))
+            .map(|s| s.title.clone())
+            .collect()
+    };
+
+    app.apply_app_event(AppEvent::EmbeddedMonitor {
+        port: "/dev/cu.usbserial-110".into(),
+        command: command("one"),
+    });
+    let id = app.monitor_term.expect("the monitor tab opened");
+    let tab = app.active_term().expect("the monitor is the active tab");
+    assert_eq!(tab.id, id);
+    assert_eq!(tab.title, "monitor /dev/cu.usbserial-110");
+    assert_eq!(app.bottom_view, BottomView::Terminal);
+    assert!(app.output_visible);
+
+    app.apply_app_event(AppEvent::EmbeddedMonitor {
+        port: "/dev/cu.usbmodem1".into(),
+        command: command("two"),
+    });
+    assert_eq!(
+        monitors(&app),
+        ["monitor /dev/cu.usbmodem1"],
+        "one monitor at a time"
+    );
+    assert!(!app.term.contains(id), "the old monitor PTY is gone");
+
+    let (ack, mut answer) = tokio::sync::oneshot::channel();
+    app.apply_app_event(AppEvent::EmbeddedStopMonitor(ack));
+    assert!(answer.try_recv().is_ok(), "the UI answers the stop request");
+    assert!(app.monitor_term.is_none());
+    assert!(monitors(&app).is_empty());
+}
+
+/// §3.5 to §3.7: Build and Run of an embedded project go to the driver job,
+/// not to CMake. The index notice shows once. A failed build ends the Run
+/// with no upload, and host Run never sees the target image.
+#[test]
+fn embedded_build_and_run_route_through_the_driver_job() {
+    use crate::app::embedded_mode::{EmbeddedTask, INDEX_NOTICE};
+    use crate::app::AppEvent;
+
+    let (dir, _file) = test_workspace();
+    let (sketch, ino) = test_sketch(&dir);
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+    app.open_file(ino);
+    let done = |success: bool| {
+        AppEvent::BuildDone(jade_build::BuildResult {
+            success,
+            executable: success.then(|| sketch.join(".jade-build/blink.ino.elf")),
+            errors: Vec::new(),
+            duration: std::time::Duration::from_millis(5),
+            project_root: Some(sketch.clone()),
+        })
+    };
+    let notices = |app: &JadeApp| {
+        app.output
+            .iter()
+            .filter(|l| l.contains(INDEX_NOTICE))
+            .count()
+    };
+    assert_eq!(
+        notices(&app),
+        1,
+        "no database and no board: the notice shows at detection"
+    );
+    assert!(
+        app.embedded_indexing.is_none(),
+        "no board: the index job does not start"
+    );
+
+    app.action_build();
+    assert!(app.building);
+    assert_eq!(app.embedded_busy, Some(EmbeddedTask::Build));
+    assert_eq!(notices(&app), 1);
+    app.apply_app_event(done(true));
+    assert!(!app.building);
+    assert_eq!(app.embedded_busy, None);
+    assert!(app.embedded_last_build.as_ref().is_some_and(|b| b.success));
+    assert!(
+        app.last_build.is_none(),
+        "host Run never launches a target image"
+    );
+    assert!(!app.can_run());
+
+    app.action_build();
+    assert_eq!(notices(&app), 1, "the notice shows once per session");
+    app.apply_app_event(done(true));
+
+    // Run builds first. A failed build stops it before the upload.
+    app.action_run();
+    assert!(app.running && app.building);
+    assert_eq!(app.embedded_busy, Some(EmbeddedTask::Run));
+    app.action_build();
+    assert!(
+        app.output.iter().any(|l| l.contains("[jade] Wait:")),
+        "a second job does not start while one runs"
+    );
+    app.apply_app_event(done(false));
+    assert!(!app.running && !app.building);
+    assert_eq!(app.embedded_busy, None);
+    assert!(app.output.iter().any(|l| l.contains("Jade did not upload")));
+
+    // An upload result ends a Run or an Upload.
+    assert!(app.start_embedded(EmbeddedTask::Upload));
+    assert!(app.running && !app.building);
+    app.apply_app_event(AppEvent::EmbeddedUpload(
+        Err("No serial port found.".into()),
+    ));
+    assert!(!app.running);
+    assert_eq!(app.embedded_busy, None);
+    assert!(app
+        .output
+        .iter()
+        .any(|l| l.contains("Upload stopped: No serial port found.")));
+
+    // §3.12: no debug link in the first pass.
+    app.action_debug();
+    assert!(!app.debugging);
+}
+
+/// §3.8: an OUTPUT row that points into the tool chain does not open the
+/// file. A row that points into the project does.
+#[test]
+fn output_rows_do_not_open_tool_chain_files() {
+    let (dir, file) = test_workspace();
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME is set"));
+    let header =
+        home.join("Library/Arduino15/packages/esp32/hardware/esp32/3.3.0/cores/esp32/Arduino.h");
+    let tabs = app.editor.tabs.len();
+    app.open_output_target(header, 12);
+    assert_eq!(
+        app.editor.tabs.len(),
+        tabs,
+        "the tool chain file does not open"
+    );
+    assert!(app
+        .output
+        .iter()
+        .any(|l| l.contains("read-only tool chain file:") && l.contains("Arduino.h")));
+
+    app.open_output_target(file.clone(), 2);
+    let active = app.active_file.clone().expect("the project file opens");
+    assert_eq!(active.file_name(), file.file_name());
+}
+
+/// §2.3 and §3.11: the BOARD setters save to the `ui` blob, and a new app on
+/// the same folder loads them back. The section also renders with every
+/// picker open, and its lazy load starts once.
+#[gpui::test]
+async fn board_settings_round_trip_through_the_ui_blob(cx: &mut TestAppContext) {
+    use jade_build::embedded::{BoardEntry, BoardOption, PortEntry, ToolStatus};
+
+    let (dir, _file) = test_workspace();
+    let (_sketch, ino) = test_sketch(&dir);
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    let key = |k: &str| gpui::Keystroke {
+        modifiers: Default::default(),
+        key: k.into(),
+        key_char: (k.chars().count() == 1).then(|| k.to_string()),
+    };
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(ino.clone());
+        assert!(app.embedded_project.is_some());
+        // Stand-in results of the lazy load (the runtime never runs).
+        app.embedded_tool = Some(ToolStatus::Found {
+            version: "1.3.1".into(),
+        });
+        app.board_catalog = vec![
+            BoardEntry {
+                name: "ESP32 Wroom DA Module".into(),
+                id: "esp32:esp32:esp32da".into(),
+                core: Some("esp32:esp32".into()),
+                installed: true,
+            },
+            BoardEntry {
+                name: "Arduino Uno".into(),
+                id: String::new(),
+                core: Some("arduino:avr".into()),
+                installed: false,
+            },
+        ];
+        // Type "wroom" in the search box, then Enter takes the top match.
+        app.begin_board_search();
+        for k in ["w", "r", "o", "o", "m"] {
+            assert!(app.board_key(&key(k), cx));
+        }
+        assert_eq!(app.board_search, "wroom");
+        assert!(app.board_key(&key("enter"), cx));
+        assert!(!app.board_search_editing);
+        app.set_board_option("UploadSpeed", "115200", cx);
+        app.set_port("/dev/cu.usbserial-110", cx);
+        // Type a monitor rate in the baud field.
+        app.begin_baud_edit();
+        for _ in 0..6 {
+            app.board_key(&key("backspace"), cx);
+        }
+        for k in ["9", "2", "1", "6", "0", "0", "x"] {
+            app.board_key(&key(k), cx);
+        }
+        assert!(app.board_key(&key("enter"), cx));
+        app.save_ui_state();
+    });
+    let emb = crate::workspace_state::load(&dir)
+        .embedded
+        .expect("the embedded settings persist");
+    assert_eq!(emb.driver.as_deref(), Some("arduino"));
+    assert_eq!(emb.board, "esp32:esp32:esp32da");
+    assert_eq!(
+        emb.board_options.get("UploadSpeed").map(String::as_str),
+        Some("115200")
+    );
+    assert_eq!(emb.port, "/dev/cu.usbserial-110");
+    assert_eq!(
+        emb.monitor_baud, 921600,
+        "letters do not enter the baud field"
+    );
+
+    // A new app on the folder loads the same settings.
+    let (deps2, _rx2) = test_deps(dir.clone());
+    let fresh = JadeApp::assemble(deps2);
+    assert_eq!(fresh.embedded.as_ref(), Some(&emb));
+
+    // Render the section with each picker open. The lazy load starts once.
+    app.update_in(cx, |app, _w, cx| {
+        app.runtime_visible = true;
+        app.board_options = vec![BoardOption {
+            key: "UploadSpeed".into(),
+            label: "Upload Speed".into(),
+            values: vec![
+                ("921600".into(), "921600".into()),
+                ("115200".into(), "115200".into()),
+            ],
+            selected: Some("921600".into()),
+        }];
+        app.board_ui.option_open = Some("UploadSpeed".into());
+        app.ports = vec![PortEntry {
+            path: "/dev/cu.usbserial-110".into(),
+            description: "USB Serial".into(),
+            vid: Some("0x1A86".into()),
+            pid: Some("0x7523".into()),
+            matched_board: None,
+        }];
+        app.board_ui.port_picker_open = true;
+        app.begin_board_search();
+        app.board_search = "esp".into();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, cx| {
+        assert!(
+            app.board_ui.loaded.is_some(),
+            "the first render starts the load"
+        );
+        assert!(
+            app.board_ui.ports_scanning,
+            "the first render scans the ports"
+        );
+        // A new board drops the old option values.
+        app.select_board("esp32:esp32:esp32s3", cx);
+        assert!(app.embedded.as_ref().unwrap().board_options.is_empty());
+        assert!(app.board_options.is_empty());
+    });
 }

@@ -93,7 +93,8 @@ impl TelemetryPrefs {
     }
 
     pub fn set_shape(&mut self, key: &str, rows: u32, cols: u32) {
-        self.shape.insert(key.to_string(), format!("{}x{}", rows, cols));
+        self.shape
+            .insert(key.to_string(), format!("{}x{}", rows, cols));
     }
 
     pub fn maxdim_pref(&self, key: &str) -> Option<u32> {

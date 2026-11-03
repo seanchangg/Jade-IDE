@@ -210,8 +210,14 @@ lazy_re!(re_access, r"^(public|private|protected)\s*:");
 // space-separated form. Ported from `:351-352` / `:447-448`.
 lazy_re!(re_member_tmpl, r"^\s*([\w:<>,\s*&]+?>)\s*(\w+)\s*(?:=.*)?;");
 lazy_re!(re_member_plain, r"^\s*([\w:<>,\s*&]+?)\s+(\w+)\s*(?:=.*)?;");
-lazy_re!(re_var_tmpl, r"^\s*(const\s+)?([\w:<>,\s*&]+?>)\s*(\w+)\s*[=({;]");
-lazy_re!(re_var_plain, r"^\s*(const\s+)?([\w:<>,\s*&]+?)\s+(\w+)\s*[=({;]");
+lazy_re!(
+    re_var_tmpl,
+    r"^\s*(const\s+)?([\w:<>,\s*&]+?>)\s*(\w+)\s*[=({;]"
+);
+lazy_re!(
+    re_var_plain,
+    r"^\s*(const\s+)?([\w:<>,\s*&]+?)\s+(\w+)\s*[=({;]"
+);
 lazy_re!(
     re_new,
     r"new\s+(\w+)(?:<[^>]*>)?\s*(?:\[([^\]]+)\])?\s*(?:\(|\{|;)"

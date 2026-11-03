@@ -159,7 +159,7 @@ mod tests {
         approx(m[10], (4000.1) / (0.1 - 4000.0)); // -1.00005
         approx(m[11], -1.0);
         approx(m[14], (2.0 * 4000.0 * 0.1) / (0.1 - 4000.0)); // -0.200005
-        // aspect scaling divides x.
+                                                              // aspect scaling divides x.
         let wide = Mat4::perspective(50.0, 2.0, 0.1, 4000.0).0;
         approx(wide[0], 2.144507 / 2.0);
         approx(wide[5], 2.144507);
@@ -200,6 +200,9 @@ mod tests {
         let view = Mat4::look_at([0.0, 0.0, 10.0], [0.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
         let near = view_depth(&view, [0.0, 0.0, 5.0]); // closer to eye
         let far = view_depth(&view, [0.0, 0.0, -5.0]); // farther from eye
-        assert!(far < near, "far ({far}) should be more negative than near ({near})");
+        assert!(
+            far < near,
+            "far ({far}) should be more negative than near ({near})"
+        );
     }
 }

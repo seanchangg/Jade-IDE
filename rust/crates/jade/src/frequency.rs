@@ -67,7 +67,11 @@ pub fn completion_items(buffer_text: &str, current_word: &str) -> Vec<Completion
             kind: Some(CompletionItemKind::TEXT),
             detail: Some(format!("×{}", f.count)),
             insert_text: Some(f.word.clone()),
-            sort_text: Some(format!("{:05}{}", 10000usize.saturating_sub(f.count), f.word)),
+            sort_text: Some(format!(
+                "{:05}{}",
+                10000usize.saturating_sub(f.count),
+                f.word
+            )),
             filter_text: Some(f.word.clone()),
             ..Default::default()
         })
@@ -115,8 +119,14 @@ mod tests {
         assert_eq!(
             s,
             vec![
-                FreqWord { word: "alpha".into(), count: 3 },
-                FreqWord { word: "beta".into(), count: 2 },
+                FreqWord {
+                    word: "alpha".into(),
+                    count: 3
+                },
+                FreqWord {
+                    word: "beta".into(),
+                    count: 2
+                },
             ]
         );
     }

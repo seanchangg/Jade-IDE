@@ -123,7 +123,8 @@ impl DebugSession {
     /// parse — the debug-path counterpart of `run`'s stdio handlers.
     pub fn push_console(&mut self, text: &str) -> Vec<String> {
         let mut jade_lines = Vec::new();
-        self.console_partial.push_str(&crate::output::strip_ansi(text));
+        self.console_partial
+            .push_str(&crate::output::strip_ansi(text));
         while let Some(pos) = self.console_partial.find('\n') {
             let rest = self.console_partial.split_off(pos + 1);
             let line = std::mem::replace(&mut self.console_partial, rest);
@@ -275,7 +276,9 @@ impl Breakpoints {
 
     /// Whether `line` is a breakpoint in `file`.
     pub fn is_set(&self, file: &str, line: u32) -> bool {
-        self.map.get(file).is_some_and(|l| l.binary_search(&line).is_ok())
+        self.map
+            .get(file)
+            .is_some_and(|l| l.binary_search(&line).is_ok())
     }
 
     /// Toggle a breakpoint, returning whether it was added or removed. Keeps the
@@ -367,7 +370,7 @@ mod tests {
         let bp = Breakpoints::from_map(map);
         assert_eq!(bp.lines_for("x.cpp"), &[10, 20, 30]);
         assert!(bp.lines_for("empty.cpp").is_empty()); // empty file pruned
-        // all() is stable + covers every line as a driver Breakpoint.
+                                                       // all() is stable + covers every line as a driver Breakpoint.
         let all = bp.all();
         assert_eq!(all.len(), 3);
         assert_eq!(all[0], Breakpoint::new("x.cpp", 10));

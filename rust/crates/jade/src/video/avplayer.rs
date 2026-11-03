@@ -86,10 +86,8 @@ impl Player {
             let metal_v = NSNumber::new_bool(true);
             let empty_v: Retained<NSDictionary> = NSDictionary::new();
             let values: [&AnyObject; 3] = [&format_v, &metal_v, &empty_v];
-            let attrs: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
-                &[format_key, metal_key, iosurface_key],
-                &values,
-            );
+            let attrs: Retained<NSDictionary<NSString, AnyObject>> =
+                NSDictionary::from_slices(&[format_key, metal_key, iosurface_key], &values);
 
             let output = AVPlayerItemVideoOutput::initWithPixelBufferAttributes(
                 AVPlayerItemVideoOutput::alloc(),
@@ -244,9 +242,7 @@ fn cm_seconds(t: CMTime) -> f64 {
 /// `wrap_under_get_rule` RETAINS, so the objc2 side keeps its own +1 and both
 /// may drop independently. Never `wrap_under_create_rule` here — that would
 /// steal the +1 and over-release when both drop.
-fn bridge(
-    buf: &Retained<objc2_core_video::CVBuffer>,
-) -> core_video::pixel_buffer::CVPixelBuffer {
+fn bridge(buf: &Retained<objc2_core_video::CVBuffer>) -> core_video::pixel_buffer::CVPixelBuffer {
     use core_foundation::base::TCFType;
     let raw = Retained::as_ptr(buf) as core_video::pixel_buffer::CVPixelBufferRef;
     unsafe { core_video::pixel_buffer::CVPixelBuffer::wrap_under_get_rule(raw) }
@@ -259,4 +255,3 @@ fn cf_as_ns(cf: &objc2_core_foundation::CFString) -> &NSString {
     // stays borrowed.
     unsafe { &*(cf as *const objc2_core_foundation::CFString as *const NSString) }
 }
-

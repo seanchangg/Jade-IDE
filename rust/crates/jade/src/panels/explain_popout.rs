@@ -31,7 +31,10 @@ impl Render for ExplainPopout {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let app = self.app.read(cx);
         let t = beautiful::dark();
-        let card = app.explain.as_ref().filter(|c| c.generation == self.generation);
+        let card = app
+            .explain
+            .as_ref()
+            .filter(|c| c.generation == self.generation);
 
         let body = match card {
             Some(c) => super::explain_card::body(c, &t, app.now_ms(), None).into_any_element(),

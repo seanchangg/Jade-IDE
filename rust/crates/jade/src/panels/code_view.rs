@@ -19,11 +19,11 @@ use gpui::{
 use jade_buffer::Point;
 
 use crate::app::{CompletionState, HoverState, JadeApp, SignatureState};
-use crate::panes::{TabDrag, TabDragPreview};
 use crate::decorations::flow::GlyphKind;
 use crate::decorations::{self, RuntimeAlloc};
 use crate::editor_view::{self, CellStyle};
 use crate::kumo::scale;
+use crate::panes::{TabDrag, TabDragPreview};
 use crate::theme::Theme;
 
 /// Editor metrics (§4.1 "editor look").
@@ -622,11 +622,7 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
 /// syntax-colored line list (no caret, selection, or popups). Its own scroll
 /// handle lives on the pane. A click gives the pane the keyboard and puts the
 /// caret on the clicked row.
-pub fn render_background(
-    app: &JadeApp,
-    idx: usize,
-    cx: &mut Context<JadeApp>,
-) -> gpui::AnyElement {
+pub fn render_background(app: &JadeApp, idx: usize, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
     let theme = app.theme.clone();
     let focus_click = cx.listener(move |app: &mut JadeApp, _ev: &MouseDownEvent, _w, cx| {
         app.focus_pane(idx);
@@ -784,9 +780,7 @@ pub fn drop_zones(
             .h_full()
             .text_size(scale::TEXT_XS)
             .text_color(t.text_subtle)
-            .drag_over::<TabDrag>(move |st, _, _, _| {
-                st.bg(tint).border_1().border_color(brand)
-            })
+            .drag_over::<TabDrag>(move |st, _, _, _| st.bg(tint).border_1().border_color(brand))
             .child(label)
     };
     let mut zones = div()
@@ -1921,18 +1915,26 @@ fn pane_controls(
             .child(view_toggle(pane, "Raw", false, !rendered, theme, cx));
     }
     if app.pane_count() < crate::panes::MAX_PANES {
-        row = row.child(
-            strip_icon_button(("pane-split", pane), "columns-2", theme, cx, |app| {
+        row = row.child(strip_icon_button(
+            ("pane-split", pane),
+            "columns-2",
+            theme,
+            cx,
+            |app| {
                 app.split_pane();
-            }),
-        );
+            },
+        ));
     }
     if split {
-        row = row.child(
-            strip_icon_button(("pane-close", pane), "x", theme, cx, move |app| {
+        row = row.child(strip_icon_button(
+            ("pane-close", pane),
+            "x",
+            theme,
+            cx,
+            move |app| {
                 app.close_pane(pane);
-            }),
-        );
+            },
+        ));
     }
     row
 }

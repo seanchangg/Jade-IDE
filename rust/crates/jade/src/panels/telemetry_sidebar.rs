@@ -23,22 +23,18 @@ use crate::theme::Theme;
 pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> impl IntoElement {
     let theme = &app.theme;
 
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .text_color(rgb(theme.muted))
-                .text_xs()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(crate::assets::ui_icon("activity", 13., theme.muted))
-                .child("TELEMETRY"),
-        );
+    let mut col = div().flex().flex_col().gap_2().child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .text_color(rgb(theme.muted))
+            .text_xs()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(crate::assets::ui_icon("activity", 13., theme.muted))
+            .child("TELEMETRY"),
+    );
 
     for (kind, title) in [
         (Kind::Scalar, "SCALARS"),
@@ -51,12 +47,7 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> impl IntoElement {
     col
 }
 
-fn section(
-    app: &JadeApp,
-    cx: &mut Context<JadeApp>,
-    kind: Kind,
-    title: &str,
-) -> impl IntoElement {
+fn section(app: &JadeApp, cx: &mut Context<JadeApp>, kind: Kind, title: &str) -> impl IntoElement {
     let theme = &app.theme;
     // Buffers group by their symbolicated scope ("blocks.attn.*" together);
     // scalars/timers keep probe discovery order (auto-check-first-3 etc.).
@@ -119,7 +110,6 @@ fn row(
     let mut checkbox = div()
         .w(px(12.))
         .h(px(12.))
-        
         .border_1()
         .border_color(rgb(theme.accent));
     if enabled {
@@ -152,11 +142,7 @@ fn row(
                 .text_color(rgb(if item.seeded { theme.muted } else { theme.text }))
                 .child(item.name.clone()),
         )
-        .child(
-            div()
-                .text_color(rgb(theme.muted))
-                .child(value),
-        );
+        .child(div().text_color(rgb(theme.muted)).child(value));
 
     // Buffers: shape editor toggle (set the tensor's true rows × cols),
     // matching `telemetry-panel.ts`'s `shapeBtn` — click opens/closes the
@@ -167,7 +153,11 @@ fn row(
         row = row.child(
             div()
                 .id(SharedString::from(format!("telshape-{}", key)))
-                .text_color(rgb(if is_editing { theme.accent } else { theme.muted }))
+                .text_color(rgb(if is_editing {
+                    theme.accent
+                } else {
+                    theme.muted
+                }))
                 .text_size(px(10.))
                 .cursor_pointer()
                 .on_click(cx.listener(move |app: &mut JadeApp, _ev, _win, cx| {
@@ -239,21 +229,37 @@ fn dim_editor_row(
         ));
     }
 
-    wrap.child(dim_field(name, DimField::Rows, rows_text, rows_ph, rows_active, theme, cx))
-        .child(div().text_color(rgb(theme.muted)).child("×"))
-        .child(dim_field(name, DimField::Cols, cols_text, cols_ph, cols_active, theme, cx))
-        .child(
-            div()
-                .id(SharedString::from(format!("telshape-set-{name}")))
-                .px_1()
-                .text_color(rgb(theme.accent))
-                .cursor_pointer()
-                .on_click(cx.listener(|app: &mut JadeApp, _e, _w, cx| {
-                    app.commit_dim_edit_if_valid();
-                    cx.notify();
-                }))
-                .child("set"),
-        )
+    wrap.child(dim_field(
+        name,
+        DimField::Rows,
+        rows_text,
+        rows_ph,
+        rows_active,
+        theme,
+        cx,
+    ))
+    .child(div().text_color(rgb(theme.muted)).child("×"))
+    .child(dim_field(
+        name,
+        DimField::Cols,
+        cols_text,
+        cols_ph,
+        cols_active,
+        theme,
+        cx,
+    ))
+    .child(
+        div()
+            .id(SharedString::from(format!("telshape-set-{name}")))
+            .px_1()
+            .text_color(rgb(theme.accent))
+            .cursor_pointer()
+            .on_click(cx.listener(|app: &mut JadeApp, _e, _w, cx| {
+                app.commit_dim_edit_if_valid();
+                cx.notify();
+            }))
+            .child("set"),
+    )
 }
 
 /// One rows/cols field, shared presentation with the wg3d toolbar's
@@ -277,9 +283,12 @@ fn dim_field(
         )))
         .px_1()
         .min_w(px(14.))
-        
         .cursor_pointer()
-        .text_color(rgb(if is_placeholder { theme.muted } else { theme.text }))
+        .text_color(rgb(if is_placeholder {
+            theme.muted
+        } else {
+            theme.text
+        }))
         .on_click(cx.listener(move |app: &mut JadeApp, _e, _w, cx| {
             if app.dim_edit().map(|s| s.name == n).unwrap_or(false) {
                 app.set_dim_edit_field(field);

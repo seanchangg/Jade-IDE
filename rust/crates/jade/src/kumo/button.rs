@@ -368,11 +368,32 @@ pub fn icon_button(
     active: bool,
     t: &KumoTokens,
 ) -> Stateful<Div> {
+    icon_button_sized(id, name, active, Size::Sm, t)
+}
+
+/// The 20px `size="xs"` twin of [`icon_button`], for a bar too short to hold
+/// the 26px small button (the terminal header).
+pub fn icon_button_xs(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    active: bool,
+    t: &KumoTokens,
+) -> Stateful<Div> {
+    icon_button_sized(id, name, active, Size::Xs, t)
+}
+
+fn icon_button_sized(
+    id: impl Into<ElementId>,
+    name: impl Into<SharedString>,
+    active: bool,
+    size: Size,
+    t: &KumoTokens,
+) -> Stateful<Div> {
     // An active toggle takes the brand ink. Kumo leaves this to
     // `aria-selected`; GPUI has no selector engine, so the caller's `active`
     // flag drives it here.
     let mut b = Button::icon_only(id, name)
-        .size(Size::Sm)
+        .size(size)
         .variant(ButtonVariant::Ghost)
         .active(active);
     if active {

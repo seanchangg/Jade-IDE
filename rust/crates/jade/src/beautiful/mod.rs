@@ -145,7 +145,6 @@ impl Card {
     pub fn new(t: &BeautifulTokens) -> Div {
         div()
             .overflow_hidden()
-            
             .bg(t.surface)
             .border_1()
             .border_color(t.line)
@@ -157,7 +156,6 @@ impl Card {
     pub fn flat(t: &BeautifulTokens) -> Div {
         div()
             .overflow_hidden()
-            
             .bg(t.surface)
             .border_1()
             .border_color(t.line)
@@ -209,7 +207,6 @@ pub fn chip(t: &BeautifulTokens, label: impl Into<SharedString>) -> Div {
         .gap(px(6.))
         .h(px(22.))
         .px(px(6.))
-        
         .bg(t.field)
         .border_1()
         .border_color(t.line)
@@ -227,11 +224,7 @@ pub fn chip(t: &BeautifulTokens, label: impl Into<SharedString>) -> Div {
 ///
 /// Status is ALWAYS this pair. Never the accent, and never a bare border —
 /// that is the rule the whole library's state signalling rests on.
-pub fn status_pill(
-    label: impl Into<SharedString>,
-    solid: gpui::Rgba,
-    tint: gpui::Rgba,
-) -> Div {
+pub fn status_pill(label: impl Into<SharedString>, solid: gpui::Rgba, tint: gpui::Rgba) -> Div {
     div()
         .flex()
         .flex_row()
@@ -239,7 +232,6 @@ pub fn status_pill(
         .gap(px(6.))
         .h(px(22.))
         .px(px(8.))
-        
         .bg(tint)
         .text_size(text::CHIP)
         .font_weight(gpui::FontWeight::MEDIUM)
@@ -268,7 +260,6 @@ pub fn icon_button(
         .justify_center()
         .size(px(28.))
         .flex_none()
-        
         .text_color(t.ink_3)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))

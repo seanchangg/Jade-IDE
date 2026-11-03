@@ -222,8 +222,12 @@ impl JadeApp {
     fn take_pane_editor(&mut self, idx: usize) -> Option<EditorState> {
         self.stash_pane_scroll(idx);
         let editor = self.panes[idx].editor.take()?;
-        Self::set_list_offset(&self.code_scroll, Self::list_offset(&self.panes[idx].scroll));
-        self.md_scroll.set_offset(self.panes[idx].md_scroll.offset());
+        Self::set_list_offset(
+            &self.code_scroll,
+            Self::list_offset(&self.panes[idx].scroll),
+        );
+        self.md_scroll
+            .set_offset(self.panes[idx].md_scroll.offset());
         Some(editor)
     }
 
@@ -256,6 +260,7 @@ impl JadeApp {
             .active_tab()
             .map(|t| (t.path.clone(), t.caret_point().row));
         self.active_file = self.editor.active_path();
+        self.refresh_embedded_project();
         match self.active_file.clone() {
             Some(path) => self.after_open_active(&path),
             None => {

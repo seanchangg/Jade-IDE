@@ -41,6 +41,8 @@ mod asm;
 mod assets;
 mod beautiful;
 mod benchmark;
+mod clang_format;
+mod counters;
 mod debug;
 mod decorations;
 mod editor_view;
@@ -51,11 +53,11 @@ mod format;
 mod frequency;
 mod ghost;
 mod highlight;
-mod implement;
 mod hw;
-mod kumo;
+mod implement;
 #[cfg(test)]
 mod interaction_tests;
+mod kumo;
 mod memory_bar;
 mod output;
 mod panels;
@@ -67,7 +69,6 @@ mod run_store;
 mod structure;
 mod sync;
 mod theme;
-mod counters;
 mod timer_groups;
 mod trace;
 mod training;
@@ -82,16 +83,16 @@ mod xp;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use jade_ai::{ChatBackend, InlineCompletionBackend};
-use jade_build::{BuildEngine, EngineConfig};
-use jade_sysmon::SystemMonitor;
-use jade_telemetry::{Event, TelemetryServer};
-use jade_term::TermManager;
 use gpui::{
     point, px, size, App, AppContext, Bounds, KeyBinding, TitlebarOptions,
     WindowBackgroundAppearance, WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
+use jade_ai::{ChatBackend, InlineCompletionBackend};
+use jade_build::{BuildEngine, EngineConfig};
+use jade_sysmon::SystemMonitor;
+use jade_telemetry::{Event, TelemetryServer};
+use jade_term::TermManager;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -110,8 +111,8 @@ fn disable_font_smoothing() {
     use core_foundation::number::CFNumber;
     use core_foundation::string::CFString;
     use core_foundation_sys::preferences::{
-        kCFPreferencesCurrentApplication, CFPreferencesAppSynchronize,
-        CFPreferencesCopyAppValue, CFPreferencesSetAppValue,
+        kCFPreferencesCurrentApplication, CFPreferencesAppSynchronize, CFPreferencesCopyAppValue,
+        CFPreferencesSetAppValue,
     };
 
     let key = CFString::new("AppleFontSmoothing");
@@ -205,9 +206,9 @@ fn main() {
     ));
     let sysmon = Arc::new(SystemMonitor::new());
     let ai = Arc::new(InlineCompletionBackend::new()); // constructed, NOT started
-    // Chat backend for the Explain / Visualize selection features (§4.14,
-    // §4.15). Nothing is resolved here: the credential is looked up lazily on
-    // the first request, so startup never touches the keychain.
+                                                       // Chat backend for the Explain / Visualize selection features (§4.14,
+                                                       // §4.15). Nothing is resolved here: the credential is looked up lazily on
+                                                       // the first request, so startup never touches the keychain.
     let chat = Arc::new(ChatBackend::new());
     {
         let _guard = runtime.enter();
@@ -300,8 +301,7 @@ fn main() {
             let handle = handle.clone();
             let app_tx2 = app_tx2.clone();
             Arc::new(move |root: &Path| {
-                spawn_hw_watch(root, &handle, app_tx2.clone())
-                    .map(|w| Box::new(w) as Box<dyn Send>)
+                spawn_hw_watch(root, &handle, app_tx2.clone()).map(|w| Box::new(w) as Box<dyn Send>)
             })
         },
     };
@@ -341,6 +341,9 @@ fn main() {
             run_smoke_sighelp(runtime, deps, app_rx);
         } else if mode == "hw" {
             run_smoke_hw(runtime, deps);
+        } else if mode == "embedded-index" {
+            let target = arg_value(&args, "embedded-index").map(PathBuf::from);
+            run_smoke_embedded_index(runtime, target);
         } else {
             run_smoke(runtime, deps, app_rx, &mode);
         }
@@ -364,94 +367,94 @@ fn main() {
     // resolve `icons/<name>.svg`; `with_assets` also rebuilds the SvgRenderer over
     // it. Chained onto the platform Application before the first window opens; the
     // font registration below is unaffected (it runs against the same `App`).
-    application().with_assets(assets::Assets).run(move |cx: &mut App| {
-        fonts::register_bundled_fonts(cx);
+    application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            fonts::register_bundled_fonts(cx);
 
-        // Quitting Jade must stop the model server. GPUI ends the process
-        // without dropping the tokio `Child`, so `kill_on_drop` never fires and
-        // llama-server kept running (and kept the GPU allocated) long after the
-        // window closed. `kill_managed_now` is synchronous on purpose — there is
-        // no runtime to await here, and quit does not wait for us.
-        cx.on_app_quit(move |_cx| {
-            ai_cleanup.kill_managed_now();
-            // The same hole for the Visualize render: GPUI ends the process
-            // without dropping the tokio Child, so the sandboxed manim would
-            // outlive the app. Kill it by pid, synchronously.
-            jade_build::manim::kill_active_render();
-            async {}
-        })
-        .detach();
+            // Quitting Jade must stop the model server. GPUI ends the process
+            // without dropping the tokio `Child`, so `kill_on_drop` never fires and
+            // llama-server kept running (and kept the GPU allocated) long after the
+            // window closed. `kill_managed_now` is synchronous on purpose — there is
+            // no runtime to await here, and quit does not wait for us.
+            cx.on_app_quit(move |_cx| {
+                ai_cleanup.kill_managed_now();
+                // The same hole for the Visualize render: GPUI ends the process
+                // without dropping the tokio Child, so the sandboxed manim would
+                // outlive the app. Kill it by pid, synchronously.
+                jade_build::manim::kill_active_render();
+                async {}
+            })
+            .detach();
 
-        // Signature window chrome (§2 "the look" / main.ts:41-66): 1400×900 window,
-        // `hiddenInset`-equivalent titlebar (transparent, traffic lights at 12,12),
-        // 800×500 minimum. The #1E1F22 backdrop is painted by the root div's
-        // `bg(theme.bg)`, which now fills the titlebar inset too (appears_transparent).
-        let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Jade".into()),
-                        appears_transparent: true,
-                        // Centered on the 38px action bar: the lights are 12px
-                        // tall, so 13px down puts their middle at 19px.
-                        traffic_light_position: Some(point(px(12.), px(13.))),
-                    }),
-                    window_min_size: Some(size(px(800.), px(500.))),
-                    window_background: WindowBackgroundAppearance::Opaque,
-                    ..Default::default()
-                },
-                |_, cx| cx.new(|cx| JadeApp::new(cx, deps, app_rx)),
-            )
-            .unwrap();
+            // Signature window chrome (§2 "the look" / main.ts:41-66): 1400×900 window,
+            // `hiddenInset`-equivalent titlebar (transparent, traffic lights at 12,12),
+            // 800×500 minimum. The #1E1F22 backdrop is painted by the root div's
+            // `bg(theme.bg)`, which now fills the titlebar inset too (appears_transparent).
+            let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("Jade".into()),
+                            appears_transparent: true,
+                            // Centered on the 38px action bar: the lights are 12px
+                            // tall, so 13px down puts their middle at 19px.
+                            traffic_light_position: Some(point(px(12.), px(13.))),
+                        }),
+                        window_min_size: Some(size(px(800.), px(500.))),
+                        window_background: WindowBackgroundAppearance::Opaque,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|cx| JadeApp::new(cx, deps, app_rx)),
+                )
+                .unwrap();
 
-        // Native macOS menu bar: File → Open Folder… routes to the same
-        // directory picker as ⌘O / the action-bar button (CLion-style project
-        // opening); each opened folder lands in the project subtabs.
-        cx.on_action(move |_: &OpenFolder, cx| {
-            // The menu action is dispatched *inside* the active window's own
-            // update (`Window::dispatch_action` → `cx.defer` → `window.update`),
-            // so calling `window.update` again here re-enters the same window —
-            // `update_window_id` has already `take()`n it out of its slot, so the
-            // nested update returns `Err` and the folder picker never opens (the
-            // action-bar folder button works because it's already in the entity
-            // context). Defer our update so it runs after the dispatch unwinds and
-            // the window slot is restored.
-            cx.defer(move |cx| {
-                let _ = window.update(cx, |app, _window, cx| app.prompt_open_project(cx));
+            // Native macOS menu bar: File → Open Folder… routes to the same
+            // directory picker as ⌘O / the action-bar button (CLion-style project
+            // opening); each opened folder lands in the project subtabs.
+            cx.on_action(move |_: &OpenFolder, cx| {
+                // The menu action is dispatched *inside* the active window's own
+                // update (`Window::dispatch_action` → `cx.defer` → `window.update`),
+                // so calling `window.update` again here re-enters the same window —
+                // `update_window_id` has already `take()`n it out of its slot, so the
+                // nested update returns `Err` and the folder picker never opens (the
+                // action-bar folder button works because it's already in the entity
+                // context). Defer our update so it runs after the dispatch unwinds and
+                // the window slot is restored.
+                cx.defer(move |cx| {
+                    let _ = window.update(cx, |app, _window, cx| app.prompt_open_project(cx));
+                });
             });
+            cx.on_action(|_: &Quit, cx| cx.quit());
+
+            // gpui builds the macOS menu itself and takes each item's ⌘-shortcut
+            // from the keymap binding registered for that item's action
+            // (gpui_macos platform.rs: `bindings_for_action` → `initWithTitle_
+            // action_keyEquivalent_`). Jade registered no bindings at all, so "Quit
+            // Jade" carried no shortcut.
+            //
+            // CAVEAT: with this binding in place, the item STILL reports no key
+            // equivalent over the accessibility API (AXMenuItemCmdChar is missing).
+            // So the menu label does not come from here today. ⌘Q itself is carried
+            // by the root `on_key_down` in app.rs, alongside ⌘P and ⌘O. The binding
+            // stays because it is the mechanism that is supposed to label the item,
+            // and it costs one line — but do not read it as the reason ⌘Q works.
+            //
+            // Only Quit is bound. ⌘O already works through that same root handler,
+            // and a binding for it could fire the action AND the handler, opening
+            // two folder pickers.
+            cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+
+            cx.set_menus(vec![
+                gpui::Menu::new("Jade").items(vec![gpui::MenuItem::action("Quit Jade", Quit)]),
+                gpui::Menu::new("File")
+                    .items(vec![gpui::MenuItem::action("Open Folder…", OpenFolder)]),
+            ]);
+
+            cx.activate(true);
         });
-        cx.on_action(|_: &Quit, cx| cx.quit());
-
-        // gpui builds the macOS menu itself and takes each item's ⌘-shortcut
-        // from the keymap binding registered for that item's action
-        // (gpui_macos platform.rs: `bindings_for_action` → `initWithTitle_
-        // action_keyEquivalent_`). Jade registered no bindings at all, so "Quit
-        // Jade" carried no shortcut.
-        //
-        // CAVEAT: with this binding in place, the item STILL reports no key
-        // equivalent over the accessibility API (AXMenuItemCmdChar is missing).
-        // So the menu label does not come from here today. ⌘Q itself is carried
-        // by the root `on_key_down` in app.rs, alongside ⌘P and ⌘O. The binding
-        // stays because it is the mechanism that is supposed to label the item,
-        // and it costs one line — but do not read it as the reason ⌘Q works.
-        //
-        // Only Quit is bound. ⌘O already works through that same root handler,
-        // and a binding for it could fire the action AND the handler, opening
-        // two folder pickers.
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-
-        cx.set_menus(vec![
-            gpui::Menu::new("Jade").items(vec![gpui::MenuItem::action("Quit Jade", Quit)]),
-            gpui::Menu::new("File").items(vec![gpui::MenuItem::action(
-                "Open Folder…",
-                OpenFolder,
-            )]),
-        ]);
-
-        cx.activate(true);
-    });
 }
 
 /// Kill the managed llama-server when Jade is signalled, then exit.
@@ -576,11 +579,8 @@ fn spawn_fs_watch(
         loop {
             if deb.is_pending() {
                 // Poll for more events in short slices so the window can lapse.
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(50),
-                    raw_rx.recv(),
-                )
-                .await
+                match tokio::time::timeout(std::time::Duration::from_millis(50), raw_rx.recv())
+                    .await
                 {
                     Ok(Some(())) => deb.on_event(start.elapsed().as_millis() as u64),
                     Ok(None) => break, // watcher dropped
@@ -621,9 +621,7 @@ fn spawn_hw_watch(
         if let Ok(ev) = res {
             let relevant = ev.paths.iter().any(|p| {
                 let rel = p.strip_prefix(&rel_root).unwrap_or(p);
-                let under_jade = rel
-                    .components()
-                    .any(|c| c.as_os_str() == ".jade");
+                let under_jade = rel.components().any(|c| c.as_os_str() == ".jade");
                 let hw_ext = matches!(
                     rel.extension().and_then(|e| e.to_str()),
                     Some("v" | "sv" | "svh" | "vh" | "qsf" | "sdc")
@@ -652,11 +650,8 @@ fn spawn_hw_watch(
         let mut deb = WatchDebounce::new(250);
         loop {
             if deb.is_pending() {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(50),
-                    raw_rx.recv(),
-                )
-                .await
+                match tokio::time::timeout(std::time::Duration::from_millis(50), raw_rx.recv())
+                    .await
                 {
                     Ok(Some(())) => deb.on_event(start.elapsed().as_millis() as u64),
                     Ok(None) => break,
@@ -788,7 +783,6 @@ fn run_smoke_wg3d(deps: AppDeps) {
     }
 }
 
-
 /// with the total symbol count and the top-level count.
 fn run_smoke_structure(deps: AppDeps, target: Option<PathBuf>) {
     let target = match target.or_else(|| deps.active_file.clone()) {
@@ -914,13 +908,7 @@ fn run_smoke(
             println!("[smoke] FAIL build: {reason}");
             return;
         }
-        let exe = app
-            .last_build
-            .as_ref()
-            .unwrap()
-            .executable
-            .clone()
-            .unwrap();
+        let exe = app.last_build.as_ref().unwrap().executable.clone().unwrap();
         println!("[smoke] build ok {}", exe.display());
 
         if mode == "build-run" {
@@ -1015,10 +1003,11 @@ fn run_smoke_hw(runtime: tokio::runtime::Runtime, deps: AppDeps) {
         }
         let t0 = std::time::Instant::now();
         let _ = engine.commands.send(HwCommand::Step(1 << 25));
-        let Some(HwEvent::LedFrame { bitmask, .. }) = wait_hw(&mut ev, "the stepped LED frame", 60, |e| {
-            matches!(e, HwEvent::LedFrame { .. })
-        })
-        .await
+        let Some(HwEvent::LedFrame { bitmask, .. }) =
+            wait_hw(&mut ev, "the stepped LED frame", 60, |e| {
+                matches!(e, HwEvent::LedFrame { .. })
+            })
+            .await
         else {
             return;
         };
@@ -1031,8 +1020,7 @@ fn run_smoke_hw(runtime: tokio::runtime::Runtime, deps: AppDeps) {
         // Live run shows LED activity.
         let _ = engine.commands.send(HwCommand::Resume);
         let mut masks = std::collections::HashSet::new();
-        let live_deadline =
-            std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let live_deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
         while std::time::Instant::now() < live_deadline && masks.len() < 2 {
             let left = live_deadline.saturating_duration_since(std::time::Instant::now());
             match tokio::time::timeout(left, ev.recv()).await {
@@ -1200,6 +1188,58 @@ fn run_smoke_ghost() {
     println!("[smoke] ghost cached={cached_hit2} text={text2:?}");
 }
 
+/// `--smoke embedded-index <sketch dir>`: make the compile database of an
+/// embedded project without a build (docs/embedded-mode.md §3.10) and print
+/// the number of sketch entries. The board comes from the project's
+/// `.jade/workspace.json`. Skips when the directory is not a project.
+fn run_smoke_embedded_index(runtime: tokio::runtime::Runtime, dir: Option<PathBuf>) {
+    use jade_build::embedded::{detect, driver_for, sketch_entry_count, EmbeddedRequest};
+    let Some(dir) = dir else {
+        println!("[smoke] FAIL embedded-index: usage: --smoke embedded-index <sketch dir>");
+        return;
+    };
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let Some((id, root)) = detect(&dir, &home) else {
+        println!(
+            "[smoke] embedded-index skipped ({} is not an embedded project)",
+            dir.display()
+        );
+        return;
+    };
+    let settings = workspace_state::load(&root).embedded.unwrap_or_default();
+    let driver = driver_for(id, None);
+    let req = EmbeddedRequest {
+        root: root.clone(),
+        file: root.clone(),
+        settings,
+        idf_path: None,
+    };
+    let t0 = std::time::Instant::now();
+    runtime.block_on(async move {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let printer = tokio::spawn(async move {
+            while let Some(line) = rx.recv().await {
+                print!("{line}");
+            }
+        });
+        let res = driver.compile_database(&req, &tx).await;
+        drop(tx);
+        let _ = printer.await;
+        match res {
+            Ok(()) => println!(
+                "[smoke] embedded-index entries={} in {}ms ({})",
+                sketch_entry_count(&driver.build_dir(&root), &root),
+                t0.elapsed().as_millis(),
+                driver
+                    .build_dir(&root)
+                    .join("compile_commands.json")
+                    .display()
+            ),
+            Err(e) => println!("[smoke] FAIL embedded-index: {e}"),
+        }
+    });
+}
+
 /// `--smoke lsp <dir>` (E2, best-effort): initialize clangd on a temp project,
 /// open a file with an error, await the first diagnostics event, and print a
 /// machine-readable line. Skips gracefully when clangd is unavailable.
@@ -1212,10 +1252,7 @@ fn run_smoke_lsp(runtime: tokio::runtime::Runtime, _deps: AppDeps, dir: Option<P
             None => {
                 let d = std::env::temp_dir().join(format!("jade-lsp-smoke-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&d);
-                let _ = std::fs::write(
-                    d.join("main.cpp"),
-                    "int main() { int x = ; return 0; }\n",
-                );
+                let _ = std::fs::write(d.join("main.cpp"), "int main() { int x = ; return 0; }\n");
                 d
             }
         };
@@ -1330,7 +1367,11 @@ fn run_smoke_sighelp(
 
 /// The file tree's scan root: the `--project` dir if given, else the active
 /// file's parent directory, else the repo root.
-fn resolve_workspace_root(args: &[String], active: Option<&std::path::Path>, root: &Path) -> PathBuf {
+fn resolve_workspace_root(
+    args: &[String],
+    active: Option<&std::path::Path>,
+    root: &Path,
+) -> PathBuf {
     if let Some(dir) = arg_value(args, "--project") {
         return PathBuf::from(dir);
     }
@@ -1390,7 +1431,7 @@ fn resolve_active_file(args: &[String]) -> Option<PathBuf> {
             .filter(|p| {
                 matches!(
                     p.extension().and_then(|e| e.to_str()),
-                    Some("cpp") | Some("cc") | Some("mm")
+                    Some("cpp") | Some("cc") | Some("mm") | Some("ino")
                 )
             })
             .collect();

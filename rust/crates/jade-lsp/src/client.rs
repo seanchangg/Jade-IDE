@@ -68,6 +68,17 @@ const CLANGD_ARGS: &[&str] = &[
     "--pch-storage=memory",
 ];
 
+/// The full clangd argument list: [`CLANGD_ARGS`], then `extra` in order.
+/// An embedded project passes `--compile-commands-dir=<dir>` and
+/// `--query-driver=<glob>` here (`docs/embedded-mode.md` §3.10).
+fn clangd_args(extra: &[String]) -> Vec<String> {
+    CLANGD_ARGS
+        .iter()
+        .map(|s| s.to_string())
+        .chain(extra.iter().cloned())
+        .collect()
+}
+
 /// Errors surfaced by request methods.
 #[derive(Debug)]
 pub enum LspError {
@@ -162,8 +173,19 @@ impl LspClient {
     /// kills clangd via `kill_on_drop`) and call again, matching the TS
     /// "kill existing instance" step (`lsp-client.ts:36`).
     pub async fn initialize(root: &Path, include_dir: Option<&Path>) -> Result<LspHandle> {
+        Self::initialize_with(root, include_dir, &[]).await
+    }
+
+    /// Same as [`LspClient::initialize`], but adds `extra_args` after
+    /// [`CLANGD_ARGS`] on the clangd command line. An embedded project uses this
+    /// to pass `--compile-commands-dir=<dir>` and `--query-driver=<glob>`.
+    pub async fn initialize_with(
+        root: &Path,
+        include_dir: Option<&Path>,
+        extra_args: &[String],
+    ) -> Result<LspHandle> {
         let mut child = Command::new("clangd")
-            .args(CLANGD_ARGS)
+            .args(clangd_args(extra_args))
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -828,6 +850,24 @@ pub(crate) fn extract_sizeof(content: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clangd_args_without_extra_is_the_constant_list() {
+        let want: Vec<String> = CLANGD_ARGS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(clangd_args(&[]), want);
+    }
+
+    #[test]
+    fn clangd_args_appends_extra_in_order() {
+        let extra = vec![
+            "--compile-commands-dir=/w/build".to_string(),
+            "--query-driver=/tc/bin/*".to_string(),
+        ];
+        let args = clangd_args(&extra);
+        assert_eq!(args.len(), CLANGD_ARGS.len() + 2);
+        assert_eq!(&args[..CLANGD_ARGS.len()], CLANGD_ARGS);
+        assert_eq!(&args[CLANGD_ARGS.len()..], &extra[..]);
+    }
 
     #[test]
     fn sizeof_extraction_basic() {

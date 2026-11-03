@@ -194,10 +194,16 @@ fn toolbar(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl Into
                     hw.wave.picker = !hw.wave.picker;
                 }
             }))
-            .child(icon("wave-zoom-in", "plus", false, cx, |a| a.wave_zoom_center(1.5)))
-            .child(icon("wave-zoom-out", "minus", false, cx, |a| a.wave_zoom_center(1.0 / 1.5)))
+            .child(icon("wave-zoom-in", "plus", false, cx, |a| {
+                a.wave_zoom_center(1.5)
+            }))
+            .child(icon("wave-zoom-out", "minus", false, cx, |a| {
+                a.wave_zoom_center(1.0 / 1.5)
+            }))
             .child(icon("wave-fit", "activity", false, cx, |a| a.wave_fit()))
-            .child(icon("wave-surfer", "external-link", false, cx, |a| a.hw_open_surfer()));
+            .child(icon("wave-surfer", "external-link", false, cx, |a| {
+                a.hw_open_surfer()
+            }));
     }
     row
 }
@@ -231,7 +237,12 @@ fn status_row(app: &JadeApp, theme: &Theme) -> impl IntoElement {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    row = row.child(Badge::new(name).variant(BadgeVariant::Neutral).tabular(true).render(t));
+    row = row.child(
+        Badge::new(name)
+            .variant(BadgeVariant::Neutral)
+            .tabular(true)
+            .render(t),
+    );
     row = row.child(div().child(format!("{} total", file.time_label(file.end_time as f64))));
     if let Some(c) = wave.cursor {
         row = row.child(
@@ -302,9 +313,12 @@ fn picker(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl IntoE
 
     for (si, scope) in file.scopes.iter().enumerate() {
         let indent = px(scope.depth as f32 * 12.0);
-        let all_shown = !scope.signals.is_empty()
-            && scope.signals.iter().all(|s| rows.contains(s));
-        let scope_name = if scope.name.is_empty() { "(top)".to_string() } else { scope.name.clone() };
+        let all_shown = !scope.signals.is_empty() && scope.signals.iter().all(|s| rows.contains(s));
+        let scope_name = if scope.name.is_empty() {
+            "(top)".to_string()
+        } else {
+            scope.name.clone()
+        };
         list = list.child(
             div()
                 .id(("wave-scope", si))
@@ -314,7 +328,6 @@ fn picker(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl IntoE
                 .gap(scale::SPACE_1)
                 .h(px(ROW_H))
                 .pl(indent)
-                
                 .cursor_pointer()
                 .hover(|s| s.bg(t.tint))
                 .text_color(t.text_strong)
@@ -346,7 +359,6 @@ fn picker(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl IntoE
                     .gap(scale::SPACE_1)
                     .h(px(ROW_H))
                     .pl(px(scope.depth as f32 * 12.0 + 16.0))
-                    
                     .cursor_pointer()
                     .hover(|s| s.bg(t.tint))
                     .text_color(if shown { t.text_default } else { t.text_subtle })
@@ -466,11 +478,19 @@ fn sheet(
     // ── Names + values ─────────────────────────────────────────────────────
     let mut names = div().flex().flex_col().flex_none().w(px(NAME_W + VAL_W));
     for (i, &sig_idx) in rows.iter().enumerate() {
-        let Some(sig) = file.signals.get(sig_idx) else { continue };
+        let Some(sig) = file.signals.get(sig_idx) else {
+            continue;
+        };
         let value = sig.value_at(read_t);
         let unknown = value.is_some_and(|v| v.is_unknown());
-        let text = value.map(|v| v.label(sig.width)).unwrap_or_else(|| "–".to_string());
-        let stripe = if i % 2 == 0 { alpha(t.tint, 0.35) } else { alpha(t.tint, 0.0) };
+        let text = value
+            .map(|v| v.label(sig.width))
+            .unwrap_or_else(|| "–".to_string());
+        let stripe = if i % 2 == 0 {
+            alpha(t.tint, 0.35)
+        } else {
+            alpha(t.tint, 0.0)
+        };
         names = names.child(
             div()
                 .debug_selector(move || format!("wave-row-{i}").into())
@@ -496,7 +516,11 @@ fn sheet(
                         .flex_none()
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_color(if unknown { t.text_danger } else { t.text_subtle })
+                        .text_color(if unknown {
+                            t.text_danger
+                        } else {
+                            t.text_subtle
+                        })
                         .child(text),
                 )
                 .child(
@@ -556,8 +580,16 @@ fn sheet(
                             },
                             hair,
                         ));
-                        let Some(sig) = file.signals.get(sig_idx) else { continue };
-                        let colors = TraceInk { one, bus, bad, ink, bad_ink };
+                        let Some(sig) = file.signals.get(sig_idx) else {
+                            continue;
+                        };
+                        let colors = TraceInk {
+                            one,
+                            bus,
+                            bad,
+                            ink,
+                            bad_ink,
+                        };
                         paint_signal(window, cx, sig, ox, y, w, t0, ppu, &colors);
                     }
                     if let Some(c) = cursor {
@@ -599,31 +631,33 @@ fn sheet(
                 cx.notify();
             }),
         )
-        .on_mouse_move(cx.listener(move |a: &mut JadeApp, ev: &MouseMoveEvent, _w, cx| {
-            let (ox, _) = o_move.get();
-            let x = f32::from(ev.position.x) - ox;
-            let canvas_w = a.wave_canvas_w();
-            let Some(hw) = &mut a.hw else { return };
-            let mut changed = false;
-            if let Some((sx, st0)) = hw.wave.drag {
-                if ev.pressed_button == Some(MouseButton::Left) {
-                    let dx = f32::from(ev.position.x) - sx;
-                    hw.wave.t0 = st0;
-                    hw.wave.pan(-dx, canvas_w);
-                    changed = true;
-                } else {
-                    hw.wave.drag = None;
+        .on_mouse_move(
+            cx.listener(move |a: &mut JadeApp, ev: &MouseMoveEvent, _w, cx| {
+                let (ox, _) = o_move.get();
+                let x = f32::from(ev.position.x) - ox;
+                let canvas_w = a.wave_canvas_w();
+                let Some(hw) = &mut a.hw else { return };
+                let mut changed = false;
+                if let Some((sx, st0)) = hw.wave.drag {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let dx = f32::from(ev.position.x) - sx;
+                        hw.wave.t0 = st0;
+                        hw.wave.pan(-dx, canvas_w);
+                        changed = true;
+                    } else {
+                        hw.wave.drag = None;
+                    }
                 }
-            }
-            let ht = Some(hw.wave.time_at(x));
-            if hw.wave.hover_t != ht {
-                hw.wave.hover_t = ht;
-                changed = true;
-            }
-            if changed {
-                cx.notify();
-            }
-        }))
+                let ht = Some(hw.wave.time_at(x));
+                if hw.wave.hover_t != ht {
+                    hw.wave.hover_t = ht;
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            }),
+        )
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|a: &mut JadeApp, _ev: &MouseUpEvent, _w, cx| {
@@ -643,24 +677,26 @@ fn sheet(
                 }
             }
         }))
-        .on_scroll_wheel(cx.listener(move |a: &mut JadeApp, ev: &ScrollWheelEvent, _w, cx| {
-            let (dx, dy) = match ev.delta {
-                ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
-                ScrollDelta::Lines(p) => (p.x * 20.0, p.y * 20.0),
-            };
-            let canvas_w = a.wave_canvas_w();
-            let (ox, _) = o_wheel.get();
-            let anchor = (f32::from(ev.position.x) - ox).clamp(0.0, canvas_w);
-            let Some(hw) = &mut a.hw else { return };
-            if dy.abs() > 0.01 {
-                hw.wave.zoom((-dy as f64 * 0.01).exp(), anchor, canvas_w);
-            }
-            if dx.abs() > 0.01 {
-                hw.wave.pan(-dx, canvas_w);
-            }
-            cx.stop_propagation();
-            cx.notify();
-        }))
+        .on_scroll_wheel(
+            cx.listener(move |a: &mut JadeApp, ev: &ScrollWheelEvent, _w, cx| {
+                let (dx, dy) = match ev.delta {
+                    ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+                    ScrollDelta::Lines(p) => (p.x * 20.0, p.y * 20.0),
+                };
+                let canvas_w = a.wave_canvas_w();
+                let (ox, _) = o_wheel.get();
+                let anchor = (f32::from(ev.position.x) - ox).clamp(0.0, canvas_w);
+                let Some(hw) = &mut a.hw else { return };
+                if dy.abs() > 0.01 {
+                    hw.wave.zoom((-dy as f64 * 0.01).exp(), anchor, canvas_w);
+                }
+                if dx.abs() > 0.01 {
+                    hw.wave.pan(-dx, canvas_w);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }),
+        )
         .child(traces);
 
     div()
@@ -722,8 +758,11 @@ fn paint_signal(
         return;
     }
     // The change in force at the left edge, then every change in view.
-    let start = changes.partition_point(|c| (c.time as f64) < t0).saturating_sub(1);
-    let one_bit = sig.width == 1 && !matches!(changes[0].value, WaveValue::Real(_) | WaveValue::Str(_));
+    let start = changes
+        .partition_point(|c| (c.time as f64) < t0)
+        .saturating_sub(1);
+    let one_bit =
+        sig.width == 1 && !matches!(changes[0].value, WaveValue::Real(_) | WaveValue::Str(_));
     let color = if one_bit { ink.one } else { ink.bus };
 
     let mut i = start;
@@ -734,9 +773,16 @@ fn paint_signal(
         if ta > t_end {
             break;
         }
-        let tb = changes.get(i + 1).map(|n| n.time as f64).unwrap_or(f64::INFINITY);
+        let tb = changes
+            .get(i + 1)
+            .map(|n| n.time as f64)
+            .unwrap_or(f64::INFINITY);
         let xa = ((ta - t0) * ppu) as f32;
-        let xb = if tb.is_finite() { ((tb - t0) * ppu) as f32 } else { w + 2.0 };
+        let xb = if tb.is_finite() {
+            ((tb - t0) * ppu) as f32
+        } else {
+            w + 2.0
+        };
         let xa_c = xa.max(-1.0);
         let xb_c = xb.min(w + 1.0);
 
@@ -793,7 +839,10 @@ fn paint_signal(
                 origin: point(px(ox + xa_c), px(y_hi)),
                 size: size(px((xb_c - xa_c).max(1.0)), px(y_lo - y_hi + 1.0)),
             };
-            window.paint_quad(gpui::fill(band, alpha(col, if unknown { 0.22 } else { 0.10 })));
+            window.paint_quad(gpui::fill(
+                band,
+                alpha(col, if unknown { 0.22 } else { 0.10 }),
+            ));
             for yy in [y_hi, y_lo] {
                 window.paint_quad(gpui::fill(
                     Bounds {
@@ -862,15 +911,25 @@ fn paint_text(
         underline: None,
         strikethrough: None,
     };
-    let line = window
-        .text_system()
-        .shape_line(SharedString::from(text.to_string()), px(FONT_PX), &[run], None);
+    let line = window.text_system().shape_line(
+        SharedString::from(text.to_string()),
+        px(FONT_PX),
+        &[run],
+        None,
+    );
     if let Some(max_w) = max_w {
         if f32::from(line.width) > max_w {
             return;
         }
     }
-    let _ = line.paint(point(px(x), px(y)), px(FONT_PX + 4.0), TextAlign::Left, None, window, cx);
+    let _ = line.paint(
+        point(px(x), px(y)),
+        px(FONT_PX + 4.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 /// The 1-2-5 step, in file units, no smaller than `min_step`.

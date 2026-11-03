@@ -199,3 +199,85 @@ async fn ansi_red_foreground() {
 
     manager.destroy(id);
 }
+
+/// A line longer than the width wraps, and the snapshot marks the wrap on the
+/// last cell of the first row so a reader can join the two rows again.
+#[tokio::test]
+async fn wrapped_row_carries_the_wrap_flag() {
+    let manager = TermManager::new();
+    let id = manager.create_with_shell(Path::new("/tmp"), Path::new(SH)).unwrap();
+    manager.resize(id, 40, 10);
+    // 30 'a' + 30 'b' = 60 cells at 40 columns: row one ends inside the b's.
+    let line = format!("{}{}", "a".repeat(30), "b".repeat(30));
+    manager.write(id, format!("printf '%s\\n' {line}\r").as_bytes());
+    let found = wait_for_snapshot(&manager, id, Duration::from_secs(10), |snap| {
+        snap.scrollback
+            .iter()
+            .chain(snap.cells.iter())
+            .any(|row| row.iter().map(|c| c.ch).collect::<String>().ends_with("bbbbbbbbbb"))
+    })
+    .await;
+    assert!(found, "the printed line never showed up");
+    let snap = manager.snapshot(id).unwrap();
+    let rows: Vec<&Vec<jade_term::Cell>> = snap.scrollback.iter().chain(snap.cells.iter()).collect();
+    // The first printed row (not the echoed command) is all a's then b's and
+    // fills every column; it must carry the wrap flag on its last cell.
+    let first = rows
+        .iter()
+        .position(|row| {
+            let s: String = row.iter().map(|c| c.ch).collect();
+            s.starts_with(&"a".repeat(30)) && s.ends_with("bbbbbbbbbb")
+        })
+        .expect("first printed row");
+    assert!(rows[first][39].flags.wrap, "the last cell of a wrapped row is marked");
+    // The continuation row holds the rest and is not itself wrapped.
+    let next: String = rows[first + 1].iter().map(|c| c.ch).collect();
+    assert!(next.starts_with(&"b".repeat(20)));
+    assert!(!rows[first + 1].iter().any(|c| c.flags.wrap));
+    // The echoed command line is short and carries no wrap flag anywhere.
+    manager.destroy(id);
+}
+
+/// `create_with_command` runs one program (no shell) in a PTY. The output of
+/// a program that exits at once stays in the snapshot.
+#[tokio::test]
+async fn create_with_command_runs_a_program() {
+    let manager = TermManager::new();
+    let mut events = manager.take_events().unwrap();
+    let id = manager
+        .create_with_command(
+            Path::new("/tmp"),
+            "/bin/echo",
+            &["hello-from-command".to_string()],
+            &[],
+        )
+        .expect("PTY should be available on this machine");
+    let code = wait_for_exit(&mut events, id, Duration::from_secs(10)).await;
+    assert_eq!(code, Some(Some(0)), "echo exits with code 0");
+    let found = wait_for_snapshot(&manager, id, Duration::from_secs(10), |snap| {
+        snap.contains_text("hello-from-command")
+    })
+    .await;
+    assert!(found, "expected the echo output to stay in the grid after exit");
+    manager.destroy(id);
+}
+
+/// The `env` list of `create_with_command` reaches the child.
+#[tokio::test]
+async fn create_with_command_applies_env() {
+    let manager = TermManager::new();
+    let id = manager
+        .create_with_command(
+            Path::new("/tmp"),
+            "/usr/bin/env",
+            &[],
+            &[("JADE_TERM_TEST_VAR".to_string(), "monitor-115200".to_string())],
+        )
+        .expect("PTY should be available on this machine");
+    let found = wait_for_snapshot(&manager, id, Duration::from_secs(10), |snap| {
+        snap.contains_text("JADE_TERM_TEST_VAR=monitor-115200")
+    })
+    .await;
+    assert!(found, "expected env to print the custom variable");
+    manager.destroy(id);
+}

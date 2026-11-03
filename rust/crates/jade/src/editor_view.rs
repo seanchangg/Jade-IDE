@@ -390,7 +390,9 @@ impl EditorState {
             if tab.buffer.is_dirty() {
                 continue;
             }
-            let Ok(raw) = std::fs::read(&tab.path) else { continue };
+            let Ok(raw) = std::fs::read(&tab.path) else {
+                continue;
+            };
             let text = String::from_utf8_lossy(&raw).into_owned();
             if text == tab.buffer.to_string() {
                 continue;
@@ -421,7 +423,9 @@ impl EditorState {
             return Some(i);
         }
         let canon = std::fs::canonicalize(path).ok()?;
-        self.tabs.iter().position(|t| t.path == canon || std::fs::canonicalize(&t.path).is_ok_and(|c| c == canon))
+        self.tabs.iter().position(|t| {
+            t.path == canon || std::fs::canonicalize(&t.path).is_ok_and(|c| c == canon)
+        })
     }
 
     /// Open a file: dedupe by path, else read + build an editable tab and append.
@@ -1909,7 +1913,12 @@ mod path_dedupe_tests {
         e.open(&real.join(".").join("a.csv")).unwrap();
         e.open(&link.join("a.csv")).unwrap();
         e.open_preview(&link.join("a.csv")).unwrap();
-        assert_eq!(e.tabs.len(), 1, "{:?}", e.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            e.tabs.len(),
+            1,
+            "{:?}",
+            e.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>()
+        );
         assert!(e.index_of(&link.join("a.csv")).is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -251,18 +251,109 @@ pub struct SymbolDoc {
 /// to be a symbol, which is worse.
 const SKIP: &[&str] = &[
     // control flow and declarations
-    "auto", "break", "case", "catch", "class", "const", "constexpr", "continue", "default",
-    "delete", "do", "else", "enum", "explicit", "export", "extern", "final", "for", "friend",
-    "goto", "if", "import", "include", "inline", "let", "mutable", "namespace", "new",
-    "noexcept", "nullptr", "operator", "override", "private", "protected", "public", "return",
-    "sizeof", "static", "struct", "switch", "template", "this", "throw", "try", "typedef",
-    "typename", "union", "using", "virtual", "void", "volatile", "while", "func", "fn", "pub",
-    "impl", "match", "mod", "self", "super", "where", "async", "await", "move", "ref", "def",
-    "elif", "lambda", "pass", "raise", "yield", "var", "function", "typeof", "instanceof",
+    "auto",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "constexpr",
+    "continue",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "explicit",
+    "export",
+    "extern",
+    "final",
+    "for",
+    "friend",
+    "goto",
+    "if",
+    "import",
+    "include",
+    "inline",
+    "let",
+    "mutable",
+    "namespace",
+    "new",
+    "noexcept",
+    "nullptr",
+    "operator",
+    "override",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "sizeof",
+    "static",
+    "struct",
+    "switch",
+    "template",
+    "this",
+    "throw",
+    "try",
+    "typedef",
+    "typename",
+    "union",
+    "using",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+    "func",
+    "fn",
+    "pub",
+    "impl",
+    "match",
+    "mod",
+    "self",
+    "super",
+    "where",
+    "async",
+    "await",
+    "move",
+    "ref",
+    "def",
+    "elif",
+    "lambda",
+    "pass",
+    "raise",
+    "yield",
+    "var",
+    "function",
+    "typeof",
+    "instanceof",
     // primitives
-    "bool", "char", "double", "float", "int", "long", "short", "signed", "unsigned", "size_t",
-    "int8_t", "int16_t", "int32_t", "int64_t", "uint8_t", "uint16_t", "uint32_t", "uint64_t",
-    "true", "false", "nil", "null", "None", "True", "False", "str", "string",
+    "bool",
+    "char",
+    "double",
+    "float",
+    "int",
+    "long",
+    "short",
+    "signed",
+    "unsigned",
+    "size_t",
+    "int8_t",
+    "int16_t",
+    "int32_t",
+    "int64_t",
+    "uint8_t",
+    "uint16_t",
+    "uint32_t",
+    "uint64_t",
+    "true",
+    "false",
+    "nil",
+    "null",
+    "None",
+    "True",
+    "False",
+    "str",
+    "string",
 ];
 
 /// Identifiers in `text` worth resolving, in order of first use.
@@ -393,7 +484,9 @@ pub fn condense_hover(raw: &str) -> String {
             continue;
         }
         // Drop clangd's layout notes — true, and never the reason for anything.
-        if line.starts_with("// In ") || line.starts_with("size = ") || line.starts_with("offset = ")
+        if line.starts_with("// In ")
+            || line.starts_with("size = ")
+            || line.starts_with("offset = ")
         {
             continue;
         }
@@ -407,7 +500,10 @@ pub fn condense_hover(raw: &str) -> String {
     }
     let out = out.trim().to_string();
     if out.len() > 200 {
-        let cut = (0..=200).rev().find(|i| out.is_char_boundary(*i)).unwrap_or(0);
+        let cut = (0..=200)
+            .rev()
+            .find(|i| out.is_char_boundary(*i))
+            .unwrap_or(0);
         format!("{}…", &out[..cut])
     } else {
         out
@@ -821,7 +917,9 @@ mod tests {
         let src = "é".repeat(400); // 800 bytes
         let out = elide_middle(&src, 101); // odd cap → boundary lands mid-char
         assert!(out.contains("elided"));
-        assert!(out.chars().all(|c| c == 'é' || !c.is_alphabetic() || c.is_ascii()));
+        assert!(out
+            .chars()
+            .all(|c| c == 'é' || !c.is_alphabetic() || c.is_ascii()));
     }
 
     // ---- message layout -------------------------------------------------
@@ -831,7 +929,10 @@ mod tests {
         let f = lines_fn(SRC);
         let text = "    int sum = 0;\n    for (auto& x : xs) sum += x;\n    return sum;\n";
         let msg = build_user_message(&sel(&f, text));
-        assert!(msg.starts_with("file: total.cpp\nlanguage: cpp\nselection: lines 4-6\n"), "{msg}");
+        assert!(
+            msg.starts_with("file: total.cpp\nlanguage: cpp\nselection: lines 4-6\n"),
+            "{msg}"
+        );
         assert!(msg.contains("--- selection ---"));
         assert!(msg.contains("--- surrounding context ---"));
         assert!(msg.contains("sum += x"));
@@ -950,7 +1051,9 @@ mod tests {
         assert_eq!(c.phase, ExplainPhase::Streaming);
         c.apply(ChatDelta::Text("lo".into()));
         assert_eq!(c.prose, "Hello");
-        c.apply(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         assert_eq!(c.phase, ExplainPhase::Done);
         assert!(!c.in_flight());
     }
@@ -969,7 +1072,9 @@ mod tests {
     fn terminal_phases_absorb_later_deltas() {
         let mut c = card();
         c.apply(ChatDelta::Text("a".into()));
-        c.apply(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         c.apply(ChatDelta::Text("LATE".into()));
         assert_eq!(c.prose, "a");
 
@@ -1000,7 +1105,9 @@ mod tests {
     #[test]
     fn an_empty_success_offers_retry() {
         let mut c = card();
-        c.apply(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         assert!(c.can_retry());
     }
 
@@ -1008,7 +1115,9 @@ mod tests {
     fn a_truncated_explanation_still_finishes() {
         let mut c = card();
         c.apply(ChatDelta::Text("half a thought".into()));
-        c.apply(ChatDelta::Done { stop_reason: StopReason::MaxTokens });
+        c.apply(ChatDelta::Done {
+            stop_reason: StopReason::MaxTokens,
+        });
         assert_eq!(c.phase, ExplainPhase::Done);
         assert!(c.truncated(&StopReason::MaxTokens));
     }
@@ -1089,8 +1198,22 @@ mod tests {
     #[test]
     fn candidate_positions_are_absolute() {
         let c = identifier_candidates("alpha\n  beta", 40);
-        assert_eq!(c[0], Candidate { name: "alpha".into(), row: 40, col: 0 });
-        assert_eq!(c[1], Candidate { name: "beta".into(), row: 41, col: 2 });
+        assert_eq!(
+            c[0],
+            Candidate {
+                name: "alpha".into(),
+                row: 40,
+                col: 0
+            }
+        );
+        assert_eq!(
+            c[1],
+            Candidate {
+                name: "beta".into(),
+                row: 41,
+                col: 2
+            }
+        );
     }
 
     /// A word in a message is not a symbol; resolving it wastes a round trip
@@ -1129,10 +1252,31 @@ mod tests {
         // Selection text "sum += extra;\nnext(sum);" starting at row 7, col 11.
         let c = identifier_candidates("sum += extra;\nnext(sum);", 7);
         let c = absolutize_columns(c, 7, 11);
-        assert_eq!(c[0], Candidate { name: "sum".into(), row: 7, col: 11 });
-        assert_eq!(c[1], Candidate { name: "extra".into(), row: 7, col: 18 });
+        assert_eq!(
+            c[0],
+            Candidate {
+                name: "sum".into(),
+                row: 7,
+                col: 11
+            }
+        );
+        assert_eq!(
+            c[1],
+            Candidate {
+                name: "extra".into(),
+                row: 7,
+                col: 18
+            }
+        );
         // The second line is a full buffer line: untouched.
-        assert_eq!(c[2], Candidate { name: "next".into(), row: 8, col: 0 });
+        assert_eq!(
+            c[2],
+            Candidate {
+                name: "next".into(),
+                row: 8,
+                col: 0
+            }
+        );
     }
 
     /// The columns are character columns, so a tab-indented or non-ASCII line
@@ -1151,7 +1295,10 @@ mod tests {
         let raw = "```cpp\nvoid record_alloc(size_t bytes)\n```\n---\n// In namespace probe\nsize = 8 bytes\nRecords one Metal buffer allocation.";
         let got = condense_hover(raw);
         assert!(got.contains("void record_alloc(size_t bytes)"), "{got}");
-        assert!(got.contains("Records one Metal buffer allocation."), "{got}");
+        assert!(
+            got.contains("Records one Metal buffer allocation."),
+            "{got}"
+        );
         assert!(!got.contains("size = 8"), "{got}");
         assert!(!got.contains("```"), "{got}");
     }
@@ -1188,7 +1335,9 @@ mod tests {
             skeleton: "",
         };
         let msg = build_user_message(&s);
-        let d = msg.find("--- declarations used by the selection ---").unwrap();
+        let d = msg
+            .find("--- declarations used by the selection ---")
+            .unwrap();
         let c = msg.find("--- surrounding context ---").unwrap();
         assert!(d < c, "declarations must come first");
         assert!(msg.contains("total: int total(const std::vector<int>& xs)"));

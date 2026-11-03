@@ -21,8 +21,7 @@ use std::time::{Duration, Instant};
 use video::Player;
 
 /// The format gpui's metal renderer asserts on: `420f`.
-const WANTED_FORMAT: u32 =
-    core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+const WANTED_FORMAT: u32 = core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
 
 fn main() {
     let fixture = fixture_path();
@@ -151,8 +150,17 @@ fn fixture_path() -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     let out = std::process::Command::new("ffmpeg")
         .args([
-            "-y", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=2",
-            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=1280x720:rate=30:duration=2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
         ])
         .arg(&path)
         .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")

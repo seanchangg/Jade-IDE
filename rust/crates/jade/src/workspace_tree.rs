@@ -136,26 +136,28 @@ pub fn classify(name: &str) -> FileKind {
     match ext {
         Some("c" | "cc" | "cpp" | "cxx" | "c++" | "m" | "mm") => FileKind::Source,
         Some("h" | "hh" | "hpp" | "hxx" | "h++" | "inl" | "ipp") => FileKind::Header,
-        Some("metal" | "cu" | "cuh" | "cl" | "wgsl" | "glsl" | "hlsl" | "vert" | "frag"
-        | "comp" | "spv") => FileKind::Shader,
+        Some(
+            "metal" | "cu" | "cuh" | "cl" | "wgsl" | "glsl" | "hlsl" | "vert" | "frag" | "comp"
+            | "spv",
+        ) => FileKind::Shader,
         // Hardware sources (hardware mode). Quartus settings files rank as
         // Config, bitstreams as Data (below).
         Some("v" | "sv" | "svh" | "vh" | "vhd" | "vhdl") => FileKind::Hdl,
         Some(
             "rs" | "py" | "pyi" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "go" | "java"
-            | "swift" | "kt" | "rb" | "lua" | "cs" | "php" | "pl" | "r" | "jl" | "zig"
-            | "sql" | "ipynb",
+            | "swift" | "kt" | "rb" | "lua" | "cs" | "php" | "pl" | "r" | "jl" | "zig" | "sql"
+            | "ipynb",
         ) => FileKind::Script,
         Some("sh" | "bash" | "zsh" | "fish" | "command" | "bat" | "ps1") => FileKind::Shell,
         Some("cmake" | "mk" | "ninja" | "mak" | "gradle" | "bazel" | "bzl") => FileKind::Build,
         Some(
             "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "plist" | "xml" | "properties"
-            | "entitlements" | "env" | "editorconfig" | "gitignore" | "gitattributes"
-            | "qsf" | "sdc" | "qpf",
+            | "entitlements" | "env" | "editorconfig" | "gitignore" | "gitattributes" | "qsf"
+            | "sdc" | "qpf",
         ) => FileKind::Config,
         Some(
-            "json" | "jsonc" | "jsonl" | "ndjson" | "proto" | "graphql" | "sof" | "pof"
-            | "svf" | "rbf",
+            "json" | "jsonc" | "jsonl" | "ndjson" | "proto" | "graphql" | "sof" | "pof" | "svf"
+            | "rbf",
         ) => FileKind::Data,
         Some("csv" | "tsv" | "parquet" | "arrow" | "xlsx" | "db" | "sqlite" | "sqlite3") => {
             FileKind::Table
@@ -165,8 +167,10 @@ pub fn classify(name: &str) -> FileKind {
             | "bin" | "pb" | "tflite" | "mlmodel" | "mlpackage",
         ) => FileKind::Model,
         Some("md" | "markdown" | "rst" | "txt" | "log" | "pdf" | "tex" | "adoc") => FileKind::Doc,
-        Some("png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "tif" | "tiff"
-        | "icns") => FileKind::Image,
+        Some(
+            "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "bmp" | "ico" | "tif" | "tiff"
+            | "icns",
+        ) => FileKind::Image,
         Some("zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "whl" | "dmg" | "pkg") => {
             FileKind::Archive
         }
@@ -448,7 +452,11 @@ fn scan_dir(dir: &Path, is_root: bool, load_levels: usize) -> Vec<FileNode> {
     for entry in read.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-        let kind = if is_dir { FileKind::Other } else { classify(&name) };
+        let kind = if is_dir {
+            FileKind::Other
+        } else {
+            classify(&name)
+        };
         entries.push((name, is_dir, entry.path(), kind));
     }
 
@@ -457,12 +465,12 @@ fn scan_dir(dir: &Path, is_root: bool, load_levels: usize) -> Vec<FileNode> {
     entries.sort_by(|a, b| match (a.1, b.1) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
-        _ => a
-            .3
-            .rank()
-            .cmp(&b.3.rank())
-            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-            .then_with(|| a.0.cmp(&b.0)),
+        _ => {
+            a.3.rank()
+                .cmp(&b.3.rank())
+                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+                .then_with(|| a.0.cmp(&b.0))
+        }
     });
 
     let mut nodes = Vec::new();
@@ -534,11 +542,7 @@ mod tests {
 
     fn temp_fixture() -> TempDir {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let base = std::env::temp_dir().join(format!(
-            "jade-wt-test-{}-{}",
-            std::process::id(),
-            n
-        ));
+        let base = std::env::temp_dir().join(format!("jade-wt-test-{}-{}", std::process::id(), n));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
@@ -551,7 +555,7 @@ mod tests {
         fs::write(base.join(".hidden"), "").unwrap();
         fs::write(base.join("a.out"), "").unwrap();
         fs::write(base.join("compiled_binary"), "").unwrap(); // extensionless @ root
-        // `.jade` dotdir is the one dotfile exception.
+                                                              // `.jade` dotdir is the one dotfile exception.
         fs::create_dir_all(base.join(".jade")).unwrap();
         fs::write(base.join(".jade").join("workspace.json"), "{}").unwrap();
         // Ignored dirs.
@@ -682,26 +686,65 @@ mod tests {
         // Walk to l3 (an unloaded placeholder at the 3-level boundary).
         // l1(0) -> l2(1) -> l3(2): l3's children should be None initially.
         let l1 = tree.roots.iter().find(|n| n.name == "l1").unwrap();
-        let l2 = l1.children.as_ref().unwrap().iter().find(|n| n.name == "l2").unwrap();
-        let l3 = l2.children.as_ref().unwrap().iter().find(|n| n.name == "l3").unwrap();
+        let l2 = l1
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|n| n.name == "l2")
+            .unwrap();
+        let l3 = l2
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|n| n.name == "l3")
+            .unwrap();
         assert!(l3.is_unloaded_dir(), "l3 is a lazy placeholder at depth 3");
         let l3_path = l3.path.clone();
 
         // Expand l3 → loads its children (l4), whose own children stay unloaded.
         assert!(tree.toggle_dir(&l3_path));
         let l1 = tree.roots.iter().find(|n| n.name == "l1").unwrap();
-        let l2 = l1.children.as_ref().unwrap().iter().find(|n| n.name == "l2").unwrap();
-        let l3 = l2.children.as_ref().unwrap().iter().find(|n| n.name == "l3").unwrap();
+        let l2 = l1
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|n| n.name == "l2")
+            .unwrap();
+        let l3 = l2
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|n| n.name == "l3")
+            .unwrap();
         assert!(l3.expanded);
-        let l4 = l3.children.as_ref().unwrap().iter().find(|n| n.name == "l4").unwrap();
-        assert!(l4.is_unloaded_dir(), "l4 loaded but its children are still lazy");
+        let l4 = l3
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|n| n.name == "l4")
+            .unwrap();
+        assert!(
+            l4.is_unloaded_dir(),
+            "l4 loaded but its children are still lazy"
+        );
     }
 
     #[test]
     fn visible_rows_track_expansion() {
         let dir = temp_fixture();
         let mut tree = FileTree::scan(dir.0.clone());
-        let src_path = tree.roots.iter().find(|n| n.name == "src").unwrap().path.clone();
+        let src_path = tree
+            .roots
+            .iter()
+            .find(|n| n.name == "src")
+            .unwrap()
+            .path
+            .clone();
 
         // Collapsed: src present, its children not.
         let rows = tree.visible_rows();
@@ -721,7 +764,7 @@ mod tests {
         assert!(is_watch_relevant(&root.join("src/main.cpp")));
         assert!(is_watch_relevant(&root.join("util.h")));
         assert!(is_watch_relevant(&root.join(".jade/workspace.json"))); // exception
-        // Dropped: ignored dir component, build-artifact ext, dotfile, dSYM.
+                                                                        // Dropped: ignored dir component, build-artifact ext, dotfile, dSYM.
         assert!(!is_watch_relevant(&root.join("cmake-build-jade/out.o")));
         assert!(!is_watch_relevant(&root.join("node_modules/x/index.js")));
         assert!(!is_watch_relevant(&root.join("src/main.o")));
@@ -763,7 +806,13 @@ mod tests {
         fs::write(deep.join("a.cpp"), "").unwrap();
 
         let mut tree = FileTree::scan(dir.0.clone());
-        let src_path = tree.roots.iter().find(|n| n.name == "src").unwrap().path.clone();
+        let src_path = tree
+            .roots
+            .iter()
+            .find(|n| n.name == "src")
+            .unwrap()
+            .path
+            .clone();
         let l3_path = deep.clone();
         tree.toggle_dir(&src_path); // expand src
         tree.toggle_dir(&dir.0.join("l1")); // expand the chain down to the

@@ -53,21 +53,45 @@ mod tests {
 
     #[test]
     fn fraction_is_clamped_and_zero_safe() {
-        let t = Transport { playing: false, duration: 0.0, position: 3.0 };
+        let t = Transport {
+            playing: false,
+            duration: 0.0,
+            position: 3.0,
+        };
         assert_eq!(t.fraction(), 0.0);
-        let t = Transport { playing: true, duration: 10.0, position: 2.5 };
+        let t = Transport {
+            playing: true,
+            duration: 10.0,
+            position: 2.5,
+        };
         assert_eq!(t.fraction(), 0.25);
-        let t = Transport { playing: true, duration: 10.0, position: 99.0 };
+        let t = Transport {
+            playing: true,
+            duration: 10.0,
+            position: 99.0,
+        };
         assert_eq!(t.fraction(), 1.0);
     }
 
     #[test]
     fn finished_needs_a_known_duration() {
-        let t = Transport { playing: false, duration: 0.0, position: 0.0 };
+        let t = Transport {
+            playing: false,
+            duration: 0.0,
+            position: 0.0,
+        };
         assert!(!t.finished(), "an unloaded asset is not finished");
-        let t = Transport { playing: false, duration: 8.0, position: 7.99 };
+        let t = Transport {
+            playing: false,
+            duration: 8.0,
+            position: 7.99,
+        };
         assert!(t.finished());
-        let t = Transport { playing: true, duration: 8.0, position: 7.99 };
+        let t = Transport {
+            playing: true,
+            duration: 8.0,
+            position: 7.99,
+        };
         assert!(!t.finished(), "still playing");
     }
 }

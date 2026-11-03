@@ -107,10 +107,7 @@ pub fn is_hdl(path: &Path) -> bool {
 /// True for a Verilog source, the file kind the schematic can draw. Narrower
 /// than [`is_hdl`], which also covers the Quartus settings files.
 pub fn is_verilog(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()),
-        Some("v" | "sv")
-    )
+    matches!(path.extension().and_then(|e| e.to_str()), Some("v" | "sv"))
 }
 
 /// The first file to open in a hardware project: `top.v`, else the first `.v`
@@ -120,12 +117,13 @@ pub fn first_hw_file(dir: &Path) -> Option<std::path::PathBuf> {
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            matches!(p.extension().and_then(|e| e.to_str()), Some("v" | "sv"))
-        })
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("v" | "sv")))
         .collect();
     hdl.sort();
-    if let Some(top) = hdl.iter().find(|p| p.file_name().is_some_and(|n| n == "top.v")) {
+    if let Some(top) = hdl
+        .iter()
+        .find(|p| p.file_name().is_some_and(|n| n == "top.v"))
+    {
         return Some(top.clone());
     }
     if let Some(with_top) = hdl.iter().find(|p| {
@@ -246,7 +244,11 @@ impl JadeApp {
     pub fn on_hw_event(&mut self, ev: HwEvent) {
         let now = self.now_ms();
         match ev {
-            HwEvent::ToolMissing { tool, version_found, install_hint } => {
+            HwEvent::ToolMissing {
+                tool,
+                version_found,
+                install_hint,
+            } => {
                 let found = match version_found {
                     Some(v) => format!("found {v}, need 5.0 or newer"),
                     None => "not found".to_string(),
@@ -307,7 +309,11 @@ impl JadeApp {
                     hw.led_duty = duty;
                 }
             }
-            HwEvent::SimRate { sim_time_ns, achieved_hz, .. } => {
+            HwEvent::SimRate {
+                sim_time_ns,
+                achieved_hz,
+                ..
+            } => {
                 if let Some(hw) = &mut self.hw {
                     hw.sim_time_ns = sim_time_ns;
                     hw.achieved_hz = achieved_hz;

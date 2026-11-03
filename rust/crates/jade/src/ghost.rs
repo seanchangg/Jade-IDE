@@ -71,7 +71,12 @@ impl GhostCache {
 
     /// Insert a raw suggestion, evicting the oldest past capacity (TS `cachePut`,
     /// :31-34).
-    pub fn put(&mut self, prefix: impl Into<String>, suffix: impl Into<String>, content: impl Into<String>) {
+    pub fn put(
+        &mut self,
+        prefix: impl Into<String>,
+        suffix: impl Into<String>,
+        content: impl Into<String>,
+    ) {
         self.entries.push(CacheEntry {
             prefix: prefix.into(),
             suffix: suffix.into(),

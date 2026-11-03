@@ -69,7 +69,6 @@ impl Empty {
             .gap(gap)
             .px(px_pad)
             .py(py_pad)
-            
             .border_1()
             .border_color(t.fill)
             .bg(t.control)

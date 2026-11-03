@@ -103,12 +103,8 @@ impl Render for MetricPopout {
                     // Every chart flex-fills, so N kernels split the window
                     // evenly; the per-series overlay label names each one.
                     for k in charts {
-                        root = root.child(chart_box_fill(
-                            &theme,
-                            vec![k.series],
-                            vec![k.label],
-                            grid,
-                        ));
+                        root =
+                            root.child(chart_box_fill(&theme, vec![k.series], vec![k.label], grid));
                     }
                 }
             }
@@ -141,20 +137,9 @@ impl Render for MetricPopout {
                                         .overflow_hidden()
                                         .child(row.name),
                                 )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h(px(10.))
-                                        
-                                        .bg(rgb(theme.panel))
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .w(relative(row.frac))
-                                                
-                                                .bg(rgb(theme.accent)),
-                                        ),
-                                )
+                                .child(div().flex_1().h(px(10.)).bg(rgb(theme.panel)).child(
+                                    div().h_full().w(relative(row.frac)).bg(rgb(theme.accent)),
+                                ))
                                 .child(
                                     div()
                                         .w(px(80.))
@@ -202,17 +187,12 @@ impl Render for MetricPopout {
                                     // Definite w/h, same reason as the
                                     // sidebar: `img` force-sets aspect-ratio
                                     // from the texture's natural size.
-                                    div()
-                                        .w(px(w))
-                                        .h(px(h))
-                                        
-                                        .overflow_hidden()
-                                        .child(
-                                            gpui::img(p.image)
-                                                .object_fit(gpui::ObjectFit::Fill)
-                                                .w(px(w))
-                                                .h(px(h)),
-                                        ),
+                                    div().w(px(w)).h(px(h)).overflow_hidden().child(
+                                        gpui::img(p.image)
+                                            .object_fit(gpui::ObjectFit::Fill)
+                                            .w(px(w))
+                                            .h(px(h)),
+                                    ),
                                 ),
                         );
                     }

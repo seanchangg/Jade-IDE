@@ -80,7 +80,11 @@ impl SyncSuggestion {
 }
 
 fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
 }
 
 /// True when `c` is part of a sync token. `.` is included so a member path
@@ -379,7 +383,10 @@ fn parse_define(line: &str, base: usize) -> Option<HyperDecl> {
         return None;
     }
     let rest_trim = rest.trim_start();
-    let name: String = rest_trim.chars().take_while(|&c| is_ident_char(c)).collect();
+    let name: String = rest_trim
+        .chars()
+        .take_while(|&c| is_ident_char(c))
+        .collect();
     if name.is_empty() || !is_ident_start(name.chars().next().unwrap()) {
         return None;
     }
@@ -397,9 +404,8 @@ fn parse_define(line: &str, base: usize) -> Option<HyperDecl> {
     if !(tail.is_empty() || tail.starts_with("//") || tail.starts_with("/*")) {
         return None;
     }
-    let value_start = base + indent + ("#define".len() + (rest.len() - rest_trim.len()))
-        + name.len()
-        + value_off;
+    let value_start =
+        base + indent + ("#define".len() + (rest.len() - rest_trim.len())) + name.len() + value_off;
     Some(HyperDecl {
         name,
         value_range: value_start..value_start + value.len(),
@@ -487,7 +493,10 @@ fn parse_const_assign(line: &str, base: usize) -> Option<HyperDecl> {
 
 /// Detect a value change between two declaration scans of the same file.
 /// Returns `(name, old_value, new_value)` for the first changed name.
-pub fn detect_value_change(old: &[HyperDecl], new: &[HyperDecl]) -> Option<(String, String, String)> {
+pub fn detect_value_change(
+    old: &[HyperDecl],
+    new: &[HyperDecl],
+) -> Option<(String, String, String)> {
     for d in new {
         if let Some(prev) = old.iter().find(|p| p.name == d.name) {
             if prev.value != d.value {
@@ -587,10 +596,7 @@ dispatch(residualAdd);
             Some(("p.M".to_string(), "p.T".to_string()))
         );
         // Two changed tokens: no suggestion.
-        assert_eq!(
-            single_token_diff("f(p.M, p.K)", "f(p.T, p.N)"),
-            None
-        );
+        assert_eq!(single_token_diff("f(p.M, p.K)", "f(p.T, p.N)"), None);
         // Pure number change: no suggestion.
         assert_eq!(single_token_diff("x = 128;", "x = 256;"), None);
         // Separator change: no suggestion.

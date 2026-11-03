@@ -55,7 +55,13 @@ use tokio::sync::Mutex as AsyncMutex;
 #[path = "dim_input.rs"]
 pub mod dim_input;
 
+// Embedded mode (docs/embedded-mode.md §3). The file is `src/embedded_mode.rs`.
+// The module nests under `crate::app` so that it can read private fields.
+#[path = "embedded_mode.rs"]
+pub mod embedded_mode;
+
 use crate::ai_prefs::AiPrefs;
+use crate::clang_format::{self, FormatStyle};
 use crate::editor_view::{self, EditorState};
 use crate::explain::{ExplainCard, Selected};
 use crate::highlight::TokenPalette;
@@ -65,7 +71,6 @@ use crate::kumo::{
 };
 use crate::memory_bar::{project, Level, MemoryBarState};
 use crate::output::push_output;
-use crate::panes::SplitPane;
 use crate::panels::metric_popout::{MetricPopout, MetricSection};
 use crate::panels::runtime_panel::{self, RunRecord};
 use crate::panels::terminal_panel::TermSession;
@@ -73,6 +78,7 @@ use crate::panels::{
     asm_view, code_view, debug_panel, file_tree, structure_panel, telemetry_sidebar,
     terminal_panel, training_view,
 };
+use crate::panes::SplitPane;
 
 /// How long the whole symbol lookup may take before the card gives up on it.
 /// Short: the explanation is better with declarations, but not worth a visible
@@ -340,6 +346,43 @@ pub enum AppEvent {
     },
     /// A hardware-mode engine event (compile progress, LED frames, rates).
     Hw(jade_hw::HwEvent),
+
+    // ── Embedded mode (docs/embedded-mode.md §3) ──────────────────────────────
+    /// The driver's tool status and board catalog for the project at `root`
+    /// (§3.2, §3.3). The BOARD section loads them once per project.
+    EmbeddedCatalog {
+        root: PathBuf,
+        tool: jade_build::embedded::ToolStatus,
+        boards: Vec<jade_build::embedded::BoardEntry>,
+    },
+    /// The menu options of `board` (§3.3).
+    EmbeddedOptions {
+        board: String,
+        options: Vec<jade_build::embedded::BoardOption>,
+    },
+    /// A port scan finished (§3.4).
+    EmbeddedPorts(Vec<jade_build::embedded::PortEntry>),
+    /// The Run or Upload job asks the UI thread to stop the serial monitor
+    /// before the upload (§3.6). The UI sends back `true` when it stopped a
+    /// monitor that still ran.
+    EmbeddedStopMonitor(tokio::sync::oneshot::Sender<bool>),
+    /// The upload ended (§3.7 step 3): the port on success, else the message.
+    EmbeddedUpload(Result<String, String>),
+    /// Open the serial monitor for the resolved `port` in a terminal tab
+    /// (§3.7 step 4).
+    EmbeddedMonitor {
+        port: String,
+        command: jade_build::embedded::MonitorCommand,
+    },
+    /// Open IDF menuconfig in a terminal tab (§3.7, Configure).
+    EmbeddedConfigure(jade_build::embedded::MonitorCommand),
+    /// The compile database job for the project at `root` ended (§3.10).
+    /// `board` is the board that it indexed.
+    EmbeddedIndexed {
+        root: PathBuf,
+        board: String,
+        ok: bool,
+    },
 }
 
 /// Spawns (or re-spawns) the debounced fs-watch on a root, returning an opaque
@@ -567,6 +610,12 @@ pub struct JadeApp {
     pub term_last_size: Arc<AtomicU32>,
     /// Focus handle for the terminal (created lazily in render; None headless).
     pub term_focus: Option<FocusHandle>,
+    /// The last command the click-to-run path sent to a PTY (see
+    /// `panels::term_run`). Tests read it; nothing else does yet.
+    pub term_last_run: Option<crate::panels::term_run::RunPlan>,
+    /// Programs the command detector accepts as a head word: scanned from
+    /// `$PATH` once at assembly. Tests swap in a fixed set.
+    pub known_commands: Arc<crate::panels::term_commands::KnownCommands>,
     /// Which view the bottom panel shows (TERMINAL vs OUTPUT scrollback).
     pub bottom_view: BottomView,
     /// Which action-bar diagnostic pill is open, listing the active tab's
@@ -663,7 +712,7 @@ pub struct JadeApp {
     /// The sync kind clangd negotiated (Incremental vs Full didChange).
     lsp_sync_kind: TextDocumentSyncKind,
     /// True once initialize has been kicked off (so we do it once per workspace).
-    lsp_init_started: bool,
+    pub(crate) lsp_init_started: bool,
     /// The jade include dir passed to clangd as a fallback `-I`, if it exists.
     lsp_include: Option<PathBuf>,
     /// Autocomplete popup (E2). `Some` when visible.
@@ -672,7 +721,13 @@ pub struct JadeApp {
     completion_gen: u64,
     /// Parsed header declarations for implement-from-header stubs, keyed by
     /// header path with the file mtime that produced them.
-    implement_cache: HashMap<PathBuf, (Option<std::time::SystemTime>, Vec<crate::implement::HeaderFn>)>,
+    implement_cache: HashMap<
+        PathBuf,
+        (
+            Option<std::time::SystemTime>,
+            Vec<crate::implement::HeaderFn>,
+        ),
+    >,
     /// Hover panel (E2). `Some` when a dwell resolved hover contents.
     pub hover: Option<HoverState>,
     /// Monotonic hover-request generation (supersede stale dwell responses).
@@ -710,6 +765,66 @@ pub struct JadeApp {
     /// Global (cross-workspace) AI prefs — the model tier + multi-line mode —
     /// mirrored here so a menu change can rewrite `~/.config/jade/ai.json`.
     pub ai_prefs: AiPrefs,
+
+    // ── Format on save ───────────────────────────────────────────────────────
+    /// The clang-format style ⌘S applies to a C-family or Metal file
+    /// ([`clang_format`]). Per workspace, persisted in the `ui` blob as
+    /// `formatStyle`; chosen from the status-bar Format menu.
+    pub format_style: FormatStyle,
+    /// Whether the status-bar Format menu (style picker) is open.
+    pub format_menu_open: bool,
+    /// Set after the first "no clang-format on this machine" notice, so a run
+    /// of saves does not repeat it.
+    clang_format_warned: bool,
+
+    // ── Embedded mode (docs/embedded-mode.md §2.3) ───────────────────────────
+    /// Board, port, and monitor settings for an embedded project. Per
+    /// workspace, persisted in the `ui` blob as `embedded`. The app keeps the
+    /// loaded value so that a UI save writes it back and does not erase it.
+    pub embedded: Option<jade_build::EmbeddedSettings>,
+    /// The embedded project of the active file: the driver (the `driver`
+    /// setting, else the detected one) and the detected root (§3.1). `None`
+    /// for a host project and in hardware mode. See [`embedded_mode`].
+    pub embedded_project: Option<(jade_build::embedded::DriverId, PathBuf)>,
+    /// The driver of `embedded_project`. The driver caches its tool version,
+    /// its environment, and its size reports.
+    pub embedded_driver: Option<Arc<dyn jade_build::embedded::EmbeddedDriver>>,
+    /// The ESP-IDF directory (§2.3), resolved at the first detection.
+    pub embedded_idf_path: Option<PathBuf>,
+    /// The state of the driver's tool. `None` until the BOARD section loads it.
+    pub embedded_tool: Option<jade_build::embedded::ToolStatus>,
+    /// The board catalog for the BOARD picker (§3.3).
+    pub board_catalog: Vec<jade_build::embedded::BoardEntry>,
+    /// The menu options of the chosen board (§3.3).
+    pub board_options: Vec<jade_build::embedded::BoardOption>,
+    /// The result of the last port scan (§3.4).
+    pub ports: Vec<jade_build::embedded::PortEntry>,
+    /// The text in the BOARD search box.
+    pub board_search: String,
+    /// True while the user types in the BOARD search box.
+    pub board_search_editing: bool,
+    /// The other BOARD section state: pickers, baud field, load flags.
+    pub board_ui: embedded_mode::BoardUi,
+    /// The embedded job in flight (build, run, or upload), if any.
+    pub embedded_busy: Option<embedded_mode::EmbeddedTask>,
+    /// The terminal that runs the serial monitor that Jade started.
+    pub monitor_term: Option<TermId>,
+    /// The result of the last embedded build. It is separate from
+    /// `last_build`, so that host Run never launches a target image.
+    pub embedded_last_build: Option<BuildResult>,
+    /// The root and the driver of the embedded build in flight.
+    /// `on_build_done` takes it.
+    embedded_build_root: Option<(PathBuf, Arc<dyn jade_build::embedded::EmbeddedDriver>)>,
+    /// The input of the last detection, so that a repeat call does no disk work.
+    embedded_probe: Option<(Option<PathBuf>, PathBuf, AppMode)>,
+    /// True after the §3.10 index notice showed in this session.
+    embedded_index_notice: bool,
+    /// The root and the board of the compile database job in flight (§3.10).
+    /// No build or upload starts while it runs: both write the build directory.
+    pub embedded_indexing: Option<(PathBuf, String)>,
+    /// True when clangd started with the embedded flags and the compile
+    /// database was on disk at that time.
+    lsp_embedded_index: bool,
 
     // ── Explain card (§4.14) ─────────────────────────────────────────────────
     /// The streaming chat backend, shared with the Visualize feature.
@@ -947,6 +1062,10 @@ pub struct JadeApp {
     pub mode: AppMode,
     /// Mode picked on the welcome screen, consumed by the next `open_project`.
     pub pending_mode: Option<AppMode>,
+    /// The welcome screen's Embedded card was picked. The next `open_project`
+    /// opens the runtime sidebar, so the BOARD section shows at once, and
+    /// reports a folder that holds no sketch or IDF project.
+    pub pending_embedded: bool,
     /// Board render state while hardware mode is active.
     pub hw: Option<crate::hw::HwState>,
     /// The live engine session (owns the sim + compile children).
@@ -1166,15 +1285,22 @@ impl JadeApp {
             term_failed: false,
             term_last_size: Arc::new(AtomicU32::new(0)),
             term_focus: None,
+            term_last_run: None,
+            known_commands: Arc::new(crate::panels::term_commands::KnownCommands::from_env()),
             bottom_view: BottomView::Terminal,
             diag_popup: None,
             trace: None,
             trace_gen: 0,
-            counters: crate::counters::CountersState::with_events(if ui.counter_events.is_empty() {
-                crate::counters::DEFAULT_EVENTS.iter().map(|s| s.to_string()).collect()
-            } else {
-                ui.counter_events.clone()
-            }),
+            counters: crate::counters::CountersState::with_events(
+                if ui.counter_events.is_empty() {
+                    crate::counters::DEFAULT_EVENTS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect()
+                } else {
+                    ui.counter_events.clone()
+                },
+            ),
             counters_focus: None,
             // The chart is the first view of a CSV tab; ⌘⇧D shows the text.
             csv: crate::panels::csv_view::CsvState {
@@ -1246,6 +1372,32 @@ impl JadeApp {
             run_menu_open: false,
             run_anchor: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ai_prefs,
+            format_style: ui
+                .format_style
+                .as_deref()
+                .map(FormatStyle::from_token)
+                .unwrap_or_default(),
+            format_menu_open: false,
+            clang_format_warned: false,
+            embedded: ui.embedded.clone(),
+            embedded_project: None,
+            embedded_driver: None,
+            embedded_idf_path: None,
+            embedded_tool: None,
+            board_catalog: Vec::new(),
+            board_options: Vec::new(),
+            ports: Vec::new(),
+            board_search: String::new(),
+            board_search_editing: false,
+            board_ui: Default::default(),
+            embedded_busy: None,
+            monitor_term: None,
+            embedded_last_build: None,
+            embedded_build_root: None,
+            embedded_probe: None,
+            embedded_index_notice: false,
+            embedded_indexing: None,
+            lsp_embedded_index: false,
             ghost: None,
             ghost_gen: 0,
             ghost_cache: crate::ghost::GhostCache::new(),
@@ -1335,6 +1487,7 @@ impl JadeApp {
 
             mode: AppMode::Software,
             pending_mode: None,
+            pending_embedded: false,
             hw: None,
             hw_engine: None,
             hw_test_tx: deps.hw_tx,
@@ -1390,6 +1543,7 @@ impl JadeApp {
         // A persisted split layout replaces the single-pane tab set.
         app.restore_panes(&ui);
         app.active_file = app.editor.active_path();
+        app.refresh_embedded_project();
         if let Some(path) = app.editor.active_path() {
             app.ensure_lsp();
             app.lsp_did_open(&path);
@@ -1481,13 +1635,22 @@ impl JadeApp {
                 let reloaded = self.editor.reload_clean_from_disk();
                 if !reloaded.is_empty() {
                     self.active_file = self.editor.active_path();
+                    self.refresh_embedded_project();
                     // A reloaded buffer restarts its version count, so the
                     // CSV caches keyed on it must go too.
-                    if self.csv.table.as_ref().is_some_and(|(p, _, _)| reloaded.contains(p)) {
+                    if self
+                        .csv
+                        .table
+                        .as_ref()
+                        .is_some_and(|(p, _, _)| reloaded.contains(p))
+                    {
                         self.csv.table = None;
                         self.csv.chart = None;
                     }
-                    self.status_line(&format!("[jade] Reloaded {} changed file(s) from disk", reloaded.len()));
+                    self.status_line(&format!(
+                        "[jade] Reloaded {} changed file(s) from disk",
+                        reloaded.len()
+                    ));
                 }
             }
             AppEvent::LspReady { handle, sync_kind } => self.on_lsp_ready(handle, sync_kind),
@@ -1545,6 +1708,27 @@ impl JadeApp {
             AppEvent::Hw(ev) => self.on_hw_event(ev),
             AppEvent::Wave(ev) => self.on_wave_event(ev),
             AppEvent::Trace { generation, result } => self.on_trace_ready(generation, result),
+            AppEvent::EmbeddedCatalog { root, tool, boards } => {
+                self.on_embedded_catalog(root, tool, boards)
+            }
+            AppEvent::EmbeddedOptions { board, options } => {
+                self.on_embedded_options(board, options)
+            }
+            AppEvent::EmbeddedPorts(ports) => self.on_embedded_ports(ports),
+            AppEvent::EmbeddedStopMonitor(ack) => {
+                let stopped = self.stop_monitor();
+                let _ = ack.send(stopped);
+            }
+            AppEvent::EmbeddedUpload(res) => self.on_embedded_upload(res),
+            AppEvent::EmbeddedMonitor { port, command } => {
+                self.open_monitor(&port, &command);
+            }
+            AppEvent::EmbeddedConfigure(command) => {
+                self.open_command_terminal(&command, embedded_mode::CONFIGURE_TITLE.to_string());
+            }
+            AppEvent::EmbeddedIndexed { root, board, ok } => {
+                self.on_embedded_indexed(root, board, ok)
+            }
         }
     }
 
@@ -1695,7 +1879,7 @@ impl JadeApp {
 
     /// Spawn one more shell in [`Self::terminal_cwd`] and make its tab active.
     /// Degrades gracefully if the PTY can't be allocated (§5.2).
-    fn spawn_terminal(&mut self) {
+    pub(crate) fn spawn_terminal(&mut self) {
         let cwd = self.terminal_cwd();
         match self.term.create(&cwd) {
             Ok(id) => {
@@ -1913,6 +2097,12 @@ impl JadeApp {
                     ),
                 );
             }
+        }
+        // An embedded build has its own follow-up: the size report, the
+        // clangd index, and the Run chain (docs/embedded-mode.md §3.7).
+        if let Some((root, driver)) = self.embedded_build_root.take() {
+            self.on_embedded_build_done(root, driver, res);
+            return;
         }
         self.last_build = Some(res);
     }
@@ -2477,6 +2667,11 @@ impl JadeApp {
         if self.mode == AppMode::Hardware {
             return; // hardware mode builds on save, not on this action
         }
+        // An embedded project builds with its driver (docs/embedded-mode.md §3.5).
+        if self.embedded_project.is_some() {
+            self.start_embedded(embedded_mode::EmbeddedTask::Build);
+            return;
+        }
         self.start_build(Vec::new(), false, false);
     }
 
@@ -2547,9 +2742,18 @@ impl JadeApp {
 
     /// Shared guard for the two Run entry points. False when a run cannot
     /// start now (hardware mode, no build, or a run/scan already up).
+    ///
+    /// For an embedded project, Run is build, upload, and monitor
+    /// (docs/embedded-mode.md §3.7). The gate starts that job and returns
+    /// false, so neither entry point launches a host program. Tracking does
+    /// not apply to a target.
     fn run_gate(&mut self) -> bool {
         if self.mode == AppMode::Hardware {
             return false; // the board panel's Run/Pause owns this surface
+        }
+        if self.embedded_project.is_some() {
+            self.start_embedded(embedded_mode::EmbeddedTask::Run);
+            return false;
         }
         if self.last_build.is_none() {
             self.status_line("[jade] Build first");
@@ -2671,6 +2875,11 @@ impl JadeApp {
     fn debug_gate(&mut self) -> bool {
         if self.mode == AppMode::Hardware {
             return false; // no LLDB surface in hardware mode
+        }
+        if self.embedded_project.is_some() {
+            // docs/embedded-mode.md §3.12: no debug link in the first pass.
+            self.status_line("[jade] Debug does not apply to an embedded project");
+            return false;
         }
         if self.active_file.is_none() {
             self.status_line("[jade] No active file — pass --file or --project");
@@ -2970,6 +3179,7 @@ impl JadeApp {
         match self.editor.open_preview(&path) {
             Ok(_) => {
                 self.active_file = self.editor.active_path();
+                self.refresh_embedded_project();
                 self.after_open_active(&path);
                 self.apply_scroll();
                 self.find_resync();
@@ -2998,6 +3208,16 @@ impl JadeApp {
     /// no workspace is open yet.
     pub fn choose_mode(&mut self, mode: AppMode, cx: &mut Context<Self>) {
         self.pending_mode = Some(mode);
+        self.pending_embedded = false;
+        self.prompt_open_project(cx);
+    }
+
+    /// Welcome-screen Embedded pick (`docs/embedded-mode.md`). Embedded mode
+    /// is software mode with a detected Arduino or ESP-IDF project, so this
+    /// picks software mode and marks the pick, then shows the folder picker.
+    pub fn choose_embedded(&mut self, cx: &mut Context<Self>) {
+        self.pending_mode = Some(AppMode::Software);
+        self.pending_embedded = true;
         self.prompt_open_project(cx);
     }
 
@@ -3094,6 +3314,15 @@ impl JadeApp {
         if let Some(v) = ui.ai_completion_enabled {
             self.ai_completion_enabled = v;
         }
+        self.format_style = ui
+            .format_style
+            .as_deref()
+            .map(FormatStyle::from_token)
+            .unwrap_or_default();
+        self.format_menu_open = false;
+        self.embedded = ui.embedded.clone();
+        // The size report belongs to the old folder's build.
+        self.mem.set_static_size(None);
         // The new workspace may enable completion while the backend is idle
         // (e.g. the previous folder had it off) — same launch rule as assemble.
         self.ensure_ai_started();
@@ -3168,6 +3397,19 @@ impl JadeApp {
             self.restore_panes(&ui);
         }
         self.active_file = self.editor.active_path();
+        self.refresh_embedded_project();
+        if std::mem::take(&mut self.pending_embedded) {
+            if self.embedded_project.is_some() {
+                // Show the BOARD section without a trip to the gauge button.
+                self.sidebar_closing = false;
+                self.runtime_visible = true;
+            } else {
+                self.status_line(
+                    "[jade] No Arduino sketch or ESP-IDF project in this folder. \
+                     Open a folder with a .ino file, a sketch.yaml, or an sdkconfig.",
+                );
+            }
+        }
 
         // Route the front tab through the real open path (LSP init + didOpen +
         // highlight + editor focus). We manage the scroll ourselves (below) rather
@@ -3256,6 +3498,7 @@ impl JadeApp {
         self.stash_scroll();
         self.editor.switch(index);
         self.active_file = self.editor.active_path();
+        self.refresh_embedded_project();
         self.apply_scroll();
         self.find_resync();
     }
@@ -3281,6 +3524,7 @@ impl JadeApp {
             return;
         }
         self.active_file = self.editor.active_path();
+        self.refresh_embedded_project();
         // Only restore scroll when the active *tab* actually changed (closing a
         // background tab must not jerk the current tab to a stale position).
         if self.active_file != prev_active {
@@ -4255,9 +4499,10 @@ fn terminal_cwd_for(selection: Option<&Path>, active: Option<&Path>, root: &Path
         .unwrap_or_else(|| root.to_path_buf())
 }
 
-/// The first `.cpp`/`.cc`/`.mm` in `dir` alphabetically (inventory §2/§5): the
-/// fallback tab `open_project` shows when a folder has no persisted open tabs,
-/// mirroring `resolve_active_file`'s `--project` first-file pick.
+/// The first `.cpp`/`.cc`/`.mm`/`.ino` in `dir` alphabetically (inventory
+/// §2/§5): the fallback tab `open_project` shows when a folder has no persisted
+/// open tabs, mirroring `resolve_active_file`'s `--project` first-file pick. An
+/// Arduino sketch folder holds only `.ino` files (docs/embedded-mode.md §3.1).
 fn first_source_file(dir: &Path) -> Option<PathBuf> {
     let mut cands: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
@@ -4265,7 +4510,7 @@ fn first_source_file(dir: &Path) -> Option<PathBuf> {
         .filter(|p| {
             matches!(
                 p.extension().and_then(|e| e.to_str()),
-                Some("cpp") | Some("cc") | Some("mm")
+                Some("cpp") | Some("cc") | Some("mm") | Some("ino")
             )
         })
         .collect();
@@ -4275,15 +4520,29 @@ fn first_source_file(dir: &Path) -> Option<PathBuf> {
 
 /// clangd handles the C/C++ families; `.metal` is Metal (never clangd) and other
 /// extensions are plain text. This is the §4.4 gating with the inventory's
-/// c-family fix (the old app registered cpp only).
-fn lsp_eligible(path: &Path) -> bool {
+/// c-family fix (the old app registered cpp only). An Arduino `.ino` sketch is
+/// C++; `jade_lsp::language_id` maps it to `cpp` (docs/embedded-mode.md §3.10).
+pub(crate) fn lsp_eligible(path: &Path) -> bool {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
     matches!(
         ext.as_deref(),
-        Some("c" | "cc" | "cpp" | "cxx" | "c++" | "h" | "hpp" | "hxx" | "hh" | "inl" | "m" | "mm")
+        Some(
+            "c" | "cc"
+                | "cpp"
+                | "cxx"
+                | "c++"
+                | "h"
+                | "hpp"
+                | "hxx"
+                | "hh"
+                | "inl"
+                | "m"
+                | "mm"
+                | "ino"
+        )
     )
 }
 
@@ -4449,7 +4708,7 @@ impl JadeApp {
         // ⌘ chords.
         if m.platform && !m.control && !m.alt {
             match key {
-                "s" => self.editor_save(),
+                "s" => self.editor_save(cx),
                 // ⌘⇧E explains the selection (§4.14). ⌘E is the execution-flow
                 // toggle, so only the shifted chord is claimed here.
                 "e" if shift => self.explain_trigger(cx),
@@ -5254,15 +5513,19 @@ impl JadeApp {
 
     // ── Save / undo / redo / clipboard ────────────────────────────────────────
 
-    /// ⌘S: write the buffer to disk, mark saved, notify clangd.
-    pub fn editor_save(&mut self) {
-        let Some((path, text)) = self
+    /// ⌘S: run clang-format when the file qualifies, write the buffer to disk,
+    /// mark saved, notify clangd.
+    pub fn editor_save(&mut self, cx: &mut Context<Self>) {
+        let Some((path, mut text)) = self
             .editor
             .active_tab()
             .map(|t| (t.path.clone(), t.buffer.to_string()))
         else {
             return;
         };
+        if let Some(formatted) = self.format_before_save(&path, &text, cx) {
+            text = formatted;
+        }
         match std::fs::write(&path, text.as_bytes()) {
             Ok(()) => {
                 if let Some(tab) = self.editor.tab_mut_for(&path) {
@@ -5278,6 +5541,64 @@ impl JadeApp {
             }
             Err(e) => self.status_line(&format!("[jade] Save failed: {e}")),
         }
+    }
+
+    /// The clang-format half of ⌘S. Runs the active buffer through
+    /// clang-format ([`clang_format::format_text`]) and, when the text changes,
+    /// replaces the buffer in one undo step, keeps the caret on the same code,
+    /// and resyncs clangd with the full text. Returns the text to write, or
+    /// `None` when the buffer is unchanged (no config, no binary, no edits, or
+    /// a clang-format error, which the status line reports).
+    fn format_before_save(
+        &mut self,
+        path: &Path,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let caret = self.editor.active_tab()?.buffer.selection().caret();
+        let style = self.format_style;
+        let (formatted, cursor) = match clang_format::format_text(path, text, caret, style) {
+            clang_format::Outcome::Formatted { text, cursor } => (text, cursor),
+            clang_format::Outcome::NoBinary => {
+                if !self.clang_format_warned {
+                    self.clang_format_warned = true;
+                    self.status_line("[jade] no clang-format on this machine: saved as typed");
+                }
+                return None;
+            }
+            clang_format::Outcome::Failed(msg) => {
+                self.status_line(&format!("[jade] clang-format: {msg}"));
+                return None;
+            }
+            clang_format::Outcome::Off
+            | clang_format::Outcome::NotEligible
+            | clang_format::Outcome::NoConfig
+            | clang_format::Outcome::Unchanged => return None,
+            clang_format::Outcome::NoConfig | clang_format::Outcome::Unchanged => return None,
+        };
+        let now = self.now_ms();
+        let payload = self.editor.active_tab_mut().map(|tab| {
+            let len = tab.buffer.len_bytes();
+            let record = tab.buffer.edit(0..len, &formatted);
+            tab.buffer.set_caret(cursor);
+            tab.on_edited(now);
+            (
+                tab.lsp_opened,
+                tab.lsp_version(),
+                editor_view::record_to_lsp_edits(&record),
+            )
+        })?;
+        let (opened, version, edits) = payload;
+        if opened {
+            self.lsp_did_change(path, edits, formatted.clone(), version);
+        }
+        self.hover = None;
+        self.hover_target = None;
+        self.hover_gen += 1;
+        self.find_resync();
+        self.scroll_caret_into_view();
+        self.ensure_decoration_wake(cx);
+        Some(formatted)
     }
 
     fn editor_undo(&mut self, cx: &mut Context<Self>) {
@@ -5520,9 +5841,11 @@ impl JadeApp {
     /// sits inside a body.
     fn stub_items_for_caret(&mut self) -> Vec<CompletionItem> {
         let (path, text, caret) = match self.editor.active_tab() {
-            Some(tab) if lsp_eligible(&tab.path) => {
-                (tab.path.clone(), tab.buffer.to_string(), tab.buffer.selection().caret())
-            }
+            Some(tab) if lsp_eligible(&tab.path) => (
+                tab.path.clone(),
+                tab.buffer.to_string(),
+                tab.buffer.selection().caret(),
+            ),
             _ => return Vec::new(),
         };
         let ident = match self.editor.active_tab() {
@@ -5916,6 +6239,33 @@ impl JadeApp {
         self.ai_menu_open = false;
     }
 
+    /// Open/close the status-bar Format menu (the clang-format style picker).
+    pub fn toggle_format_menu(&mut self) {
+        self.format_menu_open = !self.format_menu_open;
+    }
+
+    /// Dismiss the Format menu (outside click, Escape, or after a choice).
+    pub fn close_format_menu(&mut self) {
+        self.format_menu_open = false;
+    }
+
+    /// Choose the clang-format style for this workspace. Persists to the `ui`
+    /// blob (`formatStyle`) and closes the menu. The next ⌘S applies it.
+    pub fn set_format_style(&mut self, style: FormatStyle, cx: &mut Context<Self>) {
+        self.format_style = style;
+        self.format_menu_open = false;
+        self.schedule_ui_save(cx);
+    }
+
+    /// Whether the active tab is a file clang-format can handle, which is when
+    /// the status bar shows the Format item.
+    pub fn active_tab_formattable(&self) -> bool {
+        self.editor
+            .active_tab()
+            .map(|t| clang_format::eligible(&t.path))
+            .unwrap_or(false)
+    }
+
     /// Select the managed-model tier (`aiModel`): updates the shown selection,
     /// persists it globally (`~/.config/jade/ai.json`), and applies it to the
     /// backend, which restarts the managed server if one is running
@@ -6279,9 +6629,13 @@ impl JadeApp {
         self.lsp_init_started = true;
         let root = self.workspace_root.clone();
         let include = self.lsp_include.clone();
+        // An embedded project points clangd at the target's compile database
+        // and lets it query the cross compiler (docs/embedded-mode.md §3.10).
+        let extra = self.embedded_clangd_args();
+        self.note_lsp_embedded_index(&extra);
         let tx = self.app_tx.clone();
         self.runtime.spawn(async move {
-            match LspClient::initialize(&root, include.as_deref()).await {
+            match LspClient::initialize_with(&root, include.as_deref(), &extra).await {
                 Ok(mut handle) => {
                     let sync_kind = handle.sync_kind();
                     if let Some(mut events) = handle.take_events() {
@@ -6478,7 +6832,11 @@ impl JadeApp {
     /// the focused pane between formatted and raw instead.
     pub fn toggle_md_preview(&mut self, cx: &mut Context<Self>) {
         // A CSV tab has its own rendered view: the chart.
-        if self.editor.active_tab().is_some_and(|t| crate::panels::csv_view::is_csv(&t.path)) {
+        if self
+            .editor
+            .active_tab()
+            .is_some_and(|t| crate::panels::csv_view::is_csv(&t.path))
+        {
             self.csv.visible = !self.csv.visible;
             return;
         }
@@ -6517,6 +6875,11 @@ impl JadeApp {
     /// `generate_asm` for the active file (saving first, app.ts:399); closing just
     /// drops the overlay (the listing is kept so a re-open is instant).
     pub fn toggle_asm(&mut self, cx: &mut Context<Self>) {
+        if self.embedded_project.is_some() {
+            // docs/embedded-mode.md §3.12: no target ASM in the first pass.
+            self.status_line("[jade] ASM does not apply to an embedded project");
+            return;
+        }
         self.asm_visible = !self.asm_visible;
         if self.asm_visible {
             self.refresh_asm(cx);
@@ -6527,12 +6890,12 @@ impl JadeApp {
     /// (Re)generate the assembly for the active file (§6). Saves the buffer first
     /// (so the asm matches on-screen code), then spawns `generate_asm` on the
     /// engine, superseding any in-flight request via the generation counter.
-    fn refresh_asm(&mut self, _cx: &mut Context<Self>) {
+    fn refresh_asm(&mut self, cx: &mut Context<Self>) {
         let Some(file) = self.active_file.clone() else {
             return;
         };
         // Save first so the assembly reflects the current buffer (app.ts:399).
-        self.editor_save();
+        self.editor_save(cx);
         self.asm_gen += 1;
         let generation = self.asm_gen;
         self.asm_loading = true;
@@ -6861,6 +7224,8 @@ impl JadeApp {
             markdown_width: Some(self.md_width as f64),
             panes: self.pane_states(),
             focused_pane: self.split_mode().then(|| self.focused_pane() as i64),
+            format_style: Some(self.format_style.token().to_string()),
+            embedded: self.embedded.clone(),
         }
     }
 
@@ -8375,6 +8740,18 @@ impl Render for JadeApp {
             counters_handle.focus(window, cx);
         }
 
+        // BOARD section (embedded mode): its inputs take focus while the user
+        // types in one, and the section loads its data once per project.
+        let board_handle = self.board_handle(cx);
+        if self.board_input_active()
+            && !self.counters.editing
+            && !board_handle.is_focused(window)
+            && self.dim_edit.is_none()
+        {
+            board_handle.focus(window, cx);
+        }
+        self.board_section_prepare();
+
         // Rows×cols dim-editor focus (§7.2/§5.6): keep keystrokes routed to the
         // inline editor (wg3d toolbar or telemetry sidebar row) while a session
         // is open, same pattern as the benchmark-name input above.
@@ -8435,6 +8812,9 @@ impl Render for JadeApp {
                     }
                     "2" | "h" if !app.workspace_opened && !m.platform => {
                         app.choose_mode(AppMode::Hardware, cx);
+                    }
+                    "3" | "e" if !app.workspace_opened && !m.platform => {
+                        app.choose_embedded(cx);
                     }
                     // Hardware mode: ⌘R runs/pauses the simulation, F6 steps.
                     "r" if m.platform && app.mode == AppMode::Hardware => {
@@ -8512,6 +8892,10 @@ impl Render for JadeApp {
                     }
                     "escape" if app.ai_menu_open => {
                         app.close_ai_menu();
+                        cx.notify();
+                    }
+                    "escape" if app.format_menu_open => {
+                        app.close_format_menu();
                         cx.notify();
                     }
                     "escape" if app.run_menu_open => {
@@ -8661,7 +9045,16 @@ impl Render for JadeApp {
                     .flex_1()
                     .min_h(px(0.))
                     .gap(px(6.))
-                    .p(px(6.))
+                    .pt(px(6.))
+                    .px(px(6.))
+                    // The terminal strip brings its own 6px top gutter (the
+                    // resize grab); with it open, no bottom padding here, so
+                    // the gap above the strip matches the 6px everywhere else.
+                    .pb(px(if self.output_visible && !self.debug_visible {
+                        0.
+                    } else {
+                        6.
+                    }))
                     .child(left_panel(self, cx, &theme))
                     .child(center_content(self, cx, &theme))
                     // Right slot: a Markdown tab shows the preview (both
@@ -8685,7 +9078,7 @@ impl Render for JadeApp {
             // card keeps its fixed height; the wrapper animates and clips.
             use gpui::{Animation, AnimationExt as _};
             let closing = self.bottom_closing;
-            let full = self.bottom_height + 6.0; // card height + 6px top gutter
+            let full = self.bottom_height; // card height; there is no top gutter
             root = root.child(
                 div()
                     .flex_none()
@@ -8710,7 +9103,7 @@ impl Render for JadeApp {
         }
         // One bottom strip: probe status, the memory metrics (software mode),
         // and CPU / GPU load.
-        let mut root = root.child(status_bar(self, &theme));
+        let mut root = root.child(status_bar(self, cx, &theme));
 
         // §7.2 open/close hook: while visible, overlay the full-window 3D grid
         // on top of everything and hand it keyboard focus (for Esc).
@@ -8759,11 +9152,13 @@ impl Render for JadeApp {
             }
             root = root.child(crate::panels::pre_run::overlay(self, focus, cx));
         }
-
         // AI settings menu: a top-right popover under the sparkle button
         // (completion · multiline · model tier + live status).
         if self.ai_menu_open {
             root = root.child(ai_menu(self, cx, &theme));
+        }
+        if self.format_menu_open {
+            root = root.child(format_menu(self, cx, &theme));
         }
 
         // Run menu: hangs under the Run split button (Run · Run with tracking
@@ -8867,7 +9262,134 @@ fn action_bar(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::
     if app.mode == AppMode::Hardware {
         return hardware_action_bar(app, cx, theme);
     }
+    if app.embedded_project.is_some() {
+        return embedded_action_bar(app, cx, theme);
+    }
     software_action_bar(app, cx, theme)
+}
+
+/// The action bar for an embedded project (docs/embedded-mode.md §3.13).
+/// It keeps the Files, Terminal, and Board toggles, the diagnostic pills,
+/// one Upload button, Stop, and the trailing icon cluster. ASM, CLion, Debug,
+/// the Markdown preview, the flow view, and the Run menu do not apply to a
+/// target board, so the bar does not show them.
+fn embedded_action_bar(
+    app: &JadeApp,
+    cx: &mut Context<JadeApp>,
+    theme: &Theme,
+) -> gpui::AnyElement {
+    let busy = app.embedded_busy.is_some() || app.building || app.running;
+    let upload_label = match app.embedded_busy {
+        Some(embedded_mode::EmbeddedTask::Build) => "Building…",
+        Some(_) => "Uploading…",
+        None if app.embedded_indexing.is_some() => "Indexing…",
+        None => "Upload",
+    }
+    .to_string();
+    let ai_active = matches!(app.ai_status.state, AiState::Ready);
+
+    let terminal_active = app.output_visible && app.bottom_view == BottomView::Terminal;
+    let toggles = div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(icon_btn(
+            "tgl-files",
+            "panel-left",
+            theme,
+            !app.sidebar_collapsed,
+            cx,
+            |a, _| a.toggle_sidebar(),
+        ))
+        .child(icon_btn(
+            "tgl-terminal",
+            "terminal",
+            theme,
+            terminal_active,
+            cx,
+            |a, cx| {
+                if a.output_visible && a.bottom_view == BottomView::Terminal {
+                    a.action_toggle_output(cx);
+                } else {
+                    a.set_bottom_view(BottomView::Terminal);
+                }
+                a.schedule_ui_save(cx);
+            },
+        ))
+        // The gauge opens the BOARD panel: driver, board, port, baud.
+        .child(icon_btn(
+            "tgl-runtime",
+            "cpu",
+            theme,
+            app.runtime_visible,
+            cx,
+            |a, cx| a.action_toggle_runtime(cx),
+        ));
+
+    let right_group = div()
+        .flex()
+        .items_center()
+        .gap(scale::SPACE_1)
+        // Upload = build, upload, monitor (§3.7). The build check without a
+        // board and the upload without a build sit in the BOARD section.
+        .child(pill_btn(
+            "btn-upload",
+            "zap",
+            upload_label,
+            theme.kumo.success,
+            theme,
+            busy || app.embedded_indexing.is_some(),
+            cx,
+            |a, _| a.action_upload(),
+        ))
+        .child(flat_btn(
+            "btn-stop",
+            "square",
+            "Stop",
+            theme.red,
+            theme,
+            false,
+            false,
+            cx,
+            |a, _| a.action_stop(),
+        ))
+        .child(icon_btn(
+            "btn-ai",
+            "sparkles",
+            theme,
+            ai_active || app.ai_menu_open,
+            cx,
+            |a, _| a.toggle_ai_menu(),
+        ))
+        .child(icon_btn(
+            "btn-theme",
+            if theme.is_light { "sun" } else { "moon" },
+            theme,
+            false,
+            cx,
+            |a, _| a.action_theme(),
+        ))
+        .child(icon_btn(
+            "btn-open-folder",
+            "folder-open",
+            theme,
+            false,
+            cx,
+            |a, cx| a.prompt_open_project(cx),
+        ));
+
+    action_bar_frame(theme)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(scale::SPACE_3)
+                .child(toggles)
+                .child(separator_v(&theme.kumo, 16.))
+                .child(diag_badges_row(app, cx, theme)),
+        )
+        .child(right_group)
+        .into_any_element()
 }
 
 /// The action-bar frame both modes share: elevated strip, hairline under it,
@@ -9075,7 +9597,9 @@ fn software_action_bar(
     cx: &mut Context<JadeApp>,
     theme: &Theme,
 ) -> gpui::AnyElement {
-    let can_run = app.can_run();
+    // An embedded Run builds first (docs/embedded-mode.md §3.7), so it needs
+    // no earlier build.
+    let can_run = app.can_run() || app.embedded_project.is_some();
     let build_label = if app.building { "Building…" } else { "Build" }.to_string();
     let run_label = if app.running { "Running…" } else { "Run" }.to_string();
     let ai_active = matches!(app.ai_status.state, AiState::Ready);
@@ -9536,6 +10060,113 @@ fn ai_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::Any
                 .size_full()
                 .on_click(cx.listener(|a: &mut JadeApp, _e, _w, cx| {
                     a.close_ai_menu();
+                    cx.notify();
+                })),
+        )
+        .child(panel)
+        .into_any_element()
+}
+
+/// The status-bar **Format menu**: a popover above the bar's Format item that
+/// picks the clang-format style ⌘S applies in this workspace. Radio rows for
+/// the project's `.clang-format`, the built-in styles, and off, plus a footer
+/// that says where the clang-format binary came from. A full-window backdrop
+/// closes it on any outside click; clicks inside are swallowed.
+fn format_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::AnyElement {
+    let selected = app.format_style;
+    let radio = |on: bool| {
+        let mut d = div()
+            .w(px(12.))
+            .h(px(12.))
+            .flex_none()
+            .rounded_full()
+            .border_1()
+            .border_color(if on {
+                theme.kumo.brand
+            } else {
+                theme.kumo.interact
+            });
+        if on {
+            d = d.bg(rgb(theme.accent));
+        }
+        d
+    };
+    let hover_bg = kumo::pack(theme.kumo.tint);
+    let divider = || div().h(px(1.)).bg(theme.kumo.hairline).my(px(2.));
+
+    let mut list = div().flex().flex_col().gap(px(2.));
+    for (i, style) in FormatStyle::ALL.into_iter().enumerate() {
+        let sel = style == selected;
+        let row = div()
+            .id(("format-style-opt", i))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_1()
+            .py(px(4.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgb(hover_bg)))
+            .on_click(cx.listener(move |a: &mut JadeApp, _e, _w, cx| {
+                a.set_format_style(style, cx);
+                cx.notify();
+            }))
+            .child(radio(sel))
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(rgb(if sel { theme.text } else { theme.muted }))
+                    .child(style.label()),
+            );
+        list = list.child(row);
+        // A hairline between the three groups: project · built-ins · off.
+        if style == FormatStyle::Project || style == FormatStyle::Gnu {
+            list = list.child(divider());
+        }
+    }
+
+    let footer = match clang_format::binary_with_source() {
+        Some((_, src)) => format!("clang-format {}", src.label()),
+        None => "clang-format not found".to_string(),
+    };
+
+    let panel = kumo::Surface::overlay(&theme.kumo)
+        .id("format-menu")
+        .absolute()
+        .bottom(px(28.))
+        .right(px(8.))
+        .w(px(220.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .text_xs()
+        .on_click(cx.listener(|_a: &mut JadeApp, _e, _w, cx| cx.stop_propagation()))
+        .child(
+            div()
+                .text_color(rgb(theme.muted))
+                .text_size(px(10.))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .px_1()
+                .child("FORMAT ON SAVE"),
+        )
+        .child(list)
+        .child(div().text_color(rgb(theme.muted)).px_1().child(footer));
+
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .child(
+            div()
+                .id("format-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_click(cx.listener(|a: &mut JadeApp, _e, _w, cx| {
+                    a.close_format_menu();
                     cx.notify();
                 })),
         )
@@ -10091,16 +10722,18 @@ fn pane_divider(
         .when(held, |s| s.bg(tint))
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |app: &mut JadeApp, ev: &gpui::MouseDownEvent, _w, cx| {
-                if ev.click_count >= 2 {
-                    app.equalize_panes();
-                    app.pane_resize = None;
-                    app.schedule_ui_save(cx);
-                } else {
-                    app.pane_resize = Some((left, f32::from(ev.position.x), w0, w1));
-                }
-                cx.notify();
-            }),
+            cx.listener(
+                move |app: &mut JadeApp, ev: &gpui::MouseDownEvent, _w, cx| {
+                    if ev.click_count >= 2 {
+                        app.equalize_panes();
+                        app.pane_resize = None;
+                        app.schedule_ui_save(cx);
+                    } else {
+                        app.pane_resize = Some((left, f32::from(ev.position.x), w0, w1));
+                    }
+                    cx.notify();
+                },
+            ),
         )
         .child(div().w(px(1.)).h_full().bg(t.hairline))
 }
@@ -10130,11 +10763,29 @@ fn pane_body(
     }
 }
 
+/// What a welcome card picks: a side of the IDE, or the embedded path
+/// (software mode plus the BOARD section).
+#[derive(Clone, Copy)]
+enum WelcomePick {
+    Mode(AppMode),
+    Embedded,
+}
+
+impl WelcomePick {
+    fn apply(self, app: &mut JadeApp, cx: &mut Context<JadeApp>) {
+        match self {
+            WelcomePick::Mode(mode) => app.choose_mode(mode, cx),
+            WelcomePick::Embedded => app.choose_embedded(cx),
+        }
+    }
+}
+
 /// Welcome overlay shown when no workspace is open (inventory §2, rewritten
 /// for hardware mode §B2): centered "Jade" title over two mode cards —
-/// Software (the C++ IDE) and Hardware (Verilog + the live board). Each card
-/// carries its own primary "Open Folder" button; keys 1/s and 2/h pick a mode
-/// from the keyboard (see the root `on_key_down`).
+/// Software (the C++ IDE), Hardware (Verilog + the live board), and Embedded
+/// (an Arduino sketch or an ESP-IDF project, built and flashed to a board).
+/// Each card carries its own primary "Open Folder" button; keys 1/s, 2/h, and
+/// 3/e pick a mode from the keyboard (see the root `on_key_down`).
 fn welcome_overlay(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::AnyElement {
     let t = &theme.kumo;
     let hint = |s: &str| {
@@ -10149,7 +10800,7 @@ fn welcome_overlay(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> g
                      title: &'static str,
                      blurb: &'static str,
                      key_hint: &'static str,
-                     mode: AppMode,
+                     pick: WelcomePick,
                      cx: &mut Context<JadeApp>| {
         Card::new(t)
             .id(id)
@@ -10163,7 +10814,7 @@ fn welcome_overlay(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> g
             .cursor_pointer()
             .hover(|s| s.bg(t.tint))
             .on_click(cx.listener(move |a: &mut JadeApp, _ev, _win, cx| {
-                a.choose_mode(mode, cx);
+                pick.apply(a, cx);
             }))
             .child(kumo::icon(icon, 22., t.brand))
             .child(Heading::new(HeadingLevel::Two, title).render(t))
@@ -10183,7 +10834,7 @@ fn welcome_overlay(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> g
                         .render(t)
                         .on_click(cx.listener(move |a: &mut JadeApp, _ev, _win, cx| {
                             cx.stop_propagation();
-                            a.choose_mode(mode, cx);
+                            pick.apply(a, cx);
                         })),
                 ),
             )
@@ -10221,7 +10872,7 @@ fn welcome_overlay(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> g
                     "Software",
                     "C++ and Metal with live telemetry, memory, and GPU training views.",
                     "Press 1 or S",
-                    AppMode::Software,
+                    WelcomePick::Mode(AppMode::Software),
                     cx,
                 ))
                 .child(mode_card(
@@ -10231,7 +10882,17 @@ fn welcome_overlay(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> g
                     "Hardware",
                     "Verilog for the MAX 10 board with a live 1:1 simulation on every save.",
                     "Press 2 or H",
-                    AppMode::Hardware,
+                    WelcomePick::Mode(AppMode::Hardware),
+                    cx,
+                ))
+                .child(mode_card(
+                    "welcome-embedded",
+                    "open-folder-emb-btn",
+                    "zap",
+                    "Embedded",
+                    "Arduino sketches and ESP-IDF projects: build, flash, and monitor a board.",
+                    "Press 3 or E",
+                    WelcomePick::Embedded,
                     cx,
                 )),
         )
@@ -10248,7 +10909,7 @@ fn welcome_overlay(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> g
         );
     let frame = div().flex_1().flex().items_center().justify_center();
     // Keep keyboard dispatch alive on the welcome screen: the mode keys
-    // (1/2/s/h) need a focused node in the tree to bubble from.
+    // (1/2/3/s/h/e) need a focused node in the tree to bubble from.
     match app.editor_focus.clone() {
         Some(h) => frame.track_focus(&h).child(inner).into_any_element(),
         None => frame.child(inner).into_any_element(),
@@ -10287,9 +10948,18 @@ fn runtime_sidebar(
         .p(scale::SPACE_2_5)
         .bg(theme.kumo.elevated)
         .overflow_y_scroll()
-        .child(runtime_panel::render(app, bench_handle, counters_handle, cx))
-        .child(training_view::render(app, cx))
-        .child(telemetry_sidebar::render(app, cx));
+        .child(runtime_panel::render(
+            app,
+            bench_handle,
+            counters_handle,
+            cx,
+        ))
+        // TRAINING and TELEMETRY read the host probe. A target board has no
+        // probe, so an embedded project shows the BOARD section alone.
+        .when(app.embedded_project.is_none(), |c| {
+            c.child(training_view::render(app, cx))
+                .child(telemetry_sidebar::render(app, cx))
+        });
 
     let closing = app.sidebar_closing;
     div()
@@ -10478,7 +11148,7 @@ fn bottom_panel(
         .flex_row()
         .items_center()
         .justify_between()
-        .h(px(28.))
+        .h(px(22.))
         .pl(scale::SPACE_1)
         .pr(scale::SPACE_1)
         .border_b_1()
@@ -10493,21 +11163,21 @@ fn bottom_panel(
                 .gap(scale::SPACE_0_5)
                 // New-terminal.
                 .child(
-                    kumo::button::icon_button("term-new", "plus", false, t).on_click(cx.listener(
-                        |a: &mut JadeApp, _ev, _win, cx| {
+                    kumo::button::icon_button_xs("term-new", "plus", false, t).on_click(
+                        cx.listener(|a: &mut JadeApp, _ev, _win, cx| {
                             a.action_new_terminal();
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 )
                 // Minimize (hide the strip).
                 .child(
-                    kumo::button::icon_button("term-min", "minus", false, t).on_click(cx.listener(
-                        |a: &mut JadeApp, _ev, _win, cx| {
+                    kumo::button::icon_button_xs("term-min", "minus", false, t).on_click(
+                        cx.listener(|a: &mut JadeApp, _ev, _win, cx| {
                             a.action_toggle_output(cx);
                             cx.notify();
-                        },
-                    )),
+                        }),
+                    ),
                 ),
         );
 
@@ -10524,9 +11194,9 @@ fn bottom_panel(
             theme,
             cx,
             // The card fills the window minus the 6px gutters and its border;
-            // the header row takes 28px of the strip.
+            // the header row takes 22px of the strip.
             viewport_w - 14.0,
-            app.bottom_height - 30.0,
+            app.bottom_height - 24.0,
         ),
     };
 
@@ -10598,8 +11268,8 @@ fn output_view(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl 
             row = row.cursor_pointer().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |app: &mut JadeApp, _ev, _w, cx| {
-                    app.open_file(path.clone());
-                    app.reveal_line(lineno as usize);
+                    // A tool chain file does not open (docs/embedded-mode.md §3.8).
+                    app.open_output_target(path.clone(), lineno as usize);
                     cx.notify();
                 }),
             );
@@ -10808,10 +11478,11 @@ fn parse_jump_target(line: &str) -> Option<(PathBuf, u32)> {
 }
 
 /// The bottom strip (deliverable §6): probe status on the left, then SYS MEM
-/// · HEAP · PEAK · PRESSURE colored by threshold; CPU · GPU on the right, with
+/// · HEAP · PEAK · PRESSURE colored by threshold (SYS MEM · FLASH · RAM after an
+/// embedded build); CPU · GPU on the right, with
 /// the telemetry counts once the probe has spoken. One 24px row, the height
 /// of the old `.memory-bar`.
-fn status_bar(app: &JadeApp, theme: &Theme) -> impl IntoElement {
+fn status_bar(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl IntoElement {
     let t = &theme.kumo;
     let live = app.scalars_seen + app.timings_seen + app.tensors_seen > 0;
     let software = app.mode == AppMode::Software;
@@ -10839,11 +11510,19 @@ fn status_bar(app: &JadeApp, theme: &Theme) -> impl IntoElement {
         .child(status);
     if software {
         let v = project(&app.mem, &app.sys_stats);
-        left = left
-            .child(metric("Sys mem", v.sys_mem, Level::Normal, theme))
-            .child(metric("Heap", v.heap, v.heap_level, theme))
-            .child(metric("Peak", v.peak, v.peak_level, theme))
-            .child(metric("Pressure", v.pressure_dots, v.pressure_level, theme));
+        left = left.child(metric("Sys mem", v.sys_mem, Level::Normal, theme));
+        // An embedded build replaces the host heap readouts with its static
+        // flash and RAM use (docs/embedded-mode.md §3.9).
+        if let (Some(flash), Some(ram)) = (v.flash, v.ram) {
+            left = left
+                .child(metric("Flash", flash, v.flash_level, theme))
+                .child(metric("RAM", ram, v.ram_level, theme));
+        } else {
+            left = left
+                .child(metric("Heap", v.heap, v.heap_level, theme))
+                .child(metric("Peak", v.peak, v.peak_level, theme))
+                .child(metric("Pressure", v.pressure_dots, v.pressure_level, theme));
+        }
     }
 
     let mut right = div().flex().items_center().gap(scale::SPACE_4);
@@ -10874,6 +11553,44 @@ fn status_bar(app: &JadeApp, theme: &Theme) -> impl IntoElement {
         right = right
             .child(metric("CPU", v.cpu, v.cpu_level, theme))
             .child(metric("GPU", v.gpu, v.gpu_level, theme));
+    }
+    // The clang-format style for ⌘S, shown only while a C-family or Metal
+    // file is active. A click opens the picker above the bar.
+    if app.active_tab_formattable() {
+        let open = app.format_menu_open;
+        let hover_bg = kumo::pack(t.tint);
+        right = right.child(
+            div()
+                .id("format-style")
+                .flex()
+                .items_center()
+                .gap(scale::SPACE_1)
+                .px(scale::SPACE_1)
+                .h_full()
+                .cursor_pointer()
+                .when(open, |d| d.bg(rgb(hover_bg)))
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .on_click(cx.listener(|a: &mut JadeApp, _e, _w, cx| {
+                    a.toggle_format_menu();
+                    cx.notify();
+                }))
+                .child(
+                    KumoText::new("Format")
+                        .tone(TextTone::Secondary)
+                        .size(KumoSize::Xs)
+                        .render(t),
+                )
+                .child(
+                    KumoText::new(app.format_style.short_label())
+                        .tone(if app.format_style == FormatStyle::Off {
+                            TextTone::Secondary
+                        } else {
+                            TextTone::Body
+                        })
+                        .size(KumoSize::Xs)
+                        .render(t),
+                ),
+        );
     }
 
     div()

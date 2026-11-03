@@ -374,7 +374,9 @@ pub fn parse_blocks(text: &str) -> Vec<MdBlock> {
             let mut buf = Vec::new();
             while i < lines.len() {
                 let q = lines[i].trim_start();
-                let Some(rest) = q.strip_prefix('>') else { break };
+                let Some(rest) = q.strip_prefix('>') else {
+                    break;
+                };
                 buf.push(rest.trim_start().to_string());
                 i += 1;
             }
@@ -839,7 +841,6 @@ fn table_el(
         .w_full()
         .flex()
         .flex_col()
-        
         .border_1()
         .border_color(t.hairline)
         .overflow_hidden()
@@ -964,7 +965,6 @@ fn raw_region(
         .flex_none()
         .flex_col()
         .w_full()
-        
         .bg(t.recessed)
         .border_1()
         .border_color(t.focus)
@@ -999,12 +999,7 @@ fn raw_line(
 ) -> gpui::Stateful<Div> {
     let t = &theme.kumo;
     let click_line = line.clone();
-    let run = |s: &str| {
-        div()
-            .flex_none()
-            .whitespace_nowrap()
-            .child(s.to_string())
-    };
+    let run = |s: &str| div().flex_none().whitespace_nowrap().child(s.to_string());
     let mut el = div()
         .id(("md-raw-line", row))
         .h(px(RAW_LINE_H))
@@ -1151,7 +1146,10 @@ mod tests {
         let b = parse_blocks("1. first\n  - nested\n");
         match &b[0] {
             MdBlock::Item {
-                ordered, number, depth, ..
+                ordered,
+                number,
+                depth,
+                ..
             } => {
                 assert!(*ordered);
                 assert_eq!(*number, 1);
@@ -1181,7 +1179,13 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(&b[1], MdBlock::Item { task: Some(true), .. }));
+        assert!(matches!(
+            &b[1],
+            MdBlock::Item {
+                task: Some(true),
+                ..
+            }
+        ));
         assert!(matches!(&b[2], MdBlock::Item { task: None, .. }));
     }
 
@@ -1229,8 +1233,13 @@ mod tests {
         let s = inline_md("see [the *docs*](https://x.dev \"t\") now");
         assert_eq!(plain_md(&s), "see the docs now");
         let linked: Vec<_> = s.iter().filter(|p| p.link.is_some()).collect();
-        assert_eq!(plain_md(&linked.iter().map(|p| (*p).clone()).collect::<Vec<_>>()), "the docs");
-        assert!(linked.iter().all(|p| p.link.as_deref() == Some("https://x.dev \"t\"")));
+        assert_eq!(
+            plain_md(&linked.iter().map(|p| (*p).clone()).collect::<Vec<_>>()),
+            "the docs"
+        );
+        assert!(linked
+            .iter()
+            .all(|p| p.link.as_deref() == Some("https://x.dev \"t\"")));
         assert!(linked.iter().any(|p| p.style.italic));
 
         let s = inline_md("![chart](img.png)");

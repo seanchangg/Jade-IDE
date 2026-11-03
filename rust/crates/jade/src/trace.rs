@@ -136,22 +136,41 @@ impl CpuEvents {
         let mut ratios = Vec::new();
         if preset && totals.len() >= 8 {
             let (cyc, ins, ret, _act, map, bub, mis, stall) = (
-                totals[0], totals[1], totals[2], totals[3], totals[4], totals[5], totals[6], totals[7],
+                totals[0], totals[1], totals[2], totals[3], totals[4], totals[5], totals[6],
+                totals[7],
             );
             if cyc > 0.0 {
                 ratios.push(("Instructions per cycle".into(), format!("{:.2}", ins / cyc)));
-                ratios.push(("Back-end stall".into(), format!("{:.1}% of cycles", stall / cyc * 100.0)));
-                ratios.push(("Front-end bubbles".into(), format!("{:.2} slots per cycle", bub / cyc)));
+                ratios.push((
+                    "Back-end stall".into(),
+                    format!("{:.1}% of cycles", stall / cyc * 100.0),
+                ));
+                ratios.push((
+                    "Front-end bubbles".into(),
+                    format!("{:.2} slots per cycle", bub / cyc),
+                ));
             }
             if ins > 0.0 {
-                ratios.push(("Branch mispredictions".into(), format!("{:.2} per 1k instructions", mis / ins * 1000.0)));
+                ratios.push((
+                    "Branch mispredictions".into(),
+                    format!("{:.2} per 1k instructions", mis / ins * 1000.0),
+                ));
             }
             if map > 0.0 {
-                ratios.push(("Wasted uops".into(), format!("{:.1}% of mapped", (map - ret).max(0.0) / map * 100.0)));
+                ratios.push((
+                    "Wasted uops".into(),
+                    format!("{:.1}% of mapped", (map - ret).max(0.0) / map * 100.0),
+                ));
             }
         } else {
             // A custom set: every ratio whose inputs are present.
-            let get = |m: &str| mnemonics.iter().position(|x| x == m).and_then(|i| totals.get(i)).copied();
+            let get = |m: &str| {
+                mnemonics
+                    .iter()
+                    .position(|x| x == m)
+                    .and_then(|i| totals.get(i))
+                    .copied()
+            };
             let sum = |a: &str, b: &str| match (get(a), get(b)) {
                 (Some(x), Some(y)) => Some(x + y),
                 (Some(x), None) | (None, Some(x)) => Some(x),
@@ -159,10 +178,15 @@ impl CpuEvents {
             };
             let pct = |num: f64, den: f64| format!("{:.2}%", num / den * 100.0);
             let accesses = sum("LD_UNIT_UOP", "ST_UNIT_UOP").filter(|v| *v > 0.0);
-            if let (Some(miss), Some(acc)) = (sum("L1D_CACHE_MISS_LD", "L1D_CACHE_MISS_ST"), accesses) {
+            if let (Some(miss), Some(acc)) =
+                (sum("L1D_CACHE_MISS_LD", "L1D_CACHE_MISS_ST"), accesses)
+            {
                 ratios.push(("L1 data miss rate".into(), pct(miss, acc)));
             }
-            if let (Some(miss), Some(ld)) = (get("L1D_CACHE_MISS_LD"), get("LD_UNIT_UOP").filter(|v| *v > 0.0)) {
+            if let (Some(miss), Some(ld)) = (
+                get("L1D_CACHE_MISS_LD"),
+                get("LD_UNIT_UOP").filter(|v| *v > 0.0),
+            ) {
                 ratios.push(("L1 load miss rate".into(), pct(miss, ld)));
             }
             if let (Some(miss), Some(acc)) = (get("L1D_TLB_MISS"), accesses) {
@@ -171,7 +195,10 @@ impl CpuEvents {
             if let (Some(miss), Some(acc)) = (get("L2_TLB_MISS_DATA"), accesses) {
                 ratios.push(("L2 TLB miss rate".into(), pct(miss, acc)));
             }
-            if let (Some(mis), Some(br)) = (get("BRANCH_MISPRED_NONSPEC"), get("INST_BRANCH").filter(|v| *v > 0.0)) {
+            if let (Some(mis), Some(br)) = (
+                get("BRANCH_MISPRED_NONSPEC"),
+                get("INST_BRANCH").filter(|v| *v > 0.0),
+            ) {
                 ratios.push(("Branch mispredict rate".into(), pct(mis, br)));
             }
             if let (Some(ins), Some(cyc)) = (
@@ -200,9 +227,13 @@ pub fn parse_pmc_names(toc: &str) -> Vec<String> {
     let start = toc[..i].rfind('<').unwrap_or(0);
     let end = toc[i..].find('>').map(|e| i + e).unwrap_or(toc.len());
     let tag = &toc[start..end];
-    let Some(a) = tag.find("pmc-events=\"") else { return Vec::new() };
+    let Some(a) = tag.find("pmc-events=\"") else {
+        return Vec::new();
+    };
     let rest = &tag[a + "pmc-events=\"".len()..];
-    let Some(e) = rest.find('"') else { return Vec::new() };
+    let Some(e) = rest.find('"') else {
+        return Vec::new();
+    };
     unescape(&rest[..e])
         .split('"')
         .map(|s| s.trim())
@@ -281,7 +312,10 @@ pub fn analyze(path: &Path) -> Result<TraceAnalysis, String> {
         // The bottleneck preset writes both tables; a custom event set
         // writes only the samples. Either half alone is still a result.
         let mut cpu = if has_buckets {
-            let xml = xctrace_export(path, &["--xpath", &table_xpath("CounterMetricAggregatedForProcess")])?;
+            let xml = xctrace_export(
+                path,
+                &["--xpath", &table_xpath("CounterMetricAggregatedForProcess")],
+            )?;
             parse_cpu_bottleneck(&xml).unwrap_or_else(|_| CpuBottleneck::empty())
         } else {
             CpuBottleneck::empty()
@@ -289,7 +323,10 @@ pub fn analyze(path: &Path) -> Result<TraceAnalysis, String> {
         if has_samples {
             let mode = parse_counting_mode(&toc).unwrap_or_else(|| "custom".to_string());
             let names = parse_pmc_names(&toc);
-            let raw = xctrace_export(path, &["--xpath", &table_xpath("kdebug-counters-with-time-sample")])?;
+            let raw = xctrace_export(
+                path,
+                &["--xpath", &table_xpath("kdebug-counters-with-time-sample")],
+            )?;
             let totals = parse_pmc_totals(&raw);
             if !totals.is_empty() {
                 cpu.events = Some(CpuEvents::from_totals(&mode, &names, totals));
@@ -349,7 +386,8 @@ const PMC_ADJACENT_NS: u64 = 2_500_000;
 /// threads) are skipped.
 pub fn parse_pmc_totals(xml: &str) -> Vec<f64> {
     // thread → (sample time, core, counters)
-    let mut last: std::collections::HashMap<String, (u64, String, Vec<u64>)> = std::collections::HashMap::new();
+    let mut last: std::collections::HashMap<String, (u64, String, Vec<u64>)> =
+        std::collections::HashMap::new();
     let mut totals: Vec<f64> = Vec::new();
     for cells in rows(xml) {
         let mut thread = String::new();
@@ -362,7 +400,10 @@ pub fn parse_pmc_totals(xml: &str) -> Vec<f64> {
                 "core" => core = text.clone(),
                 "sample-time" => time = text.parse().unwrap_or(0),
                 "pmc-events" => {
-                    let v: Vec<u64> = text.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+                    let v: Vec<u64> = text
+                        .split_whitespace()
+                        .filter_map(|n| n.parse().ok())
+                        .collect();
                     if !v.is_empty() {
                         counters = Some(v);
                     }
@@ -403,7 +444,10 @@ fn xctrace_export(path: &Path, args: &[&str]) -> Result<String, String> {
         .map_err(|e| format!("could not run xcrun xctrace: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("export failed");
+        let line = err
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("export failed");
         return Err(format!("xctrace export: {line}"));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -433,7 +477,9 @@ fn rows(xml: &str) -> Vec<Vec<(String, String)>> {
     let mut rest = xml;
     while let Some(start) = rest.find("<row>") {
         let body = &rest[start + 5..];
-        let Some(end) = body.find("</row>") else { break };
+        let Some(end) = body.find("</row>") else {
+            break;
+        };
         let row = &body[..end];
         rest = &body[end + 6..];
         let mut cells = Vec::new();
@@ -446,7 +492,9 @@ fn rows(xml: &str) -> Vec<Vec<(String, String)>> {
             let head = head.trim_end_matches('/');
             let tag = head.split_whitespace().next().unwrap_or("").to_string();
             if self_closing {
-                let text = attr(head, "ref").and_then(|id| ids.get(&id).cloned()).unwrap_or_default();
+                let text = attr(head, "ref")
+                    .and_then(|id| ids.get(&id).cloned())
+                    .unwrap_or_default();
                 cells.push((tag, text));
                 r = &tag_body[gt + 1..];
                 continue;
@@ -498,7 +546,10 @@ pub fn parse_cpu_bottleneck(xml: &str) -> Result<CpuBottleneck, String> {
                 }
             }
             if tag == "uint64-array" {
-                let nums: Vec<f32> = text.split_whitespace().filter_map(|n| n.parse().ok()).collect();
+                let nums: Vec<f32> = text
+                    .split_whitespace()
+                    .filter_map(|n| n.parse().ok())
+                    .collect();
                 if nums.len() == 4 {
                     vals = Some([nums[0], nums[1], nums[2], nums[3]]);
                 }
@@ -610,7 +661,10 @@ mod tests {
 
     #[test]
     fn instruments_are_deduplicated_in_order() {
-        assert_eq!(parse_instruments(TOC), vec!["CPU Counters", "Time Profiler"]);
+        assert_eq!(
+            parse_instruments(TOC),
+            vec!["CPU Counters", "Time Profiler"]
+        );
     }
 
     #[test]
@@ -668,7 +722,10 @@ mod tests {
         let ev = CpuEvents::from_totals("bottleneck bottlenecks", &[], t);
         assert_eq!(ev.names[1], "Instructions");
         assert_eq!(ev.names[8], "pmc 8");
-        assert_eq!(ev.ratios[0], ("Instructions per cycle".to_string(), "0.49".to_string()));
+        assert_eq!(
+            ev.ratios[0],
+            ("Instructions per cycle".to_string(), "0.49".to_string())
+        );
         assert!(ev.ratios.iter().any(|(k, _)| k == "Branch mispredictions"));
         let unknown = CpuEvents::from_totals("custom", &[], vec![1.0, 2.0]);
         assert_eq!(unknown.names, vec!["pmc 0", "pmc 1"]);
@@ -682,7 +739,11 @@ mod tests {
         assert_eq!(names.len(), 7);
         assert_eq!(names[0], "L1D_CACHE_MISS_LD");
         assert_eq!(names[6], "WEIRD_EVENT");
-        let ev = CpuEvents::from_totals("custom", &names, vec![10.0, 5.0, 80.0, 20.0, 50.0, 5.0, 3.0]);
+        let ev = CpuEvents::from_totals(
+            "custom",
+            &names,
+            vec![10.0, 5.0, 80.0, 20.0, 50.0, 5.0, 3.0],
+        );
         assert_eq!(ev.names[0], "L1 data misses, loads");
         assert_eq!(ev.names[6], "WEIRD_EVENT");
         let r: std::collections::HashMap<_, _> = ev.ratios.iter().cloned().collect();
@@ -704,7 +765,8 @@ mod tests {
     #[test]
     fn counting_mode_comes_from_the_table_attribute() {
         assert_eq!(
-            parse_counting_mode(r#"<table counting-mode="bottleneck bottlenecks" schema="x"/>"#).as_deref(),
+            parse_counting_mode(r#"<table counting-mode="bottleneck bottlenecks" schema="x"/>"#)
+                .as_deref(),
             Some("bottleneck bottlenecks")
         );
         assert_eq!(parse_counting_mode("<x/>"), None);
@@ -717,7 +779,10 @@ mod tests {
 
     #[test]
     fn gpu_counter_names_come_from_the_third_cell() {
-        assert_eq!(parse_gpu_counter_names(GPU_XML), vec!["RT Unit Active", "VS Occupancy"]);
+        assert_eq!(
+            parse_gpu_counter_names(GPU_XML),
+            vec!["RT Unit Active", "VS Occupancy"]
+        );
     }
 
     /// End to end against a real bundle: `JADE_TRACE=path/to/x.trace cargo
@@ -753,7 +818,8 @@ mod tests {
 
     #[test]
     fn bundle_detection_needs_a_directory() {
-        let dir = std::env::temp_dir().join(format!("jade-trace-test-{}.trace", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("jade-trace-test-{}.trace", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(is_trace_bundle(&dir));
         let file = dir.join("inner.trace");

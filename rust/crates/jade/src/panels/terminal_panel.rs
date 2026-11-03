@@ -28,14 +28,15 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use jade_term::{Cell, Color, GridSnapshot, TermId, TermManager};
 use gpui::{
     canvas, div, prelude::*, px, rgb, Bounds, ClipboardItem, Context, Div, FocusHandle, FontWeight,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta,
     ScrollWheelEvent,
 };
+use jade_term::{Cell, Color, GridSnapshot, TermId, TermManager};
 
 use crate::app::JadeApp;
+use crate::panels::term_commands::{self, CommandHit};
 
 /// Terminal font size; cell width is measured from the real glyph advance at
 /// this size (see [`render`]), so the PTY's cols always match what fits.
@@ -309,7 +310,11 @@ impl TermSelection {
             return None;
         }
         let c0 = if row == a.0 { a.1 } else { 0 };
-        let c1 = if row == b.0 { b.1.min(cols - 1) } else { cols - 1 };
+        let c1 = if row == b.0 {
+            b.1.min(cols - 1)
+        } else {
+            cols - 1
+        };
         (c0 <= c1).then_some((c0, c1))
     }
 }
@@ -344,6 +349,10 @@ pub struct TermSession {
     /// The shell wrote while this terminal was in the background. The tab marks
     /// it until the user switches to it.
     pub activity: bool,
+    /// The command under the mouse (click-to-run, see `term_commands`). The
+    /// panel underlines its rows and shows the run mark; a click opens the
+    /// confirm sheet. `None` while the mouse is over prose or off the grid.
+    pub hover: Option<CommandHit>,
 }
 
 impl TermSession {
@@ -360,6 +369,7 @@ impl TermSession {
             sel: None,
             sel_dragging: false,
             activity: false,
+            hover: None,
         }
     }
 }
@@ -413,7 +423,9 @@ pub fn selection_text(snap: &GridSnapshot, sel: &TermSelection) -> String {
             snap.cells.get(row - n)
         };
         let Some(cells) = cells else { break };
-        let Some((c0, c1)) = sel.row_range(row, cells.len()) else { continue };
+        let Some((c0, c1)) = sel.row_range(row, cells.len()) else {
+            continue;
+        };
         let line: String = cells[c0..=c1].iter().map(|c| c.ch).collect();
         lines.push(line.trim_end().to_string());
     }
@@ -423,7 +435,14 @@ pub fn selection_text(snap: &GridSnapshot, sel: &TermSelection) -> String {
 /// Map a mouse position (already relative to the grid origin) to the logical
 /// (row, col) cell under it, clamped to the `rows`×`cols` window starting at
 /// logical row `top`.
-pub fn hit_cell(x: f32, y: f32, cell_w: f32, top: usize, rows: usize, cols: usize) -> (usize, usize) {
+pub fn hit_cell(
+    x: f32,
+    y: f32,
+    cell_w: f32,
+    top: usize,
+    rows: usize,
+    cols: usize,
+) -> (usize, usize) {
     let col = ((x / cell_w).floor().max(0.0) as usize).min(cols.saturating_sub(1));
     let disp = ((y / CELL_H).floor().max(0.0) as usize).min(rows.saturating_sub(1));
     (top + disp, col)
@@ -445,6 +464,14 @@ pub fn blend(base: u32, over: u32, a: f32) -> u32 {
     (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
+/// The inclusive column span of a row's visible text, or `None` for a blank
+/// row.
+pub fn text_extent(row: &[Cell]) -> Option<(usize, usize)> {
+    let first = row.iter().position(|c| !c.ch.is_whitespace())?;
+    let last = row.iter().rposition(|c| !c.ch.is_whitespace())?;
+    Some((first, last))
+}
+
 /// A maximal run of adjacent cells sharing fg/bg/weight — rendered as one span
 /// so a row is a handful of divs, not one-per-column.
 struct Run {
@@ -452,6 +479,8 @@ struct Run {
     fg: u32,
     bg: u32,
     bold: bool,
+    /// Part of the hovered command: drawn with an underline.
+    underline: bool,
 }
 
 fn row_runs(
@@ -461,6 +490,7 @@ fn row_runs(
     palette: &[u32; 16],
     sel: Option<(usize, usize)>,
     sel_tint: u32,
+    ul: Option<(usize, usize)>,
 ) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for (i, cell) in cells.iter().enumerate() {
@@ -469,13 +499,17 @@ fn row_runs(
             bg = blend(bg, sel_tint, SEL_ALPHA);
         }
         let bold = cell.flags.bold;
+        let underline = ul.is_some_and(|(c0, c1)| i >= c0 && i <= c1);
         match runs.last_mut() {
-            Some(r) if r.fg == fg && r.bg == bg && r.bold == bold => r.text.push(cell.ch),
+            Some(r) if r.fg == fg && r.bg == bg && r.bold == bold && r.underline == underline => {
+                r.text.push(cell.ch)
+            }
             _ => runs.push(Run {
                 text: cell.ch.to_string(),
                 fg,
                 bg,
                 bold,
+                underline,
             }),
         }
     }
@@ -504,6 +538,7 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
 
     let body = div()
         .id("terminal-body")
+        .debug_selector(|| "terminal-body".into())
         .relative()
         .flex_1()
         .w_full()
@@ -516,15 +551,25 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
 
     // Focus on click so keystrokes flow to this panel, and start a mouse
     // selection at the cell under the cursor (drag extends it, ⌘C copies).
+    // Over a command line the cursor is a hand: a click there runs it.
     let focus = handle.clone();
     let origin_down = app.term_origin.clone();
-    let body = body.cursor_text().on_mouse_down(
+    let over_command = app.active_term().is_some_and(|s| s.hover.is_some());
+    let body = if over_command {
+        body.cursor_pointer()
+    } else {
+        body.cursor_text()
+    };
+    let body = body.on_mouse_down(
         MouseButton::Left,
         cx.listener(move |app: &mut JadeApp, ev: &MouseDownEvent, window, cx| {
             window.focus(&focus, cx);
             let cell = cell_at(app, &origin_down, cell_w, ev.position);
             if let (Some(cell), Some(session)) = (cell, app.active_term_mut()) {
-                session.sel = Some(TermSelection { anchor: cell, head: cell });
+                session.sel = Some(TermSelection {
+                    anchor: cell,
+                    head: cell,
+                });
                 session.sel_dragging = true;
                 cx.notify();
             }
@@ -533,10 +578,18 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
 
     // Drag extends the selection head; releasing the button ends the drag, and
     // a plain click (no movement past the start cell) leaves no selection.
+    // With no button down the move tracks the command under the mouse.
     let origin_move = app.term_origin.clone();
     let body = body.on_mouse_move(cx.listener(
         move |app: &mut JadeApp, ev: &MouseMoveEvent, _w, cx| {
             if !app.active_term().is_some_and(|s| s.sel_dragging) {
+                let hit = hit_under(app, &origin_move, cell_w, ev.position);
+                if let Some(session) = app.active_term_mut() {
+                    if session.hover != hit {
+                        session.hover = hit;
+                        cx.notify();
+                    }
+                }
                 return;
             }
             if ev.pressed_button != Some(MouseButton::Left) {
@@ -546,7 +599,9 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 return;
             }
             let cell = cell_at(app, &origin_move, cell_w, ev.position);
-            let Some(session) = app.active_term_mut() else { return };
+            let Some(session) = app.active_term_mut() else {
+                return;
+            };
             if let (Some(cell), Some(sel)) = (cell, session.sel.as_mut()) {
                 if sel.head != cell {
                     sel.head = cell;
@@ -555,16 +610,49 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
             }
         },
     ));
+    // Leaving the grid clears the hover, so no underline or mark lingers.
+    // (`on_hover` reports the element's own hover transitions; the mouse-exit
+    // event is the window's, and a move onto the strip header never sends it.)
+    let body = body.on_hover(cx.listener(|app: &mut JadeApp, hovered: &bool, _w, cx| {
+        if *hovered {
+            return;
+        }
+        if let Some(session) = app.active_term_mut() {
+            if session.hover.take().is_some() {
+                cx.notify();
+            }
+        }
+    }));
+
+    // A plain click (down and up on the same cell) on a command line runs it
+    // at once; a sensitive command needs the second click of a double click.
+    // ⌘-click runs in a new tab. A drag is a selection and never runs.
+    let origin_up = app.term_origin.clone();
     let body = body.on_mouse_up(
         MouseButton::Left,
-        cx.listener(|app: &mut JadeApp, _ev: &MouseUpEvent, _w, cx| {
-            let Some(session) = app.active_term_mut() else { return };
+        cx.listener(move |app: &mut JadeApp, ev: &MouseUpEvent, _w, cx| {
+            let Some(session) = app.active_term_mut() else {
+                return;
+            };
             if session.sel_dragging {
                 session.sel_dragging = false;
-                if session.sel.is_some_and(|s| s.anchor == s.head) {
+                let plain = session.sel.is_some_and(|s| s.anchor == s.head);
+                if plain {
                     session.sel = None;
                 }
                 cx.notify();
+                if plain {
+                    if let Some(hit) = hit_under(app, &origin_up, cell_w, ev.position) {
+                        if click_runs(hit.sensitive, ev.click_count) {
+                            let target = if ev.modifiers.platform {
+                                crate::panels::term_run::RunTarget::NewTab
+                            } else {
+                                crate::panels::term_run::RunTarget::Same
+                            };
+                            app.run_term_command(&hit, target);
+                        }
+                    }
+                }
             }
         }),
     );
@@ -573,78 +661,84 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
     // snapshot: DECCKM flips the arrow-key encoding, bracketed paste wraps ⌘V
     // payloads. Any keystroke also pins the view back to the live bottom (like
     // every terminal: typing jumps you out of scrollback).
-    let body = body.on_key_down(cx.listener(|app: &mut JadeApp, ev: &gpui::KeyDownEvent, _window, cx| {
-        let Some(id) = app.active_term().map(|s| s.id) else { return };
-        let ks = &ev.keystroke;
-        let mods = KeyMods {
-            control: ks.modifiers.control,
-            alt: ks.modifiers.alt,
-            shift: ks.modifiers.shift,
-            platform: ks.modifiers.platform,
-        };
-        let snap = app.active_term().and_then(|s| s.snapshot.as_ref());
-        let bracketed = snap.is_some_and(|s| s.bracketed_paste);
-        let app_cursor = snap.is_some_and(|s| s.app_cursor);
-        // Terminal-tab chords. Safe to claim here: `key_to_bytes` drops every
-        // cmd chord, so none of these ever reached the shell.
-        if mods.platform && !mods.control {
-            match ks.key.as_str() {
-                "t" => {
-                    app.action_new_terminal();
-                    cx.notify();
-                    return;
-                }
-                "w" => {
-                    app.action_close_terminal(id, cx);
-                    cx.notify();
-                    return;
-                }
-                "left" if mods.alt => {
-                    app.cycle_terminal(-1);
-                    cx.notify();
-                    return;
-                }
-                "right" if mods.alt => {
-                    app.cycle_terminal(1);
-                    cx.notify();
-                    return;
-                }
-                // ⌘1…⌘8 jump to that tab, ⌘9 to the last one (macOS tab order).
-                d if !mods.alt && matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") => {
-                    app.select_terminal_at(d.parse::<usize>().unwrap_or(1));
-                    cx.notify();
-                    return;
-                }
-                _ => {}
-            }
-        }
-        // ⌘C copies the mouse selection (Ctrl+C stays the shell interrupt).
-        if mods.platform && ks.key == "c" {
-            let session = app.active_term();
-            let sel = session.and_then(|s| s.sel);
-            if let (Some(sel), Some(snap)) = (sel, session.and_then(|s| s.snapshot.as_ref())) {
-                let text = selection_text(snap, &sel);
-                if !text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    let body = body.on_key_down(cx.listener(
+        |app: &mut JadeApp, ev: &gpui::KeyDownEvent, _window, cx| {
+            let Some(id) = app.active_term().map(|s| s.id) else {
+                return;
+            };
+            let ks = &ev.keystroke;
+            let mods = KeyMods {
+                control: ks.modifiers.control,
+                alt: ks.modifiers.alt,
+                shift: ks.modifiers.shift,
+                platform: ks.modifiers.platform,
+            };
+            let snap = app.active_term().and_then(|s| s.snapshot.as_ref());
+            let bracketed = snap.is_some_and(|s| s.bracketed_paste);
+            let app_cursor = snap.is_some_and(|s| s.app_cursor);
+            // Terminal-tab chords. Safe to claim here: `key_to_bytes` drops every
+            // cmd chord, so none of these ever reached the shell.
+            if mods.platform && !mods.control {
+                match ks.key.as_str() {
+                    "t" => {
+                        app.action_new_terminal();
+                        cx.notify();
+                        return;
+                    }
+                    "w" => {
+                        app.action_close_terminal(id, cx);
+                        cx.notify();
+                        return;
+                    }
+                    "left" if mods.alt => {
+                        app.cycle_terminal(-1);
+                        cx.notify();
+                        return;
+                    }
+                    "right" if mods.alt => {
+                        app.cycle_terminal(1);
+                        cx.notify();
+                        return;
+                    }
+                    // ⌘1…⌘8 jump to that tab, ⌘9 to the last one (macOS tab order).
+                    d if !mods.alt
+                        && matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") =>
+                    {
+                        app.select_terminal_at(d.parse::<usize>().unwrap_or(1));
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
                 }
             }
-            return;
-        }
-        // ⌘V pastes into the shell (Claude Code and any REPL need this).
-        if mods.platform && ks.key == "v" {
-            if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                app.term.write(id, &paste_bytes(&text, bracketed));
+            // ⌘C copies the mouse selection (Ctrl+C stays the shell interrupt).
+            if mods.platform && ks.key == "c" {
+                let session = app.active_term();
+                let sel = session.and_then(|s| s.sel);
+                if let (Some(sel), Some(snap)) = (sel, session.and_then(|s| s.snapshot.as_ref())) {
+                    let text = selection_text(snap, &sel);
+                    if !text.is_empty() {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }
+                return;
+            }
+            // ⌘V pastes into the shell (Claude Code and any REPL need this).
+            if mods.platform && ks.key == "v" {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    app.term.write(id, &paste_bytes(&text, bracketed));
+                    app.pin_terminal_to_bottom();
+                    cx.notify();
+                }
+                return;
+            }
+            if let Some(bytes) = key_to_bytes(&ks.key, ks.key_char.as_deref(), mods, app_cursor) {
+                app.term.write(id, &bytes);
                 app.pin_terminal_to_bottom();
                 cx.notify();
             }
-            return;
-        }
-        if let Some(bytes) = key_to_bytes(&ks.key, ks.key_char.as_deref(), mods, app_cursor) {
-            app.term.write(id, &bytes);
-            app.pin_terminal_to_bottom();
-            cx.notify();
-        }
-    }));
+        },
+    ));
 
     // Scroll wheel walks up/down through the scrollback window. One wheel line
     // is one grid row; clamped to the available scrollback at render time.
@@ -653,20 +747,24 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
         .and_then(|s| s.snapshot.as_ref())
         .map(|s| s.scrollback.len())
         .unwrap_or(0);
-    let body = body.on_scroll_wheel(cx.listener(move |app: &mut JadeApp, ev: &ScrollWheelEvent, _w, cx| {
-        let dy = match ev.delta {
-            ScrollDelta::Lines(p) => p.y,
-            ScrollDelta::Pixels(p) => f32::from(p.y) / CELL_H,
-        };
-        // Wheel-up (positive dy) reveals older lines; wheel-down returns to live.
-        let rows = dy.round() as i64;
-        let Some(session) = app.active_term_mut() else { return };
-        let next = (session.scroll_back as i64 + rows).clamp(0, scroll_max as i64);
-        if next != session.scroll_back as i64 {
-            session.scroll_back = next as usize;
-            cx.notify();
-        }
-    }));
+    let body = body.on_scroll_wheel(cx.listener(
+        move |app: &mut JadeApp, ev: &ScrollWheelEvent, _w, cx| {
+            let dy = match ev.delta {
+                ScrollDelta::Lines(p) => p.y,
+                ScrollDelta::Pixels(p) => f32::from(p.y) / CELL_H,
+            };
+            // Wheel-up (positive dy) reveals older lines; wheel-down returns to live.
+            let rows = dy.round() as i64;
+            let Some(session) = app.active_term_mut() else {
+                return;
+            };
+            let next = (session.scroll_back as i64 + rows).clamp(0, scroll_max as i64);
+            if next != session.scroll_back as i64 {
+                session.scroll_back = next as usize;
+                cx.notify();
+            }
+        },
+    ));
 
     // Resize underlay: derive cols×rows from bounds, resize only on change.
     let resize = resize_canvas(
@@ -679,6 +777,7 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
 
     let mut grid = div().absolute().top_0().left_0().flex().flex_col();
     let mut cursor_block = None;
+    let mut run_mark = None;
     let session = app.active_term();
     if let Some(snap) = session.and_then(|s| s.snapshot.as_ref()) {
         // Window `rows` display lines out of `scrollback ++ cells`, offset up
@@ -689,6 +788,7 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
         let back = session.map(|s| s.scroll_back).unwrap_or(0).min(n);
         // Logical index of the first displayed row (0 = oldest scrollback line).
         let top = n.saturating_sub(back);
+        let hover = session.and_then(|s| s.hover.as_ref());
         grid = render_window(
             grid,
             snap,
@@ -699,7 +799,43 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
             palette,
             session.and_then(|s| s.sel),
             theme.accent,
+            hover,
+            theme.red,
         );
+        // The run mark: a small "run" label after the hovered command's last
+        // row, anchored to its display row so it rides along with scrolling
+        // and vanishes with the row. Drawn over the grid in the chrome font.
+        if let Some(hit) = hover {
+            if hit.last_row >= top && hit.last_row < top + rows {
+                let disp = hit.last_row - top;
+                let grid_w = snap.cols as f32 * cell_w;
+                let left = (hit.end_col as f32 * cell_w + 12.0).min((grid_w - 56.0).max(0.0));
+                let ink = theme.muted;
+                run_mark = Some(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(disp as f32 * CELL_H))
+                        .h(px(CELL_H))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(3.))
+                        .px(px(4.))
+                        .bg(rgb(def_bg))
+                        .font_family(crate::fonts::ui_family())
+                        .text_size(px(10.))
+                        .text_color(rgb(ink))
+                        .child(crate::kumo::icon("play", 9., theme.kumo.text_subtle))
+                        .child(if hit.sensitive {
+                            "double-click to run"
+                        } else {
+                            "run"
+                        })
+                        .debug_selector(|| "term-run-mark".into()),
+                );
+            }
+        }
         // Block cursor: fg-colored cell with the covered glyph in bg color.
         // Ink/Claude Code position the real cursor in the input box; without
         // this there is no visible caret at all. Its display row shifts down by
@@ -740,7 +876,10 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
         );
     }
 
-    body.child(resize).child(grid).children(cursor_block)
+    body.child(resize)
+        .child(grid)
+        .children(cursor_block)
+        .children(run_mark)
 }
 
 /// Map a window-space mouse position to the logical cell under it, using the
@@ -769,6 +908,47 @@ fn cell_at(
     ))
 }
 
+/// Does a click with `click_count` run a command? A plain command runs on the
+/// first click. A sensitive one waits for the second click of a double
+/// click, so a stray click cannot remove or publish anything.
+pub fn click_runs(sensitive: bool, click_count: usize) -> bool {
+    if sensitive {
+        click_count == 2
+    } else {
+        click_count == 1
+    }
+}
+
+/// The command under a window-space mouse position: the position must be
+/// inside the grid, on a row of a detected command, and no further right than
+/// a few cells past that row's text (the run mark sits there). `None`
+/// otherwise, and always `None` before the first snapshot.
+fn hit_under(
+    app: &JadeApp,
+    origin: &Arc<AtomicU64>,
+    cell_w: f32,
+    pos: gpui::Point<Pixels>,
+) -> Option<CommandHit> {
+    /// Cells past the end of the text that still count as the command.
+    const SLACK: usize = 10;
+    let session = app.active_term()?;
+    let snap = session.snapshot.as_ref()?;
+    let packed = origin.load(Ordering::Relaxed);
+    let ox = f32::from_bits((packed >> 32) as u32);
+    let oy = f32::from_bits(packed as u32);
+    let x = f32::from(pos.x) - ox;
+    let y = f32::from(pos.y) - oy;
+    if x < 0.0 || y < 0.0 || x >= snap.cols as f32 * cell_w || y >= snap.rows as f32 * CELL_H {
+        return None;
+    }
+    let n = snap.scrollback.len();
+    let top = n - session.scroll_back.min(n);
+    let (row, col) = hit_cell(x, y, cell_w, top, snap.rows, snap.cols);
+    let hits = term_commands::detect_window(snap, top, snap.rows, &app.known_commands);
+    let hit = term_commands::hit_at(&hits, row)?;
+    (row < hit.last_row || col < hit.end_col + SLACK).then(|| hit.clone())
+}
+
 /// Render `count` display rows starting at logical index `top` of the combined
 /// `scrollback ++ cells` buffer (0 = oldest scrollback line). Rows past the end
 /// of the viewport render blank (the buffer never has fewer than the viewport).
@@ -784,8 +964,17 @@ fn render_window(
     palette: &[u32; 16],
     sel: Option<TermSelection>,
     sel_tint: u32,
+    hover: Option<&CommandHit>,
+    red: u32,
 ) -> Div {
     let n = snap.scrollback.len();
+    // The hovered command's rows get an underline under their text (not the
+    // pad cells), in the same wash as a selection so the panel stays one ink.
+    // A sensitive command's underline leans toward the theme red instead.
+    let ul_color = match hover {
+        Some(h) if h.sensitive => blend(def_fg, red, 0.5),
+        _ => blend(def_fg, sel_tint, 0.5),
+    };
     for i in 0..count {
         let idx = top + i;
         let row = if idx < n {
@@ -796,13 +985,21 @@ fn render_window(
         let mut line = div().flex().flex_row().h(px(CELL_H)).items_center();
         if let Some(row) = row {
             let row_sel = sel.and_then(|s| s.row_range(idx, row.len()));
-            for r in row_runs(row, def_fg, def_bg, palette, row_sel, sel_tint) {
+            let row_ul = hover
+                .filter(|h| h.covers(idx))
+                .and_then(|_| text_extent(row));
+            for r in row_runs(row, def_fg, def_bg, palette, row_sel, sel_tint, row_ul) {
                 let mut span = div().text_color(rgb(r.fg)).child(r.text);
                 if r.bg != def_bg {
                     span = span.bg(rgb(r.bg));
                 }
                 if r.bold {
                     span = span.font_weight(FontWeight::BOLD);
+                }
+                if r.underline {
+                    span = span
+                        .text_decoration_1()
+                        .text_decoration_color(rgb(ul_color));
                 }
                 line = line.child(span);
             }
@@ -870,8 +1067,11 @@ mod tests {
         assert_eq!(resolve_color(Color::Named(1), TERM_DEFAULT_FG), 0xCF6B6B); // red
         assert_eq!(resolve_color(Color::Named(2), TERM_DEFAULT_FG), 0x56B389); // green
         assert_eq!(resolve_color(Color::Named(4), TERM_DEFAULT_FG), 0x8DB2FF); // blue
-        // Default resolves to whatever theme default is supplied.
-        assert_eq!(resolve_color(Color::Default, TERM_DEFAULT_FG), TERM_DEFAULT_FG);
+                                                                               // Default resolves to whatever theme default is supplied.
+        assert_eq!(
+            resolve_color(Color::Default, TERM_DEFAULT_FG),
+            TERM_DEFAULT_FG
+        );
         assert_eq!(resolve_color(Color::Default, 0x123456), 0x123456);
     }
 
@@ -881,9 +1081,15 @@ mod tests {
         assert_eq!(resolve_color(Color::Indexed(1), TERM_DEFAULT_FG), 0xCF6B6B);
         // Cube corner 16 = (0,0,0); 231 = (255,255,255).
         assert_eq!(resolve_color(Color::Indexed(16), TERM_DEFAULT_FG), 0x000000);
-        assert_eq!(resolve_color(Color::Indexed(231), TERM_DEFAULT_FG), 0xFFFFFF);
+        assert_eq!(
+            resolve_color(Color::Indexed(231), TERM_DEFAULT_FG),
+            0xFFFFFF
+        );
         // Greyscale ramp start.
-        assert_eq!(resolve_color(Color::Indexed(232), TERM_DEFAULT_FG), 0x080808);
+        assert_eq!(
+            resolve_color(Color::Indexed(232), TERM_DEFAULT_FG),
+            0x080808
+        );
         // Truecolor passes through.
         assert_eq!(resolve_color(Color::Rgb(0x12, 0x34, 0x56), 0), 0x123456);
     }
@@ -891,65 +1097,144 @@ mod tests {
     #[test]
     fn inverse_swaps_fg_bg() {
         let c = cell('x', Color::Named(1), Color::Default, false);
-        assert_eq!(cell_colors(&c, TERM_DEFAULT_FG, TERM_DEFAULT_BG), (0xCF6B6B, TERM_DEFAULT_BG));
+        assert_eq!(
+            cell_colors(&c, TERM_DEFAULT_FG, TERM_DEFAULT_BG),
+            (0xCF6B6B, TERM_DEFAULT_BG)
+        );
         let c = cell('x', Color::Named(1), Color::Default, true);
-        assert_eq!(cell_colors(&c, TERM_DEFAULT_FG, TERM_DEFAULT_BG), (TERM_DEFAULT_BG, 0xCF6B6B));
+        assert_eq!(
+            cell_colors(&c, TERM_DEFAULT_FG, TERM_DEFAULT_BG),
+            (TERM_DEFAULT_BG, 0xCF6B6B)
+        );
     }
 
     #[test]
     fn key_encoding_specials() {
         let m = KeyMods::default();
-        assert_eq!(key_to_bytes("enter", Some("\n"), m, false), Some(vec![b'\r']));
+        assert_eq!(
+            key_to_bytes("enter", Some("\n"), m, false),
+            Some(vec![b'\r'])
+        );
         assert_eq!(key_to_bytes("backspace", None, m, false), Some(vec![0x7f]));
         assert_eq!(key_to_bytes("tab", Some("\t"), m, false), Some(vec![b'\t']));
         assert_eq!(key_to_bytes("escape", None, m, false), Some(vec![0x1b]));
         assert_eq!(key_to_bytes("space", Some(" "), m, false), Some(vec![b' ']));
-        assert_eq!(key_to_bytes("delete", None, m, false), Some(b"\x1b[3~".to_vec()));
-        assert_eq!(key_to_bytes("pageup", None, m, false), Some(b"\x1b[5~".to_vec()));
-        assert_eq!(key_to_bytes("pagedown", None, m, false), Some(b"\x1b[6~".to_vec()));
+        assert_eq!(
+            key_to_bytes("delete", None, m, false),
+            Some(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes("pageup", None, m, false),
+            Some(b"\x1b[5~".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes("pagedown", None, m, false),
+            Some(b"\x1b[6~".to_vec())
+        );
     }
 
     #[test]
     fn key_encoding_modified_specials() {
-        let shift = KeyMods { shift: true, ..Default::default() };
-        let alt = KeyMods { alt: true, ..Default::default() };
-        let ctrl = KeyMods { control: true, ..Default::default() };
+        let shift = KeyMods {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = KeyMods {
+            alt: true,
+            ..Default::default()
+        };
+        let ctrl = KeyMods {
+            control: true,
+            ..Default::default()
+        };
         // Shift+Tab is backtab (CSI Z) — Claude Code cycles its modes with it.
-        assert_eq!(key_to_bytes("tab", None, shift, false), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(
+            key_to_bytes("tab", None, shift, false),
+            Some(b"\x1b[Z".to_vec())
+        );
         // Option+Backspace deletes the previous word (ESC DEL).
-        assert_eq!(key_to_bytes("backspace", None, alt, false), Some(vec![0x1b, 0x7f]));
+        assert_eq!(
+            key_to_bytes("backspace", None, alt, false),
+            Some(vec![0x1b, 0x7f])
+        );
         // Ctrl+Space is NUL (readline set-mark, tmux default prefix alt).
         assert_eq!(key_to_bytes("space", None, ctrl, false), Some(vec![0x00]));
         // Modified arrows use the xterm form, even under DECCKM.
-        assert_eq!(key_to_bytes("up", None, shift, false), Some(b"\x1b[1;2A".to_vec()));
-        assert_eq!(key_to_bytes("left", None, alt, true), Some(b"\x1b[1;3D".to_vec()));
-        assert_eq!(key_to_bytes("right", None, ctrl, false), Some(b"\x1b[1;5C".to_vec()));
-        let ctrl_shift = KeyMods { control: true, shift: true, ..Default::default() };
-        assert_eq!(key_to_bytes("end", None, ctrl_shift, false), Some(b"\x1b[1;6F".to_vec()));
+        assert_eq!(
+            key_to_bytes("up", None, shift, false),
+            Some(b"\x1b[1;2A".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes("left", None, alt, true),
+            Some(b"\x1b[1;3D".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes("right", None, ctrl, false),
+            Some(b"\x1b[1;5C".to_vec())
+        );
+        let ctrl_shift = KeyMods {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            key_to_bytes("end", None, ctrl_shift, false),
+            Some(b"\x1b[1;6F".to_vec())
+        );
         // Modified forward-delete.
-        assert_eq!(key_to_bytes("delete", None, shift, false), Some(b"\x1b[3;2~".to_vec()));
+        assert_eq!(
+            key_to_bytes("delete", None, shift, false),
+            Some(b"\x1b[3;2~".to_vec())
+        );
     }
 
     #[test]
     fn shift_or_alt_enter_is_newline() {
         // Ink/Claude Code treat ESC CR as "insert newline, don't submit".
-        let shift = KeyMods { shift: true, ..Default::default() };
-        let alt = KeyMods { alt: true, ..Default::default() };
-        assert_eq!(key_to_bytes("enter", Some("\n"), shift, false), Some(b"\x1b\r".to_vec()));
-        assert_eq!(key_to_bytes("enter", Some("\n"), alt, false), Some(b"\x1b\r".to_vec()));
+        let shift = KeyMods {
+            shift: true,
+            ..Default::default()
+        };
+        let alt = KeyMods {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            key_to_bytes("enter", Some("\n"), shift, false),
+            Some(b"\x1b\r".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes("enter", Some("\n"), alt, false),
+            Some(b"\x1b\r".to_vec())
+        );
     }
 
     #[test]
     fn key_encoding_arrows() {
         let m = KeyMods::default();
         assert_eq!(key_to_bytes("up", None, m, false), Some(b"\x1b[A".to_vec()));
-        assert_eq!(key_to_bytes("down", None, m, false), Some(b"\x1b[B".to_vec()));
-        assert_eq!(key_to_bytes("right", None, m, false), Some(b"\x1b[C".to_vec()));
-        assert_eq!(key_to_bytes("left", None, m, false), Some(b"\x1b[D".to_vec()));
+        assert_eq!(
+            key_to_bytes("down", None, m, false),
+            Some(b"\x1b[B".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes("right", None, m, false),
+            Some(b"\x1b[C".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes("left", None, m, false),
+            Some(b"\x1b[D".to_vec())
+        );
         // DECCKM (application cursor keys) switches to SS3.
         assert_eq!(key_to_bytes("up", None, m, true), Some(b"\x1bOA".to_vec()));
-        assert_eq!(key_to_bytes("down", None, m, true), Some(b"\x1bOB".to_vec()));
-        assert_eq!(key_to_bytes("home", None, m, true), Some(b"\x1bOH".to_vec()));
+        assert_eq!(
+            key_to_bytes("down", None, m, true),
+            Some(b"\x1bOB".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes("home", None, m, true),
+            Some(b"\x1bOH".to_vec())
+        );
         assert_eq!(key_to_bytes("end", None, m, true), Some(b"\x1bOF".to_vec()));
     }
 
@@ -992,7 +1277,15 @@ mod tests {
             cell('b', Color::Named(1), Color::Default, false),
             cell('c', Color::Named(2), Color::Default, false),
         ];
-        let runs = row_runs(&cells, TERM_DEFAULT_FG, TERM_DEFAULT_BG, &ANSI_DARK, None, 0);
+        let runs = row_runs(
+            &cells,
+            TERM_DEFAULT_FG,
+            TERM_DEFAULT_BG,
+            &ANSI_DARK,
+            None,
+            0,
+            None,
+        );
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].text, "ab");
         assert_eq!(runs[1].text, "c");
@@ -1013,6 +1306,7 @@ mod tests {
             &ANSI_DARK,
             Some((1, 1)),
             tint,
+            None,
         );
         // 'a' | selected 'b' | 'c' — the selected run's bg is the blend.
         assert_eq!(runs.len(), 3);
@@ -1035,7 +1329,11 @@ mod tests {
         GridSnapshot {
             cols,
             rows: viewport.len(),
-            cursor: jade_term::Cursor { col: 0, line: 0, visible: false },
+            cursor: jade_term::Cursor {
+                col: 0,
+                line: 0,
+                visible: false,
+            },
             cells: viewport.iter().map(|s| text_row(s, cols)).collect(),
             scrollback: scrollback.iter().map(|s| text_row(s, cols)).collect(),
             app_cursor: false,
@@ -1046,13 +1344,19 @@ mod tests {
     #[test]
     fn selection_row_range() {
         // Backwards drag (head before anchor) normalizes.
-        let sel = TermSelection { anchor: (2, 3), head: (0, 5) };
+        let sel = TermSelection {
+            anchor: (2, 3),
+            head: (0, 5),
+        };
         assert_eq!(sel.row_range(0, 10), Some((5, 9))); // first row: head col → edge
         assert_eq!(sel.row_range(1, 10), Some((0, 9))); // interior: full width
         assert_eq!(sel.row_range(2, 10), Some((0, 3))); // last row: edge → anchor col
         assert_eq!(sel.row_range(3, 10), None); // outside
-        // Single-row selection.
-        let sel = TermSelection { anchor: (1, 4), head: (1, 2) };
+                                                // Single-row selection.
+        let sel = TermSelection {
+            anchor: (1, 4),
+            head: (1, 2),
+        };
         assert_eq!(sel.row_range(1, 10), Some((2, 4)));
     }
 
@@ -1060,14 +1364,32 @@ mod tests {
     fn selection_text_spans_scrollback_and_viewport() {
         let snap = snap_with(&["old line"], &["hello world", "second"], 12);
         // From scrollback col 4 through viewport row 0 col 4 (inclusive).
-        let sel = TermSelection { anchor: (0, 4), head: (1, 4) };
+        let sel = TermSelection {
+            anchor: (0, 4),
+            head: (1, 4),
+        };
         assert_eq!(selection_text(&snap, &sel), "line\nhello");
         // Trailing pad cells are trimmed on full-width interior rows.
-        let sel = TermSelection { anchor: (0, 0), head: (2, 5) };
+        let sel = TermSelection {
+            anchor: (0, 0),
+            head: (2, 5),
+        };
         assert_eq!(selection_text(&snap, &sel), "old line\nhello world\nsecond");
         // Backwards drag yields the same text.
-        let rev = TermSelection { anchor: (2, 5), head: (0, 0) };
+        let rev = TermSelection {
+            anchor: (2, 5),
+            head: (0, 0),
+        };
         assert_eq!(selection_text(&snap, &rev), "old line\nhello world\nsecond");
+    }
+
+    #[test]
+    fn single_click_runs_plain_commands_and_double_click_runs_sensitive_ones() {
+        assert!(click_runs(false, 1));
+        assert!(!click_runs(false, 2));
+        assert!(!click_runs(true, 1));
+        assert!(click_runs(true, 2));
+        assert!(!click_runs(true, 3));
     }
 
     #[test]
@@ -1089,11 +1411,11 @@ mod tests {
         assert_eq!(resolve_color_pal(Color::Named(1), 0, light), 0xB3403F); // red
         assert_eq!(resolve_color_pal(Color::Named(2), 0, light), 0x2E7D5B); // green
         assert_eq!(resolve_color_pal(Color::Named(4), 0, light), 0x2F5FD0); // blue
-        // ANSI black (index 0) is the dark charcoal fg on light, not near-black bg.
+                                                                            // ANSI black (index 0) is the dark charcoal fg on light, not near-black bg.
         assert_eq!(resolve_color_pal(Color::Named(0), 0, light), 0x1F2328);
         // Indexed 0..=15 also route through the light palette.
         assert_eq!(resolve_color_pal(Color::Indexed(3), 0, light), 0x9A6700); // yellow
-        // Dark palette still selected when not light.
+                                                                              // Dark palette still selected when not light.
         assert_eq!(ansi_palette(false), &ANSI_DARK);
         assert_eq!(resolve_color_pal(Color::Named(1), 0, &ANSI_DARK), 0xCF6B6B);
         // Default falls back to the supplied theme default regardless of palette.

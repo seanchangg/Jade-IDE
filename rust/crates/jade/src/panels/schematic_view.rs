@@ -43,8 +43,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyElement, Context, MouseMoveEvent, PathBuilder,
-    Pixels, Rgba,
+    canvas, div, point, prelude::*, px, AnyElement, Context, MouseMoveEvent, PathBuilder, Pixels,
+    Rgba,
 };
 
 use jade_hw::netlist::{Netlist, NodeKind};
@@ -149,7 +149,10 @@ fn glyph_size(g: Glyph) -> (f32, f32) {
 /// True for the glyphs that draw a silhouette narrower than their pin box,
 /// and therefore need lead stubs out to the pins.
 fn is_gate(g: Glyph) -> bool {
-    matches!(g, Glyph::And | Glyph::Or | Glyph::Xor | Glyph::Xnor | Glyph::Not)
+    matches!(
+        g,
+        Glyph::And | Glyph::Or | Glyph::Xor | Glyph::Xnor | Glyph::Not
+    )
 }
 
 /// Where a gate's silhouette sits inside its pin box.
@@ -260,7 +263,11 @@ fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
 /// One painted primitive, resolved before the canvas closure runs.
 enum Draw {
     /// A stroked polyline with rounded bends.
-    Wire { pts: Vec<(f32, f32)>, width: f32, color: Rgba },
+    Wire {
+        pts: Vec<(f32, f32)>,
+        width: f32,
+        color: Rgba,
+    },
     /// A filled junction dot, where a fanout net branches.
     Dot { x: f32, y: f32, color: Rgba },
     /// A filled + outlined closed shape. `pins` holds the y of every input
@@ -304,7 +311,13 @@ fn layout(nl: &Netlist) -> (Vec<NodeBox>, f32, f32) {
         .map(|n| {
             let glyph = glyph_for(n.kind, &n.label);
             let (w, h) = glyph_size(glyph);
-            NodeBox { x: 0.0, y: 0.0, w, h, glyph }
+            NodeBox {
+                x: 0.0,
+                y: 0.0,
+                w,
+                h,
+                glyph,
+            }
         })
         .collect();
     let restack = |ids: &[usize], col: usize, boxes: &mut Vec<NodeBox>| {
@@ -470,7 +483,11 @@ fn and_body(b: &mut PathBuilder, bx: f32, y: f32, len: f32, h: f32, ox: f32, oy:
     let (ex, mid, k) = (bx + len, y + r, r * KAPPA);
     b.move_to(p(bx, y, ox, oy));
     b.line_to(p(ex - r, y, ox, oy));
-    b.cubic_bezier_to(p(ex, mid, ox, oy), p(ex - r + k, y, ox, oy), p(ex, mid - k, ox, oy));
+    b.cubic_bezier_to(
+        p(ex, mid, ox, oy),
+        p(ex - r + k, y, ox, oy),
+        p(ex, mid - k, ox, oy),
+    );
     b.cubic_bezier_to(
         p(ex - r, y + h, ox, oy),
         p(ex, mid + k, ox, oy),
@@ -490,7 +507,11 @@ fn shield(b: &mut PathBuilder, bx: f32, y: f32, h: f32, ox: f32, oy: f32) {
     let k = ARC60 * h;
     let (kx, ky) = (k * 0.5, k * SQ3_2);
     b.move_to(p(bx, y, ox, oy));
-    b.cubic_bezier_to(p(tip, mid, ox, oy), p(bx + k, y, ox, oy), p(tip - kx, mid - ky, ox, oy));
+    b.cubic_bezier_to(
+        p(tip, mid, ox, oy),
+        p(bx + k, y, ox, oy),
+        p(tip - kx, mid - ky, ox, oy),
+    );
     b.cubic_bezier_to(
         p(bx, y + h, ox, oy),
         p(tip - kx, mid + ky, ox, oy),
@@ -516,10 +537,26 @@ fn back_arc(b: &mut PathBuilder, bx: f32, y: f32, h: f32, ox: f32, oy: f32) {
 fn circle(b: &mut PathBuilder, cx: f32, cy: f32, r: f32, ox: f32, oy: f32) {
     let k = r * KAPPA;
     b.move_to(p(cx, cy - r, ox, oy));
-    b.cubic_bezier_to(p(cx + r, cy, ox, oy), p(cx + k, cy - r, ox, oy), p(cx + r, cy - k, ox, oy));
-    b.cubic_bezier_to(p(cx, cy + r, ox, oy), p(cx + r, cy + k, ox, oy), p(cx + k, cy + r, ox, oy));
-    b.cubic_bezier_to(p(cx - r, cy, ox, oy), p(cx - k, cy + r, ox, oy), p(cx - r, cy + k, ox, oy));
-    b.cubic_bezier_to(p(cx, cy - r, ox, oy), p(cx - r, cy - k, ox, oy), p(cx - k, cy - r, ox, oy));
+    b.cubic_bezier_to(
+        p(cx + r, cy, ox, oy),
+        p(cx + k, cy - r, ox, oy),
+        p(cx + r, cy - k, ox, oy),
+    );
+    b.cubic_bezier_to(
+        p(cx, cy + r, ox, oy),
+        p(cx + r, cy + k, ox, oy),
+        p(cx + k, cy + r, ox, oy),
+    );
+    b.cubic_bezier_to(
+        p(cx - r, cy, ox, oy),
+        p(cx - k, cy + r, ox, oy),
+        p(cx - r, cy + k, ox, oy),
+    );
+    b.cubic_bezier_to(
+        p(cx, cy - r, ox, oy),
+        p(cx - r, cy - k, ox, oy),
+        p(cx - k, cy - r, ox, oy),
+    );
 }
 
 /// Build the closed outline of a glyph as a fill.
@@ -627,7 +664,16 @@ fn stroked(glyph: Glyph, x: f32, y: f32, w: f32, h: f32, ox: f32, oy: f32) -> Pa
     b
 }
 
-fn replay_shape(b: &mut PathBuilder, glyph: Glyph, x: f32, y: f32, w: f32, h: f32, ox: f32, oy: f32) {
+fn replay_shape(
+    b: &mut PathBuilder,
+    glyph: Glyph,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ox: f32,
+    oy: f32,
+) {
     let (bx, len, _) = gate_body(glyph, x, w, h);
     match glyph {
         Glyph::And => and_body(b, bx, y, len, h, ox, oy),
@@ -720,9 +766,12 @@ fn mode_eyebrow(
             .px(px(5.))
             .flex()
             .items_center()
-            
             .cursor_pointer()
-            .text_color(if active { t.text_default } else { t.text_subtle })
+            .text_color(if active {
+                t.text_default
+            } else {
+                t.text_subtle
+            })
             .child(label);
         if active {
             d = d.bg(t.tint);
@@ -745,7 +794,6 @@ fn mode_eyebrow(
         .flex()
         .items_center()
         .gap(px(6.))
-        
         .bg(t.elevated)
         .border_1()
         .border_color(t.hairline)
@@ -981,7 +1029,11 @@ pub fn render(
         // Slice annotation: a chip ON the wire, haloed by the panel surface
         // so the stroke never runs through the text.
         if let Some(note) = e.label.clone() {
-            let note_ink = if faded { dim(t.text_subtle) } else { t.text_subtle };
+            let note_ink = if faded {
+                dim(t.text_subtle)
+            } else {
+                t.text_subtle
+            };
             labels.push(
                 div()
                     .absolute()
@@ -991,7 +1043,6 @@ pub fn render(
                     .px(px(4.0))
                     .flex()
                     .items_center()
-                    
                     .bg(t.elevated)
                     .border_1()
                     .border_color(t.hairline)
@@ -1016,7 +1067,11 @@ pub fn render(
             continue;
         }
         let jy = boxes[drv].y + boxes[drv].h / 2.0;
-        let net_color = if nl.edges[eis[0]].width > 1 { bus_color } else { wire_color };
+        let net_color = if nl.edges[eis[0]].width > 1 {
+            bus_color
+        } else {
+            wire_color
+        };
         // Each forward branch turns at its first bend; every bend short of
         // the furthest one sits on another branch's run.
         let mut bends: Vec<f32> = eis
@@ -1031,7 +1086,11 @@ pub fn render(
         }
     }
     for &(x, y, drv, c) in &junctions {
-        let color = if fade_rest && !lit_nodes[drv] { dim(c) } else { c };
+        let color = if fade_rest && !lit_nodes[drv] {
+            dim(c)
+        } else {
+            c
+        };
         draws.push(Draw::Dot { x, y, color });
     }
 
@@ -1046,7 +1105,11 @@ pub fn render(
         };
         // A faded node keeps its opaque fill (it still covers the grid) but
         // its stroke and its text drop to a ghost.
-        let subtle_ink = if faded { dim(t.text_subtle) } else { t.text_subtle };
+        let subtle_ink = if faded {
+            dim(t.text_subtle)
+        } else {
+            t.text_subtle
+        };
         if faded {
             stroke = dim(stroke);
             label_ink = dim(label_ink);
@@ -1127,7 +1190,6 @@ pub fn render(
                                 .px(px(4.0))
                                 .flex()
                                 .items_center()
-                                
                                 .bg(t.elevated)
                                 .border_1()
                                 .border_color(t.hairline)
@@ -1217,7 +1279,6 @@ pub fn render(
             .gap(px(2.0))
             .px(px(8.0))
             .py(px(6.0))
-            
             .bg(t.elevated)
             .border_1()
             .border_color(t.hairline)
@@ -1254,7 +1315,11 @@ pub fn render(
             }
             for &(x, y, d, _) in &junctions {
                 if d == driver {
-                    draws.push(Draw::Dot { x, y, color: t.focus });
+                    draws.push(Draw::Dot {
+                        x,
+                        y,
+                        color: t.focus,
+                    });
                 }
             }
             // The route chip, at the hovered wire's middle segment.
@@ -1271,18 +1336,21 @@ pub fn render(
                 meta.push_str(&format!(" · {} sinks", net.len()));
             }
             labels.push(
-                tooltip((mx + 10.0).min(sheet_w - 150.0).max(2.0), (my - 34.0).max(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(div().text_color(t.text_default).child(format!(
-                                "{} → {}",
-                                nl.nodes[e.from].label, nl.nodes[e.to].label
-                            )))
-                            .child(div().text_color(t.text_subtle).child(meta)),
-                    )
-                    .into_any_element(),
+                tooltip(
+                    (mx + 10.0).min(sheet_w - 150.0).max(2.0),
+                    (my - 34.0).max(2.0),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(div().text_color(t.text_default).child(format!(
+                            "{} → {}",
+                            nl.nodes[e.from].label, nl.nodes[e.to].label
+                        )))
+                        .child(div().text_color(t.text_subtle).child(meta)),
+                )
+                .into_any_element(),
             );
         }
         Some(SchematicHover::Node(id)) => {
@@ -1306,7 +1374,11 @@ pub fn render(
             }
             for &(x, y, d, _) in &junctions {
                 if d == id {
-                    draws.push(Draw::Dot { x, y, color: t.focus });
+                    draws.push(Draw::Dot {
+                        x,
+                        y,
+                        color: t.focus,
+                    });
                 }
             }
             draws.push(shape_for(id, t.focus, t.elevated));
@@ -1372,8 +1444,12 @@ pub fn render(
                     .child(div().text_color(t.text_subtle).child(meta)),
             );
             if !ins.is_empty() {
-                card = card
-                    .child(div().text_size(px(8.5)).text_color(t.text_subtle).child("inputs"));
+                card = card.child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(t.text_subtle)
+                        .child("inputs"),
+                );
                 for (pin, s) in ins {
                     card = card.child(
                         div()
@@ -1385,8 +1461,12 @@ pub fn render(
                 }
             }
             if !outs.is_empty() {
-                card = card
-                    .child(div().text_size(px(8.5)).text_color(t.text_subtle).child("outputs"));
+                card = card.child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(t.text_subtle)
+                        .child("outputs"),
+                );
                 for s in outs {
                     card = card.child(div().text_color(t.text_default).child(format!("→ {s}")));
                 }
@@ -1410,8 +1490,7 @@ pub fn render(
     let origin: Rc<Cell<(f32, f32)>> = Rc::new(Cell::new((0.0, 0.0)));
     let o_paint = origin.clone();
     let o_move = origin;
-    let hit_nodes: Vec<(usize, NodeBox)> =
-        nl.nodes.iter().map(|n| (n.id, boxes[n.id])).collect();
+    let hit_nodes: Vec<(usize, NodeBox)> = nl.nodes.iter().map(|n| (n.id, boxes[n.id])).collect();
     let hit_wires: Vec<Vec<(f32, f32)>> = wire_pts;
     let paint = canvas(
         |_, _, _| (),
@@ -1447,9 +1526,16 @@ pub fn render(
                             window.paint_path(path, *color);
                         }
                     }
-                    Draw::Shape { glyph, x, y, w, h, pins, stroke, fill } => {
-                        paint_shape(window, *glyph, *x, *y, *w, *h, pins, ox, oy, *stroke, *fill)
-                    }
+                    Draw::Shape {
+                        glyph,
+                        x,
+                        y,
+                        w,
+                        h,
+                        pins,
+                        stroke,
+                        fill,
+                    } => paint_shape(window, *glyph, *x, *y, *w, *h, pins, ox, oy, *stroke, *fill),
                 }
             }
         },
@@ -1466,18 +1552,20 @@ pub fn render(
         .w(px(sheet_w))
         .h(px(sheet_h))
         .flex_none()
-        .on_mouse_move(cx.listener(move |app: &mut JadeApp, ev: &MouseMoveEvent, _w, cx| {
-            let (ox, oy) = o_move.get();
-            let x = f32::from(ev.position.x) - ox;
-            let y = f32::from(ev.position.y) - oy;
-            let next = hit_test(x, y, &hit_nodes, &hit_wires);
-            if let Some(hw) = &mut app.hw {
-                if hw.schematic_hover != next {
-                    hw.schematic_hover = next;
-                    cx.notify();
+        .on_mouse_move(
+            cx.listener(move |app: &mut JadeApp, ev: &MouseMoveEvent, _w, cx| {
+                let (ox, oy) = o_move.get();
+                let x = f32::from(ev.position.x) - ox;
+                let y = f32::from(ev.position.y) - oy;
+                let next = hit_test(x, y, &hit_nodes, &hit_wires);
+                if let Some(hw) = &mut app.hw {
+                    if hw.schematic_hover != next {
+                        hw.schematic_hover = next;
+                        cx.notify();
+                    }
                 }
-            }
-        }))
+            }),
+        )
         .on_hover(cx.listener(|app: &mut JadeApp, hovered: &bool, _w, cx| {
             if !hovered {
                 if let Some(hw) = &mut app.hw {

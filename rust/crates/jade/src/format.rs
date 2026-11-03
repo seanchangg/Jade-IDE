@@ -25,7 +25,11 @@ pub fn format_duration(ms: f64) -> String {
     } else if ms < 60000.0 {
         format!("{:.2}s", ms / 1000.0)
     } else {
-        format!("{}m {:.1}s", (ms / 60000.0).floor() as i64, (ms % 60000.0) / 1000.0)
+        format!(
+            "{}m {:.1}s",
+            (ms / 60000.0).floor() as i64,
+            (ms % 60000.0) / 1000.0
+        )
     }
 }
 
@@ -78,11 +82,7 @@ pub fn format_avg_ms(ms: f64) -> String {
 }
 
 /// Sidebar buffer readout: `R×C @step` (or `R×C`, or `—`).
-pub fn format_buffer_value(
-    rows: Option<u32>,
-    cols: Option<u32>,
-    step: Option<i64>,
-) -> String {
+pub fn format_buffer_value(rows: Option<u32>, cols: Option<u32>, step: Option<i64>) -> String {
     match (rows, cols) {
         (Some(r), Some(c)) => match step {
             Some(s) => format!("{}×{} @{}", r, c, s),

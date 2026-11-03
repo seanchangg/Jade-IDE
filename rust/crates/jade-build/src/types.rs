@@ -179,3 +179,53 @@ pub struct AsmResult {
     /// filtered-asm line (1-based) → source line.
     pub asm_to_source: HashMap<usize, u32>,
 }
+
+// ── Embedded mode (docs/embedded-mode.md) ──────────────────────────────────
+
+/// Per-workspace embedded settings (`docs/embedded-mode.md` §2.3). Lives
+/// under the `embedded` key of `<root>/.jade/workspace.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbeddedSettings {
+    /// `"arduino"` or `"idf"`. Set by detection; the user can override it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    /// Arduino FQBN (`esp32:esp32:esp32da`) or IDF chip target (`esp32s3`).
+    #[serde(default)]
+    pub board: String,
+    /// Arduino Tools-menu options (`UploadSpeed`, `FlashSize`, ...). Empty for IDF.
+    #[serde(default)]
+    pub board_options: std::collections::BTreeMap<String, String>,
+    /// Serial port path. Empty means auto-detect on each upload.
+    #[serde(default)]
+    pub port: String,
+    /// Serial monitor rate. Separate from the upload rate.
+    #[serde(default = "default_monitor_baud")]
+    pub monitor_baud: u32,
+}
+
+fn default_monitor_baud() -> u32 {
+    115200
+}
+
+impl Default for EmbeddedSettings {
+    fn default() -> Self {
+        EmbeddedSettings {
+            driver: None,
+            board: String::new(),
+            board_options: Default::default(),
+            port: String::new(),
+            monitor_baud: default_monitor_baud(),
+        }
+    }
+}
+
+/// Static size report after an embedded build (`docs/embedded-mode.md` §3.9).
+/// All values in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SizeReport {
+    pub flash_used: u64,
+    pub flash_total: u64,
+    pub ram_used: u64,
+    pub ram_total: u64,
+}

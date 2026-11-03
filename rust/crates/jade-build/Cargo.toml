@@ -10,6 +10,8 @@ tokio = { workspace = true, features = ["process", "fs"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 regex = "1"
+# Object-safe async trait for the embedded drivers (src/embedded).
+async-trait = "0.1"
 jade-telemetry = { path = "../jade-telemetry" }
 # SIGKILL of the sandboxed manim render by pid (manim.rs) — the same teardown
 # jade-ai uses for the managed llama-server, for the same GPUI-quit reason.

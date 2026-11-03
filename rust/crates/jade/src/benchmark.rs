@@ -161,7 +161,10 @@ mod tests {
 
         // Within 1ms → Equal.
         assert_eq!(delta_vs_last(50.4, Some(50.0)), Delta::Equal);
-        assert_eq!(delta_vs_last(50.0, Some(50.0)).label().as_deref(), Some("="));
+        assert_eq!(
+            delta_vs_last(50.0, Some(50.0)).label().as_deref(),
+            Some("=")
+        );
 
         // Benchmark slower than latest run (diff = 100 - 150 = -50) → Down, accent.
         assert_eq!(delta_vs_last(150.0, Some(100.0)), Delta::Down(50.0));

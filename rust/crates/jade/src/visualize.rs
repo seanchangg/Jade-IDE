@@ -383,8 +383,7 @@ impl VisualizeCard {
                         // check is what the card reports.
                         match jade_build::manim::validate_scene_script(&plan.script) {
                             Err(e) => {
-                                self.phase =
-                                    VisualizePhase::Failed(VisualizeError::BadScript(e));
+                                self.phase = VisualizePhase::Failed(VisualizeError::BadScript(e));
                             }
                             Ok(()) => {
                                 self.plan = Some(plan);
@@ -557,7 +556,11 @@ mod tests {
     #[test]
     fn data_languages_are_rejected_locally() {
         for lang in ["json", "toml", "markdown", "text"] {
-            assert_eq!(precheck(lang, "a = 1"), Err(PrecheckReject::NotCode), "{lang}");
+            assert_eq!(
+                precheck(lang, "a = 1"),
+                Err(PrecheckReject::NotCode),
+                "{lang}"
+            );
         }
     }
 
@@ -571,13 +574,19 @@ mod tests {
             precheck("python", "# just a comment\n"),
             Err(PrecheckReject::NoExecutableCode)
         );
-        assert_eq!(precheck("cpp", "\n   \n}\n"), Err(PrecheckReject::NoExecutableCode));
+        assert_eq!(
+            precheck("cpp", "\n   \n}\n"),
+            Err(PrecheckReject::NoExecutableCode)
+        );
     }
 
     #[test]
     fn includes_and_pragmas_alone_are_rejected() {
         assert_eq!(
-            precheck("cpp", "#include <vector>\n#include <string>\n#pragma once\n"),
+            precheck(
+                "cpp",
+                "#include <vector>\n#include <string>\n#pragma once\n"
+            ),
             Err(PrecheckReject::NoExecutableCode)
         );
     }
@@ -654,14 +663,20 @@ mod tests {
         c.apply_chat(ChatDelta::Text(a.into()));
         assert_eq!(c.phase, VisualizePhase::Writing);
         c.apply_chat(ChatDelta::Text(b.into()));
-        c.apply_chat(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply_chat(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         assert_eq!(c.phase, VisualizePhase::Rendering);
         assert!(c.plan.is_some());
         assert!(c.in_flight());
 
-        c.apply_render(jade_build::manim::RenderEvent::Log("INFO Animation 0: Write(Text) scene.py:12".into()));
+        c.apply_render(jade_build::manim::RenderEvent::Log(
+            "INFO Animation 0: Write(Text) scene.py:12".into(),
+        ));
         assert_eq!(c.render_line, "Animation 0: Write(Text)");
-        c.apply_render(jade_build::manim::RenderEvent::Done { video: PathBuf::from("/v.mp4") });
+        c.apply_render(jade_build::manim::RenderEvent::Done {
+            video: PathBuf::from("/v.mp4"),
+        });
         assert_eq!(c.phase, VisualizePhase::Ready);
         assert_eq!(c.video.as_deref(), Some(Path::new("/v.mp4")));
         assert!(!c.in_flight());
@@ -672,7 +687,9 @@ mod tests {
     fn an_unsuitable_verdict_is_terminal_and_not_an_error() {
         let mut c = card();
         c.apply_chat(ChatDelta::Text(plan_json(false, "")));
-        c.apply_chat(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply_chat(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         assert_eq!(c.phase, VisualizePhase::Unsuitable);
         assert!(!c.can_retry(), "declining is a verdict, not a failure");
         assert_eq!(c.status(), ("Skipped", false));
@@ -684,11 +701,10 @@ mod tests {
     fn max_tokens_is_a_failure() {
         let mut c = card();
         c.apply_chat(ChatDelta::Text(plan_json(true, GOOD_SCRIPT)));
-        c.apply_chat(ChatDelta::Done { stop_reason: StopReason::MaxTokens });
-        assert_eq!(
-            c.phase,
-            VisualizePhase::Failed(VisualizeError::Truncated)
-        );
+        c.apply_chat(ChatDelta::Done {
+            stop_reason: StopReason::MaxTokens,
+        });
+        assert_eq!(c.phase, VisualizePhase::Failed(VisualizeError::Truncated));
         assert!(c.can_retry());
     }
 
@@ -697,7 +713,9 @@ mod tests {
         let mut c = card();
         let evil = "from manim import *\nimport os\nclass JadeScene(Scene):\n    pass\n";
         c.apply_chat(ChatDelta::Text(plan_json(true, evil)));
-        c.apply_chat(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply_chat(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         match &c.phase {
             VisualizePhase::Failed(VisualizeError::BadScript(_)) => {}
             other => panic!("{other:?}"),
@@ -709,7 +727,9 @@ mod tests {
     fn unreadable_json_fails_cleanly() {
         let mut c = card();
         c.apply_chat(ChatDelta::Text("{broken".into()));
-        c.apply_chat(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply_chat(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         assert!(matches!(
             c.phase,
             VisualizePhase::Failed(VisualizeError::BadScript(_))
@@ -720,7 +740,9 @@ mod tests {
     fn a_render_failure_carries_manims_reason() {
         let mut c = card();
         c.apply_chat(ChatDelta::Text(plan_json(true, GOOD_SCRIPT)));
-        c.apply_chat(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply_chat(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         c.apply_render(jade_build::manim::RenderEvent::Failed {
             reason: "manim exited with code 1: NameError".into(),
         });
@@ -744,9 +766,17 @@ mod tests {
 
         let mut c = card();
         c.apply_chat(ChatDelta::Text(plan_json(false, "")));
-        c.apply_chat(ChatDelta::Done { stop_reason: StopReason::EndTurn });
-        c.apply_render(jade_build::manim::RenderEvent::Done { video: "/x.mp4".into() });
-        assert_eq!(c.phase, VisualizePhase::Unsuitable, "a late render event must not revive it");
+        c.apply_chat(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
+        c.apply_render(jade_build::manim::RenderEvent::Done {
+            video: "/x.mp4".into(),
+        });
+        assert_eq!(
+            c.phase,
+            VisualizePhase::Unsuitable,
+            "a late render event must not revive it"
+        );
     }
 
     /// Chat deltas that straggle in after the render started must not stomp
@@ -755,7 +785,9 @@ mod tests {
     fn rendering_ignores_late_chat_deltas() {
         let mut c = card();
         c.apply_chat(ChatDelta::Text(plan_json(true, GOOD_SCRIPT)));
-        c.apply_chat(ChatDelta::Done { stop_reason: StopReason::EndTurn });
+        c.apply_chat(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
         assert_eq!(c.phase, VisualizePhase::Rendering);
         c.apply_chat(ChatDelta::Text("late".into()));
         c.apply_chat(ChatDelta::Failed(ChatError::Canceled));
@@ -824,7 +856,9 @@ mod tests {
             // Read until the end of the request headers + body enough.
             let mut buf = [0u8; 65536];
             let _ = s.read(&mut buf);
-            let mut body = String::from("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n");
+            let mut body = String::from(
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            );
             for c in &chunks {
                 let payload = serde_json::json!({
                     "choices": [{ "delta": { "content": c }, "finish_reason": null }]
@@ -849,10 +883,7 @@ mod tests {
 
         let mut card = card();
         while let Some(delta) = rx.recv().await {
-            let terminal = matches!(
-                delta,
-                ChatDelta::Done { .. } | ChatDelta::Failed(_)
-            );
+            let terminal = matches!(delta, ChatDelta::Done { .. } | ChatDelta::Failed(_));
             card.apply_chat(delta);
             if terminal {
                 break;
@@ -865,12 +896,8 @@ mod tests {
         let cache = std::env::temp_dir().join(format!("jade-viz-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache);
         let (rtx, mut rrx) = tokio::sync::mpsc::unbounded_channel();
-        let _h = jade_build::manim::render(
-            jade_build::venv::venv_dir(),
-            cache.clone(),
-            script,
-            rtx,
-        );
+        let _h =
+            jade_build::manim::render(jade_build::venv::venv_dir(), cache.clone(), script, rtx);
         loop {
             match rrx.recv().await.expect("a terminal render event") {
                 jade_build::manim::RenderEvent::Log(_) => continue,

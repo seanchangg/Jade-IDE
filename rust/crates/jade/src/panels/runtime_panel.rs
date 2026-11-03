@@ -2,6 +2,9 @@
 //!
 //! Right-sidebar panel mounted above TRAINING, toggled by the Runtime chip.
 //! Sections:
+//!   - **BOARD**: driver, board, options, port, monitor baud, and the embedded
+//!     actions. Only for an embedded project, and then the only section; see
+//!     [`super::board_section`].
 //!   - **SPEED**: last-run duration (live-ticking while running), personal best
 //!     accented when beaten, vs-last delta colored (faster green / slower red).
 //!   - **MEMORY**: heap / peak / allocs / frees / leaks from [`MemoryBarState`]
@@ -53,6 +56,17 @@ pub fn render(
 ) -> impl IntoElement {
     let theme = app.theme.clone();
 
+    // An embedded project gets the BOARD section alone (docs/embedded-mode.md
+    // §3.11). The host sections below read run data that a target board does
+    // not send.
+    if app.embedded_project.is_some() {
+        return div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(crate::panels::board_section::render(app, &theme, cx));
+    }
+
     div()
         .flex()
         .flex_col()
@@ -99,7 +113,11 @@ fn trace_section(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
     let mut body = div().flex().flex_col().gap_2();
     match &state.result {
         None => {
-            body = body.child(div().text_color(rgb(theme.muted)).child("exporting with xctrace…"));
+            body = body.child(
+                div()
+                    .text_color(rgb(theme.muted))
+                    .child("exporting with xctrace…"),
+            );
         }
         Some(Err(e)) => {
             body = body.child(div().text_color(rgb(theme.red)).child(e.clone()));
@@ -110,12 +128,21 @@ fn trace_section(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
                 TraceKind::CpuCounters(cpu) if cpu.windows.is_empty() => {
                     // A custom event set: no bucket table, events only.
                     if let Some(ev) = &cpu.events {
-                        let mut list = div().flex().flex_col().gap(px(1.)).font_family(crate::fonts::mono_family());
+                        let mut list = div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .font_family(crate::fonts::mono_family());
                         for (k, v) in &ev.ratios {
                             list = list.child(event_row(k, v, theme.text, theme));
                         }
                         for (n, t) in ev.names.iter().zip(&ev.totals) {
-                            list = list.child(event_row(n, &crate::trace::format_count(*t), theme.muted, theme));
+                            list = list.child(event_row(
+                                n,
+                                &crate::trace::format_count(*t),
+                                theme.muted,
+                                theme,
+                            ));
                         }
                         body = body.child(section_label("EVENTS", theme)).child(list);
                     }
@@ -151,17 +178,29 @@ fn trace_section(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
                     // EVENTS: the raw counter totals and the ratios a reader
                     // wants first. Zero columns are the mode's unused slots.
                     if let Some(ev) = &cpu.events {
-                        let mut list = div().flex().flex_col().gap(px(1.)).font_family(crate::fonts::mono_family());
+                        let mut list = div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .font_family(crate::fonts::mono_family());
                         for (k, v) in &ev.ratios {
                             list = list.child(event_row(k, v, theme.text, theme));
                         }
                         for (n, t) in ev.names.iter().zip(&ev.totals) {
                             if *t > 0.0 {
-                                list = list.child(event_row(n, &crate::trace::format_count(*t), theme.muted, theme));
+                                list = list.child(event_row(
+                                    n,
+                                    &crate::trace::format_count(*t),
+                                    theme.muted,
+                                    theme,
+                                ));
                             }
                         }
                         body = body
-                            .child(section_label(&format!("EVENTS · {}", ev.mode.split(' ').next().unwrap_or("")), theme))
+                            .child(section_label(
+                                &format!("EVENTS · {}", ev.mode.split(' ').next().unwrap_or("")),
+                                theme,
+                            ))
                             .child(list);
                     }
                 }
@@ -181,7 +220,11 @@ fn trace_section(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
                         );
                 }
                 TraceKind::Other => {
-                    body = body.child(div().text_color(rgb(theme.text)).child("no analysis for this template yet"));
+                    body = body.child(
+                        div()
+                            .text_color(rgb(theme.text))
+                            .child("no analysis for this template yet"),
+                    );
                 }
             }
         }
@@ -205,7 +248,12 @@ fn trace_section(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .child(div().text_color(rgb(theme.muted)).overflow_hidden().child(name))
+                        .child(
+                            div()
+                                .text_color(rgb(theme.muted))
+                                .overflow_hidden()
+                                .child(name),
+                        )
                         .child(
                             div()
                                 .id("trace-clear")
@@ -264,7 +312,9 @@ fn counters_section(
                 .child(name.clone())
                 .child(
                     div()
-                        .id(gpui::ElementId::Name(format!("counter-chip-x-{name}").into()))
+                        .id(gpui::ElementId::Name(
+                            format!("counter-chip-x-{name}").into(),
+                        ))
                         .cursor_pointer()
                         .text_color(rgb(theme.muted))
                         .hover(|s| s.text_color(gpui::white()))
@@ -304,15 +354,19 @@ fn counters_section(
             }
         }))
         .child(if st.query.is_empty() && !editing {
-            div().text_color(rgb(theme.muted)).child(if catalog.is_empty() {
-                "type an event mnemonic".to_string()
-            } else {
-                format!("search {} events", catalog.len())
-            })
+            div()
+                .text_color(rgb(theme.muted))
+                .child(if catalog.is_empty() {
+                    "type an event mnemonic".to_string()
+                } else {
+                    format!("search {} events", catalog.len())
+                })
         } else {
             div().text_color(rgb(theme.text)).child(st.query.clone())
         })
-        .when(editing, |d| d.child(div().w(px(1.)).h(px(12.)).bg(rgb(theme.accent))));
+        .when(editing, |d| {
+            d.child(div().w(px(1.)).h(px(12.)).bg(rgb(theme.accent)))
+        });
 
     // Matches while typing: click adds.
     let mut matches = div().flex().flex_col();
@@ -321,7 +375,9 @@ fn counters_section(
             let name = e.name.clone();
             matches = matches.child(
                 div()
-                    .id(gpui::ElementId::Name(format!("counter-match-{}", e.name).into()))
+                    .id(gpui::ElementId::Name(
+                        format!("counter-match-{}", e.name).into(),
+                    ))
                     .flex()
                     .flex_col()
                     .px(px(4.))
@@ -339,7 +395,13 @@ fn counters_section(
                             .text_color(rgb(theme.text))
                             .child(e.name.clone()),
                     )
-                    .child(div().text_size(px(9.)).text_color(rgb(theme.muted)).overflow_hidden().child(e.description.clone())),
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(theme.muted))
+                            .overflow_hidden()
+                            .child(e.description.clone()),
+                    ),
             );
         }
     }
@@ -348,7 +410,11 @@ fn counters_section(
         "{} of {} events{}",
         st.events.len(),
         MAX_EVENTS,
-        if fits { "" } else { " · conflict: two need the same counter" }
+        if fits {
+            ""
+        } else {
+            " · conflict: two need the same counter"
+        }
     );
     let buttons = div()
         .flex()
@@ -359,6 +425,7 @@ fn counters_section(
                 .size(Size::Xs)
                 .variant(ButtonVariant::Secondary)
                 .render(&theme.kumo)
+                .debug_selector(|| "counters-write".into())
                 .on_click(cx.listener(|a: &mut JadeApp, _e, _w, cx| {
                     a.counters_write_template();
                     cx.notify();
@@ -372,7 +439,8 @@ fn counters_section(
                 .on_click(cx.listener(|a: &mut JadeApp, _e, _w, cx| {
                     let cmd = a.counters_command();
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(cmd));
-                    a.counters.status = Some("command copied; the program must outlive the 6 s limit".into());
+                    a.counters.status =
+                        Some("command copied; the program must outlive the 6 s limit".into());
                     cx.notify();
                 })),
         );
@@ -386,10 +454,20 @@ fn counters_section(
         .child(chips)
         .child(input)
         .child(matches)
-        .child(div().text_color(rgb(if fits { theme.muted } else { theme.red })).text_size(px(10.)).child(count_line))
+        .child(
+            div()
+                .text_color(rgb(if fits { theme.muted } else { theme.red }))
+                .text_size(px(10.))
+                .child(count_line),
+        )
         .child(buttons);
     if let Some(s) = &st.status {
-        col = col.child(div().text_color(rgb(theme.muted)).text_size(px(10.)).child(s.clone()));
+        col = col.child(
+            div()
+                .text_color(rgb(theme.muted))
+                .text_size(px(10.))
+                .child(s.clone()),
+        );
     }
     col
 }
@@ -401,11 +479,21 @@ fn event_row(name: &str, value: &str, value_color: u32, theme: &Theme) -> impl I
         .flex_row()
         .justify_between()
         .gap_2()
-        .child(div().text_color(rgb(theme.muted)).overflow_hidden().child(name.to_string()))
-        .child(div().flex_none().text_color(rgb(value_color)).child(value.to_string()))
+        .child(
+            div()
+                .text_color(rgb(theme.muted))
+                .overflow_hidden()
+                .child(name.to_string()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(value_color))
+                .child(value.to_string()),
+        )
 }
 
-fn section_label(text: &str, theme: &Theme) -> impl IntoElement {
+pub(super) fn section_label(text: &str, theme: &Theme) -> impl IntoElement {
     div()
         .text_color(rgb(theme.muted))
         .text_size(px(10.))
@@ -475,12 +563,7 @@ fn speed_section(app: &JadeApp, theme: &Theme) -> impl IntoElement {
             } else {
                 ("±0 ms vs last".to_string(), theme.muted)
             };
-            col = col.child(
-                div()
-                    .text_color(rgb(color))
-                    .text_size(px(10.))
-                    .child(txt),
-            );
+            col = col.child(div().text_color(rgb(color)).text_size(px(10.)).child(txt));
         }
     }
     col
@@ -557,7 +640,11 @@ fn hotspots_section(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> 
                     .justify_between()
                     .text_size(px(10.))
                     .child(div().text_color(rgb(theme.muted)).child(format!("L{line}")))
-                    .child(div().text_color(rgb(theme.muted)).child(format!("{count}×"))),
+                    .child(
+                        div()
+                            .text_color(rgb(theme.muted))
+                            .child(format!("{count}×")),
+                    ),
             )
             .child(
                 // Horizontal bar: filled fraction of the hottest line.
@@ -565,7 +652,6 @@ fn hotspots_section(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> 
                     div()
                         .h(px(4.))
                         .w(gpui::relative(frac))
-                        
                         .bg(rgb(theme.accent)),
                 ),
             );
@@ -599,7 +685,6 @@ fn benchmarks_section(
                 .items_center()
                 .h(px(18.))
                 .px(px(4.))
-                
                 .bg(rgb(theme.bg))
                 .border_1()
                 .border_color(rgb(theme.accent))
@@ -611,7 +696,11 @@ fn benchmarks_section(
                         cx.notify();
                     }
                 }))
-                .child(div().text_color(rgb(theme.text)).child(naming.buffer.clone()))
+                .child(
+                    div()
+                        .text_color(rgb(theme.text))
+                        .child(naming.buffer.clone()),
+                )
                 .child(div().w(px(1.)).h(px(12.)).bg(rgb(theme.accent))),
         );
     }
@@ -656,8 +745,16 @@ fn benchmarks_section(
                     .text_color(rgb(theme.text))
                     .child(bm.name.clone()),
             )
-            .child(div().text_color(rgb(dur_color)).child(format_duration(bm.duration)))
-            .child(div().text_color(rgb(theme.muted)).child(heap_str(bm.peak_allocation)));
+            .child(
+                div()
+                    .text_color(rgb(dur_color))
+                    .child(format_duration(bm.duration)),
+            )
+            .child(
+                div()
+                    .text_color(rgb(theme.muted))
+                    .child(heap_str(bm.peak_allocation)),
+            );
         if !delta_txt.is_empty() {
             row = row.child(div().text_color(rgb(delta_color)).child(delta_txt));
         }
@@ -705,13 +802,16 @@ fn history_section(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> i
                 .justify_between()
                 .gap_1()
                 .text_size(px(10.))
-                .child(div().text_color(rgb(theme.text)).child(format!("#{}", rec.n)))
                 .child(
                     div()
-                        .flex_1()
-                        .text_color(rgb(theme.muted))
-                        .child(format!("{} ms · {}", rec.duration_ms, heap_str(rec.peak))),
+                        .text_color(rgb(theme.text))
+                        .child(format!("#{}", rec.n)),
                 )
+                .child(div().flex_1().text_color(rgb(theme.muted)).child(format!(
+                    "{} ms · {}",
+                    rec.duration_ms,
+                    heap_str(rec.peak)
+                )))
                 .child(
                     // ⚑ save-named-benchmark (§5.4).
                     div()

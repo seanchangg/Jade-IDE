@@ -256,10 +256,7 @@ pub fn parse_symbols(source: &str) -> Vec<Symbol> {
         .filter(|(_, r)| r.parent.is_none())
         .map(|(i, _)| i)
         .collect();
-    let mut out: Vec<Symbol> = roots
-        .iter()
-        .map(|&i| build(i, &raws, source))
-        .collect();
+    let mut out: Vec<Symbol> = roots.iter().map(|&i| build(i, &raws, source)).collect();
     out.sort_by_key(|s| s.line);
     out
 }
@@ -479,7 +476,12 @@ int add(int a, int b) {
         // makes line 1 empty).
         let add = find(&syms, "add").expect("add");
         let text_line = FIXTURE.lines().nth(add.line - 1).unwrap();
-        assert!(text_line.contains("int add"), "line {} = {:?}", add.line, text_line);
+        assert!(
+            text_line.contains("int add"),
+            "line {} = {:?}",
+            add.line,
+            text_line
+        );
         assert!(add.end_line > add.line, "multi-line function spans lines");
 
         // Widget class spans from its `class Widget {` line to its `};`.

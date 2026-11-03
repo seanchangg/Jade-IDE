@@ -123,7 +123,9 @@ pub fn parse(src: &str) -> Vec<Block> {
 /// `### Title` → `Title`.
 fn heading_body(line: &str) -> Option<&str> {
     let hashes = line.len() - line.trim_start_matches('#').len();
-    (1..=6).contains(&hashes).then(|| line[hashes..].trim_start())
+    (1..=6)
+        .contains(&hashes)
+        .then(|| line[hashes..].trim_start())
 }
 
 /// `- item`, `* item`, `1. item` → the body, plus whether it was numbered.
@@ -293,10 +295,7 @@ mod tests {
 
     #[test]
     fn bold_and_italic() {
-        assert_eq!(
-            parse_inline("**Loop**"),
-            vec![Span::new("Loop", bold())]
-        );
+        assert_eq!(parse_inline("**Loop**"), vec![Span::new("Loop", bold())]);
         assert_eq!(parse_inline("__Loop__"), vec![Span::new("Loop", bold())]);
         assert_eq!(parse_inline("*soft*"), vec![Span::new("soft", italic())]);
     }
@@ -366,7 +365,10 @@ mod tests {
     /// emit an empty span.
     #[test]
     fn a_trailing_marker_alone_is_harmless() {
-        assert_eq!(parse_inline("word `"), vec![Span::new("word ", Style::default())]);
+        assert_eq!(
+            parse_inline("word `"),
+            vec![Span::new("word ", Style::default())]
+        );
         assert_eq!(parse_inline("`"), vec![]);
         assert_eq!(parse_inline(""), vec![]);
         assert_eq!(parse_inline("**"), vec![]);
@@ -383,8 +385,14 @@ mod tests {
             }
             let spans = parse_inline(&full[..i]);
             let text = plain(&spans);
-            assert!(!text.contains('`'), "backtick shown at prefix {i}: {text:?}");
-            assert!(!text.contains("**"), "asterisks shown at prefix {i}: {text:?}");
+            assert!(
+                !text.contains('`'),
+                "backtick shown at prefix {i}: {text:?}"
+            );
+            assert!(
+                !text.contains("**"),
+                "asterisks shown at prefix {i}: {text:?}"
+            );
         }
     }
 

@@ -91,6 +91,15 @@ pub struct WorkspaceUi {
     /// Index into `panes` of the pane that has the keyboard.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_pane: Option<i64>,
+    /// clang-format style for ⌘S ([`crate::clang_format::FormatStyle`] token:
+    /// `"project"`, `"llvm"`, `"google"`, ..., `"off"`). Absent = project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format_style: Option<String>,
+    /// Embedded-mode settings: driver, board, board options, port, and monitor
+    /// rate (`docs/embedded-mode.md` §2.3). Absent = not an embedded project,
+    /// or detection did not run yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedded: Option<jade_build::EmbeddedSettings>,
 }
 
 /// One split pane: its tab set, active tab, and Markdown view mode.
@@ -138,6 +147,8 @@ const OWNED_KEYS: &[&str] = &[
     "markdownWidth",
     "panes",
     "focusedPane",
+    "formatStyle",
+    "embedded",
 ];
 
 /// Load Jade's UI state for a workspace (`ui` key), or the default on any error.
@@ -224,8 +235,14 @@ mod tests {
         let ui = WorkspaceUi {
             counter_events: Vec::new(),
             open_tabs: vec![
-                TabState { path: "/p/a.cpp".into(), is_dirty: false },
-                TabState { path: "/p/b.cpp".into(), is_dirty: true },
+                TabState {
+                    path: "/p/a.cpp".into(),
+                    is_dirty: false,
+                },
+                TabState {
+                    path: "/p/b.cpp".into(),
+                    is_dirty: true,
+                },
             ],
             active_tab_index: Some(1),
             file_tree_visible: Some(true),
@@ -272,6 +289,12 @@ mod tests {
                 },
             ],
             focused_pane: Some(1),
+            format_style: Some("google".into()),
+            embedded: Some(jade_build::EmbeddedSettings {
+                driver: Some("arduino".into()),
+                board: "esp32:esp32:esp32da".into(),
+                ..Default::default()
+            }),
         };
         save_to(&path, &ui);
         assert_eq!(load_from(&path), ui);
@@ -290,7 +313,10 @@ mod tests {
         .unwrap();
 
         let ui = WorkspaceUi {
-            open_tabs: vec![TabState { path: "/x.cpp".into(), is_dirty: false }],
+            open_tabs: vec![TabState {
+                path: "/x.cpp".into(),
+                is_dirty: false,
+            }],
             active_tab_index: Some(0),
             ..Default::default()
         };
@@ -393,6 +419,67 @@ mod tests {
         assert_eq!(fresh.mode, None);
         assert!(fresh.dip_switches.is_empty());
         assert_eq!(fresh.board_width, None);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// Embedded settings round-trip under the camelCase `embedded` key of `ui`
+    /// (`docs/embedded-mode.md` §2.3).
+    #[test]
+    fn embedded_settings_roundtrip() {
+        let path = tmp("emb");
+        let ui = WorkspaceUi {
+            embedded: Some(jade_build::EmbeddedSettings {
+                driver: Some("arduino".into()),
+                board: "esp32:esp32:esp32da".into(),
+                board_options: std::collections::BTreeMap::from([(
+                    "UploadSpeed".to_string(),
+                    "115200".to_string(),
+                )]),
+                port: "/dev/cu.usbserial-110".into(),
+                monitor_baud: 921600,
+            }),
+            ..Default::default()
+        };
+        save_to(&path, &ui);
+        assert_eq!(load_from(&path), ui);
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let emb = &v["ui"]["embedded"];
+        assert_eq!(
+            emb["boardOptions"]["UploadSpeed"],
+            serde_json::json!("115200")
+        );
+        assert_eq!(emb["monitorBaud"], serde_json::json!(921600));
+
+        // A save with `embedded: None` removes the key (merge-save owns it).
+        save_to(&path, &WorkspaceUi::default());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(v["ui"].get("embedded").is_none());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    /// A file with no `embedded` key loads as `None`. A partial `embedded`
+    /// object fills the missing fields with their defaults.
+    #[test]
+    fn embedded_absent_is_none_and_partial_fills_defaults() {
+        let path = tmp("emb-absent");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{ "ui": { "openTabs": [], "mode": "software" } }"#).unwrap();
+        assert_eq!(load_from(&path).embedded, None);
+
+        std::fs::write(
+            &path,
+            r#"{ "ui": { "embedded": { "driver": "idf", "board": "esp32s3" } } }"#,
+        )
+        .unwrap();
+        let emb = load_from(&path).embedded.expect("embedded present");
+        assert_eq!(emb.driver.as_deref(), Some("idf"));
+        assert_eq!(emb.board, "esp32s3");
+        assert!(emb.board_options.is_empty());
+        assert_eq!(emb.port, "");
+        assert_eq!(emb.monitor_baud, 115200);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 }

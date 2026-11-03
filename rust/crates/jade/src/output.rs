@@ -111,6 +111,9 @@ mod tests {
         assert_eq!(buf.len(), MAX_SCROLLBACK);
         // Oldest 500 evicted: first retained is line 500.
         assert_eq!(buf[0], "line 500");
-        assert_eq!(buf.last().unwrap(), &format!("line {}", MAX_SCROLLBACK + 499));
+        assert_eq!(
+            buf.last().unwrap(),
+            &format!("line {}", MAX_SCROLLBACK + 499)
+        );
     }
 }

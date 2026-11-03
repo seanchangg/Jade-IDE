@@ -4,6 +4,7 @@
 use gpui::{div, prelude::*, px, rgb, Div};
 
 pub mod asm_view;
+pub mod board_section;
 pub mod code_view;
 pub mod csv_view;
 pub mod debug_panel;
@@ -18,6 +19,8 @@ pub mod runtime_panel;
 pub mod schematic_view;
 pub mod structure_panel;
 pub mod telemetry_sidebar;
+pub mod term_commands;
+pub mod term_run;
 pub mod terminal_panel;
 pub mod training_view;
 pub mod visualize_card;

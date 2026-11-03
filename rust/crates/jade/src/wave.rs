@@ -96,7 +96,11 @@ impl WaveState {
     }
 
     fn end_time(&self) -> f64 {
-        self.file.as_ref().map(|f| f.end_time as f64).unwrap_or(0.0).max(1.0)
+        self.file
+            .as_ref()
+            .map(|f| f.end_time as f64)
+            .unwrap_or(0.0)
+            .max(1.0)
     }
 
     /// Keep the view on the dump: a small overshoot on both ends is allowed.
@@ -181,8 +185,14 @@ impl JadeApp {
         hw.wave.tb_running = true;
         hw.wave.tb_path = Some(tb.clone());
         hw.wave.error = None;
-        let tb_name = tb.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        push_output(&mut self.output, &format!("[jade] Running testbench {tb_name}"));
+        let tb_name = tb
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        push_output(
+            &mut self.output,
+            &format!("[jade] Running testbench {tb_name}"),
+        );
         self.status_line(&format!("[jade] Running {tb_name}..."));
         if explicit {
             self.output_visible = true;
@@ -213,7 +223,10 @@ impl JadeApp {
 
     /// Re-run the last testbench after a source save, quietly.
     pub fn hw_rerun_testbench(&mut self) {
-        let has_tb = self.hw.as_ref().is_some_and(|h| h.wave.tb_path.is_some() && !h.wave.tb_running);
+        let has_tb = self
+            .hw
+            .as_ref()
+            .is_some_and(|h| h.wave.tb_path.is_some() && !h.wave.tb_running);
         if has_tb {
             self.hw_run_testbench(false);
         }
@@ -259,7 +272,9 @@ impl JadeApp {
                         self.hw_load_wave(dump);
                     }
                 } else {
-                    let why = outcome.failure.unwrap_or_else(|| "testbench failed".to_string());
+                    let why = outcome
+                        .failure
+                        .unwrap_or_else(|| "testbench failed".to_string());
                     if let Some(hw) = &mut self.hw {
                         hw.wave.error = Some(why.clone());
                     }
@@ -297,11 +312,9 @@ impl JadeApp {
                         } else {
                             file.default_rows()
                         };
-                        let keep_view = hw
-                            .wave
-                            .file
-                            .as_ref()
-                            .is_some_and(|old| old.path == file.path && old.end_time == file.end_time);
+                        let keep_view = hw.wave.file.as_ref().is_some_and(|old| {
+                            old.path == file.path && old.end_time == file.end_time
+                        });
                         hw.wave.rows = rows;
                         hw.wave.error = None;
                         if let Some(c) = hw.wave.cursor {
@@ -325,9 +338,15 @@ impl JadeApp {
 
     /// "Surfer": open the current dump in the external viewer.
     pub fn hw_open_surfer(&mut self) {
-        let dump = self.hw.as_ref().and_then(|h| h.wave.file.as_ref().map(|f| f.path.clone()));
+        let dump = self
+            .hw
+            .as_ref()
+            .and_then(|h| h.wave.file.as_ref().map(|f| f.path.clone()));
         let Some(dump) = dump else {
-            self.push_toast(ToastKind::Error, "No waveform to open. Run a testbench first.");
+            self.push_toast(
+                ToastKind::Error,
+                "No waveform to open. Run a testbench first.",
+            );
             return;
         };
         match testbench::open_in_surfer(&dump) {
@@ -355,7 +374,9 @@ impl JadeApp {
     pub fn wave_toggle_scope(&mut self, scope: usize) {
         let Some(hw) = &mut self.hw else { return };
         let Some(file) = &hw.wave.file else { return };
-        let Some(sc) = file.scopes.get(scope) else { return };
+        let Some(sc) = file.scopes.get(scope) else {
+            return;
+        };
         let sigs = sc.signals.clone();
         let all_shown = sigs.iter().all(|s| hw.wave.rows.contains(s));
         if all_shown {
@@ -388,11 +409,15 @@ impl JadeApp {
     /// visible row; with no cursor, start from the left edge.
     pub fn wave_step_cursor(&mut self, dir: i32) {
         let Some(hw) = &mut self.hw else { return };
-        let Some(file) = hw.wave.file.clone() else { return };
+        let Some(file) = hw.wave.file.clone() else {
+            return;
+        };
         let from = hw.wave.cursor.unwrap_or(hw.wave.t0.max(0.0) as u64);
         let mut best: Option<u64> = None;
         for &r in &hw.wave.rows {
-            let Some(sig) = file.signals.get(r) else { continue };
+            let Some(sig) = file.signals.get(r) else {
+                continue;
+            };
             let cand = if dir > 0 {
                 let i = sig.changes.partition_point(|c| c.time <= from);
                 sig.changes.get(i).map(|c| c.time)

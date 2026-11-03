@@ -106,11 +106,7 @@ pub fn pixel_loader(t: &BeautifulTokens, pattern: LoaderPattern, elapsed_ms: u64
         for c in 0..N {
             let i = r * N + c;
             let mut cell = div().w(px(CELL)).h(px(CELL)).flex_none().bg(t.ink);
-            cell = if round {
-                cell.rounded_full()
-            } else {
-                cell
-            };
+            cell = if round { cell.rounded_full() } else { cell };
             let alpha = match ds[i] {
                 // A cell with no delay sits below the dim level so the ring
                 // reads as a ring rather than a full grid.
