@@ -193,8 +193,10 @@ pub enum ChatProviderId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChatModel {
-    #[default]
     ClaudeOpus5,
+    /// The default: every Explain is a billed request, and Sonnet answers a
+    /// question about a code fragment for less than Opus does.
+    #[default]
     ClaudeSonnet5,
     ClaudeHaiku45,
     /// Whatever the local llama-server has loaded.
@@ -239,6 +241,13 @@ impl ChatModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing in the app calls `set_model`, so the default is the model
+    /// every request with a key is billed against.
+    #[test]
+    fn the_default_is_sonnet() {
+        assert_eq!(ChatModel::default(), ChatModel::ClaudeSonnet5);
+    }
 
     /// A date suffix on any of these is a 404. Pin them with a test so a
     /// well-meaning edit cannot quietly add one.
