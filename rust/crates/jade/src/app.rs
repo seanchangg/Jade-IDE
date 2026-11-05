@@ -7444,6 +7444,38 @@ impl JadeApp {
         })
     }
 
+    /// Build the declaration outline of the file that owns the selection.
+    ///
+    /// A future for the same reason [`explain_symbols`](Self::explain_symbols)
+    /// is one: the parse walks the whole file, and on the UI thread it held
+    /// the window for as long as that took. Only the copy of the text happens
+    /// here; the parse runs on the runtime's blocking pool.
+    ///
+    /// Resolves empty for a language [`crate::structure`] does not parse.
+    fn explain_skeleton(
+        &self,
+        path: &Path,
+        language: &str,
+        rows: std::ops::RangeInclusive<usize>,
+    ) -> impl std::future::Future<Output = String> + Send + 'static {
+        // From the tab that OWNS `path` — a retry can run with another tab
+        // active.
+        let source = if crate::explain::has_skeleton(language) {
+            self.tab_by_path(path).map(|t| t.buffer.to_string())
+        } else {
+            None
+        };
+        async move {
+            let Some(source) = source else {
+                return String::new();
+            };
+            tokio::task::spawn_blocking(move || crate::explain::file_skeleton(&source, rows))
+                .await
+                // The outline is an extra: go without rather than fail.
+                .unwrap_or_default()
+        }
+    }
+
     /// Make sure SOME model can serve chat, starting the local server if that
     /// is the only option left.
     ///
@@ -7546,14 +7578,9 @@ impl JadeApp {
         let symbols = self.explain_symbols(&path, &text, start_row, range.start);
         // The file's declarations, without any bodies. A line window shows what
         // is physically near the selection; the outline shows what the file is
-        // actually made of, for a fraction of the tokens.
-        let skeleton = if crate::explain::has_skeleton(language) {
-            self.tab_by_path(&path)
-                .map(|t| crate::explain::file_skeleton(&t.buffer.to_string(), start_row..=end_row))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        // actually made of, for a fraction of the tokens. Also a future: the
+        // parse must not run here.
+        let skeleton = self.explain_skeleton(&path, language, start_row..=end_row);
         let card = {
             let sel = Selected {
                 path: &path,
@@ -7563,7 +7590,7 @@ impl JadeApp {
                 text: &text,
                 line: &line,
                 symbols: &[],
-                skeleton: &skeleton,
+                skeleton: "",
             };
             ExplainCard::new(generation, &sel, range).started_at(self.now_ms())
         };
@@ -7581,7 +7608,8 @@ impl JadeApp {
 
         let app_tx = self.app_tx.clone();
         self.runtime.spawn(async move {
-            let symbols = symbols.await;
+            // Together: the outline parse and the hovers are independent.
+            let (symbols, skeleton) = futures_util::future::join(symbols, skeleton).await;
             let sel = Selected {
                 path: &path,
                 language,
@@ -7940,13 +7968,7 @@ impl JadeApp {
 
         let language = crate::explain::language_name(&path);
         let symbols = self.explain_symbols(&path, &text, start_row, range.start);
-        let skeleton = if crate::explain::has_skeleton(language) {
-            self.tab_by_path(&path)
-                .map(|t| crate::explain::file_skeleton(&t.buffer.to_string(), start_row..=end_row))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let skeleton = self.explain_skeleton(&path, language, start_row..=end_row);
         let card = {
             let sel = Selected {
                 path: &path,
@@ -7956,7 +7978,7 @@ impl JadeApp {
                 text: &text,
                 line: &line,
                 symbols: &[],
-                skeleton: &skeleton,
+                skeleton: "",
             };
             crate::visualize::VisualizeCard::new(generation, &sel, range).started_at(self.now_ms())
         };
@@ -7972,7 +7994,7 @@ impl JadeApp {
 
         let app_tx = self.app_tx.clone();
         self.runtime.spawn(async move {
-            let symbols = symbols.await;
+            let (symbols, skeleton) = futures_util::future::join(symbols, skeleton).await;
             let sel = Selected {
                 path: &path,
                 language,

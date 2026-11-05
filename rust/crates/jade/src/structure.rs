@@ -173,9 +173,21 @@ struct Raw {
 
 /// Parse C++/Metal source into a nested outline. Returns an empty vec if the
 /// grammar/query fails to load or the parse produces no symbols.
+/// The compiled [`STRUCTURE_QUERY`], built once.
+///
+/// Compiling it analyzes the whole C++ parse table — about 45 ms, measured,
+/// against 10 ms to parse a 2,600-line header — so paying it per call made
+/// every outline cost several frames before any parsing began.
+fn structure_query() -> Option<&'static Query> {
+    static QUERY: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
+    QUERY
+        .get_or_init(|| Query::new(&tree_sitter_cpp::LANGUAGE.into(), STRUCTURE_QUERY).ok())
+        .as_ref()
+}
+
 pub fn parse_symbols(source: &str) -> Vec<Symbol> {
     let language = tree_sitter_cpp::LANGUAGE;
-    let Ok(query) = Query::new(&language.into(), STRUCTURE_QUERY) else {
+    let Some(query) = structure_query() else {
         return Vec::new();
     };
     let mut parser = tree_sitter::Parser::new();
@@ -194,7 +206,7 @@ pub fn parse_symbols(source: &str) -> Vec<Symbol> {
     let mut raws: Vec<Raw> = Vec::new();
     let mut id_to_idx: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     let mut cursor = QueryCursor::new();
-    let mut it = cursor.matches(&query, tree.root_node(), src);
+    let mut it = cursor.matches(query, tree.root_node(), src);
     while let Some(m) = it.next() {
         let mut container: Option<Node> = None;
         let mut raw_kind: Option<RawKind> = None;
