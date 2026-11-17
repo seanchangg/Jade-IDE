@@ -60,6 +60,11 @@ pub mod dim_input;
 #[path = "embedded_mode.rs"]
 pub mod embedded_mode;
 
+// The project log (docs/project-log.md). The file is `src/project_log.rs`.
+// The module nests under `crate::app` so that it can read private fields.
+#[path = "project_log.rs"]
+pub mod project_log;
+
 use crate::ai_prefs::AiPrefs;
 use crate::clang_format::{self, FormatStyle};
 use crate::editor_view::{self, EditorState};
@@ -383,6 +388,9 @@ pub enum AppEvent {
         board: String,
         ok: bool,
     },
+    /// Background work of the project log ended: a git checkpoint, a model
+    /// decision, or a Notion sync pass.
+    Log(project_log::LogEvent),
 }
 
 /// Spawns (or re-spawns) the debounced fs-watch on a root, returning an opaque
@@ -516,6 +524,9 @@ pub struct JadeApp {
     /// Persistent run store (`<workspace>/.jade/runs.db`). `None` when SQLite
     /// couldn't open — the RUNS section hides and runs simply aren't recorded.
     pub run_store: Option<RunStore>,
+    /// The project log: incidents, notes and sessions on their way to
+    /// Notion (`project_log.rs`). Off when its outbox cannot open.
+    pub log: project_log::LogState,
     /// Cached `list_runs` result for the RUNS section (refreshed after every
     /// save/delete/workspace switch — never queried per-frame).
     pub stored_runs: Vec<RunMeta>,
@@ -890,6 +901,15 @@ pub struct JadeApp {
     /// Global `xpTotal` persistence (`~/.config/jade/`, Electron-migrating).
     xp_store: crate::xp::XpStore,
 
+    // ── Edit journal (next-edit model training data) ─────────────────────────
+    /// The session's edit log. Every mutation drains through
+    /// [`after_edit`](Self::after_edit) or one of the few paths beside it.
+    pub(crate) journal: crate::edit_journal::EditJournal,
+    /// The tag the next [`after_edit`](Self::after_edit) gives its entries.
+    /// Set by the action (paste, ghost accept, ...) right before its edit;
+    /// `None` lets the journal infer typing and deletion from the edit shape.
+    journal_action: Option<crate::edit_journal::Action>,
+
     // ── Structure panel + Quick Open (Phase-4 wave 3, §5.5/§5.7) ──────────────
     /// Which view the left sidebar shows (FILES tree vs STRUCTURE outline).
     pub sidebar_tab: SidebarTab,
@@ -940,6 +960,9 @@ pub struct JadeApp {
     pub running: bool,
     pub debugging: bool,
     pub last_build: Option<BuildResult>,
+    /// The run in progress, or the last one, is a Python file
+    /// (docs/python-mode.md): its stderr is a traceback, not sanitizer text.
+    pub python_run: bool,
     last_sanitize: bool,
     last_instrument: bool,
     pub last_run: Option<RunStatus>,
@@ -1149,6 +1172,21 @@ impl JadeApp {
         })
         .detach();
 
+        // Project log tick: expire the "Log this?" prompt and read the
+        // Claude Code session files. Repaints only when something changed.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(project_log::TICK).await;
+            let alive = this.update(cx, |app, cx| {
+                if app.log_tick() {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
+
         Self::assemble(deps)
     }
 
@@ -1212,6 +1250,19 @@ impl JadeApp {
 
         // Global AI prefs (model tier + multi-line) restored across launches.
         let ai_prefs = AiPrefs::load();
+        // The edit journal writes next to the telemetry prefs when a test
+        // overrides their path, so a headless suite never logs into the
+        // developer's own `~/.config/jade/journal/`.
+        let journal_on = match std::env::var("JADE_EDIT_JOURNAL").ok().as_deref() {
+            Some("0") | Some("false") | Some("off") => false,
+            Some("1") | Some("true") | Some("on") => true,
+            _ => ai_prefs.edit_journal,
+        };
+        let journal_dir = match &deps.prefs_path {
+            Some(p) => p.parent().map(|d| d.join("journal")),
+            None => crate::edit_journal::EditJournal::default_dir(),
+        };
+        let journal = crate::edit_journal::EditJournal::new(journal_dir.filter(|_| journal_on));
         // Apply the restored tier to the backend so the first `start()` spawns the
         // right model. `set_model` records the tier when nothing is running yet
         // (and no-ops for the default Fast), so this is safe before AI is enabled.
@@ -1228,6 +1279,16 @@ impl JadeApp {
             .map_err(|e| eprintln!("[jade] run store unavailable: {e}"))
             .ok();
 
+        // The project log. A test (`prefs_path` set) keeps its prefs next to
+        // the telemetry prefs and reads no keychain and no `~/.claude`.
+        let log = {
+            let prefs = match &deps.prefs_path {
+                Some(p) => crate::log_prefs::LogPrefs::load_from(&p.with_file_name("log-test.json")),
+                None => crate::log_prefs::LogPrefs::load(),
+            };
+            project_log::LogState::new(&deps.workspace_root, opened, prefs, deps.prefs_path.is_some())
+        };
+
         // Visualize render cache (§4.15): keep the newest 20 per workspace.
         // One directory scan at startup; a missing cache dir is a no-op.
         jade_build::manim::prune_cache(
@@ -1240,6 +1301,7 @@ impl JadeApp {
             registry: TelemetryRegistry::new(),
             training: TrainingData::new(),
             run_store,
+            log,
             stored_runs: Vec::new(),
             run_overlays: Vec::new(),
             pending_run: None,
@@ -1407,6 +1469,9 @@ impl JadeApp {
             xp: crate::xp::XpState::new(xp_total),
             xp_store,
 
+            journal,
+            journal_action: None,
+
             sidebar_tab: SidebarTab::Files,
             sidebar_collapsed: false,
             quick_open: None,
@@ -1426,6 +1491,7 @@ impl JadeApp {
             running: false,
             debugging: false,
             last_build: None,
+            python_run: false,
             last_sanitize: false,
             last_instrument: false,
             last_run: None,
@@ -1551,6 +1617,8 @@ impl JadeApp {
         app.refresh_stored_runs();
         app.declare_loaded_timer_groups();
         app.seed_registry_from_prefs();
+        // Push what the last session left in the outbox.
+        app.log_sync();
         app
     }
 
@@ -1572,6 +1640,7 @@ impl JadeApp {
             }
             AppEvent::BuildOutput(line) => push_output(&mut self.output, &line),
             AppEvent::BuildDone(res) => self.on_build_done(res),
+            AppEvent::Log(ev) => self.on_log_event(ev),
             AppEvent::Run(ev) => self.on_run_event(ev),
             AppEvent::RunDone(res) => self.on_run_done(res),
             AppEvent::Debug(ev) => self.on_debug_event(ev),
@@ -2098,6 +2167,8 @@ impl JadeApp {
                 );
             }
         }
+        // After the errors are in the output panel: the log keeps its tail.
+        self.log_build_done(&res);
         // An embedded build has its own follow-up: the size report, the
         // clangd index, and the Run chain (docs/embedded-mode.md §3.7).
         if let Some((root, driver)) = self.embedded_build_root.take() {
@@ -2224,6 +2295,12 @@ impl JadeApp {
         // studio). `training.current` still holds this run — the ghost-snapshot
         // clear happens at the *next* run's start.
         self.persist_finished_run(Some(ms as i64), Some(res.exit_code as i64));
+        self.log_run_done(
+            jade_log::Phase::Run,
+            res.exit_code,
+            res.signal,
+            res.sanitizer_output.as_deref(),
+        );
 
         // ── Runtime panel bookkeeping (§5.4) ──
         // vs-last delta is measured against the previous run (before we push).
@@ -2255,7 +2332,14 @@ impl JadeApp {
         self.error_line = None;
         if res.exit_code != 0 {
             if let Some(san) = &res.sanitizer_output {
-                self.error_line = parse_error_line(san);
+                self.error_line = if self.python_run {
+                    // The traceback frame in the active file, if there is one.
+                    jade_build::python::traceback_frame(san, &self.workspace_root)
+                        .filter(|(file, _)| self.active_file.as_deref() == Some(file.as_path()))
+                        .map(|(_, line)| line)
+                } else {
+                    parse_error_line(san)
+                };
             }
         }
         if res.exit_code == 0 {
@@ -2270,7 +2354,8 @@ impl JadeApp {
             self.status_line("[jade] Memory tracked via malloc interposer");
         }
         // Push the sanitizer summary lines to the output panel (deliverable §3).
-        if let Some(san) = &res.sanitizer_output {
+        // The stderr of a Python run is already there, line by line.
+        if let Some(san) = res.sanitizer_output.as_ref().filter(|_| !self.python_run) {
             for line in san.lines().take(60) {
                 push_output(&mut self.output, line);
             }
@@ -2324,6 +2409,7 @@ impl JadeApp {
                     .as_ref()
                     .map(|p| (crate::run_store::now_epoch() - p.started_epoch).max(0) * 1000);
                 self.persist_finished_run(dur, Some(code as i64));
+                self.log_run_done(jade_log::Phase::Debug, code, None, None);
                 self.status_line(&format!("[jade] debug exited ({code})"));
             }
         }
@@ -2444,6 +2530,7 @@ impl JadeApp {
             args: Vec::new(),
             enable_sanitizers: false,
             enable_instrumentation: false,
+            plain: false,
             cwd: self
                 .last_build
                 .as_ref()
@@ -2464,6 +2551,7 @@ impl JadeApp {
                 executed_lines: HashMap::new(),
                 sanitizer_output: None,
                 interpose_active: false,
+                signal: None,
                 instrumentation_summary: None,
             });
             let _ = tx.send(AppEvent::RunDone(res));
@@ -2672,7 +2760,96 @@ impl JadeApp {
             self.start_embedded(embedded_mode::EmbeddedTask::Build);
             return;
         }
+        if let Some(file) = self.python_file() {
+            self.start_python_check(file);
+            return;
+        }
         self.start_build(Vec::new(), false, false);
+    }
+
+    /// The active file, when Build and Run handle it as Python
+    /// (docs/python-mode.md): a `.py` file in software mode, outside an
+    /// embedded project.
+    pub fn python_file(&self) -> Option<PathBuf> {
+        if self.mode == AppMode::Hardware || self.embedded_project.is_some() {
+            return None;
+        }
+        self.active_file
+            .clone()
+            .filter(|f| jade_build::python::is_python(f))
+    }
+
+    /// The directory that a Python file runs from: the workspace, or the
+    /// directory of a file that is outside the workspace.
+    fn python_root(&self, file: &Path) -> PathBuf {
+        if file.starts_with(&self.workspace_root) {
+            return self.workspace_root.clone();
+        }
+        file.parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.workspace_root.clone())
+    }
+
+    /// Build for a Python file: a syntax check. The result comes back as a
+    /// `BuildDone`, so the errors, the toast, and the project log are the
+    /// same as for a compiled build.
+    fn start_python_check(&mut self, file: PathBuf) {
+        if self.building {
+            return;
+        }
+        self.building = true;
+        self.log_started();
+        self.output_visible = true;
+        self.bottom_closing = false;
+        self.bottom_view = BottomView::Output;
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.status_line(&format!("[jade] Checking {name}..."));
+
+        let root = self.python_root(&file);
+        let tx = self.app_tx.clone();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let ftx = tx.clone();
+        self.runtime.spawn(async move {
+            while let Some(line) = out_rx.recv().await {
+                let _ = ftx.send(AppEvent::BuildOutput(line));
+            }
+        });
+        self.runtime.spawn(async move {
+            let res = jade_build::python::check(&file, &root, &out_tx).await;
+            drop(out_tx);
+            let _ = tx.send(AppEvent::BuildDone(res));
+        });
+    }
+
+    /// Run for a Python file: start the interpreter on the file as it is on
+    /// disk. No build comes first.
+    fn launch_python(&mut self, file: PathBuf) {
+        if self.running || self.discovery_active {
+            return;
+        }
+        let root = self.python_root(&file);
+        let Some(python) = jade_build::python::interpreter(&root) else {
+            self.status_line("[jade] No python3 found. Install Python 3, or point JADE_PYTHON at one.");
+            return;
+        };
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cfg = RunConfig {
+            executable: python,
+            // `-u`: no output buffer, so the lines show while the file runs.
+            args: vec!["-u".to_string(), file.to_string_lossy().into_owned()],
+            enable_sanitizers: false,
+            enable_instrumentation: false,
+            cwd: Some(root),
+            plain: true,
+        };
+        self.begin_run(&name, &format!("python {name}"), cfg);
+        self.python_run = true;
     }
 
     fn start_build(&mut self, flags: Vec<String>, sanitize: bool, instrument: bool) -> bool {
@@ -2684,6 +2861,7 @@ impl JadeApp {
             return false;
         }
         self.building = true;
+        self.log_started();
         self.mem.reset(); // resetMemoryTracking at build time (app.ts:1024)
         self.output_visible = true;
         self.bottom_closing = false; // cancel a mid-slide close
@@ -2755,6 +2933,11 @@ impl JadeApp {
             self.start_embedded(embedded_mode::EmbeddedTask::Run);
             return false;
         }
+        // A Python file needs no build, and tracking does not apply to it.
+        if let Some(file) = self.python_file() {
+            self.launch_python(file);
+            return false;
+        }
         if self.last_build.is_none() {
             self.status_line("[jade] Build first");
             return false;
@@ -2790,31 +2973,10 @@ impl JadeApp {
         if self.running {
             return;
         }
-        self.running = true;
-        self.run_started = Some(Instant::now()); // drive the live SPEED tick
-        self.error_line = None; // clear any prior run's error line
-        self.training.clear(); // fresh charts per run (compare via RUNS overlays)
-                               // (preview_images prunes on the next render — dropping textures needs
-                               // the window, see ensure_preview_images.)
-        self.mem.reset(); // reset run-memory state
-        self.output.clear(); // fresh OUTPUT scrollback per run
-        self.output_stick = true; // a new run always starts following the tail
-        self.output_visible = true;
-        self.bottom_closing = false;
-        self.bottom_view = BottomView::Output; // run output/exit status lands here
         let name = exe
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        // Launch context for the run store; consumed by `persist_finished_run`
-        // in `on_run_done` (captures start time + git sha *before* the run).
-        self.pending_run = Some(PendingRun::begin(
-            name.clone(),
-            KIND_RUN,
-            &self.workspace_root,
-        ));
-        self.status_line(&format!("[jade] Running ./{name}..."));
-
         let cfg = RunConfig {
             executable: exe,
             args: Vec::new(),
@@ -2829,7 +2991,38 @@ impl JadeApp {
                 .as_ref()
                 .and_then(|b| b.project_root.clone())
                 .or_else(|| Some(self.workspace_root.clone())),
+            plain: false,
         };
+        self.begin_run(&name, &format!("./{name}"), cfg);
+    }
+
+    /// Start `cfg` as the current run: reset the per-run state, then forward
+    /// the events of the process. `name` goes to the run store; `shown` goes
+    /// to the status line.
+    fn begin_run(&mut self, name: &str, shown: &str, cfg: RunConfig) {
+        self.running = true;
+        self.python_run = false;
+        self.log_started();
+        self.run_started = Some(Instant::now()); // drive the live SPEED tick
+        self.error_line = None; // clear any prior run's error line
+        self.training.clear(); // fresh charts per run (compare via RUNS overlays)
+                               // (preview_images prunes on the next render — dropping textures needs
+                               // the window, see ensure_preview_images.)
+        self.mem.reset(); // reset run-memory state
+        self.output.clear(); // fresh OUTPUT scrollback per run
+        self.output_stick = true; // a new run always starts following the tail
+        self.output_visible = true;
+        self.bottom_closing = false;
+        self.bottom_view = BottomView::Output; // run output/exit status lands here
+        // Launch context for the run store; consumed by `persist_finished_run`
+        // in `on_run_done` (captures start time + git sha *before* the run).
+        self.pending_run = Some(PendingRun::begin(
+            name.to_string(),
+            KIND_RUN,
+            &self.workspace_root,
+        ));
+        self.status_line(&format!("[jade] Running {shown}..."));
+
         let engine = self.engine.clone();
         let tx = self.app_tx.clone();
         self.runtime.spawn(async move {
@@ -2844,6 +3037,7 @@ impl JadeApp {
                 executed_lines: HashMap::new(),
                 sanitizer_output: None,
                 interpose_active: false,
+                signal: None,
                 instrumentation_summary: None,
             });
             let _ = tx.send(AppEvent::RunDone(res));
@@ -2881,6 +3075,11 @@ impl JadeApp {
             self.status_line("[jade] Debug does not apply to an embedded project");
             return false;
         }
+        if self.python_file().is_some() {
+            // docs/python-mode.md: no debugger for Python in the first pass.
+            self.status_line("[jade] Debug does not apply to a Python file");
+            return false;
+        }
         if self.active_file.is_none() {
             self.status_line("[jade] No active file — pass --file or --project");
             return false;
@@ -2910,6 +3109,7 @@ impl JadeApp {
             });
         }
         self.building = true;
+        self.log_started();
         self.debugging = true;
         self.mem.reset();
         // Each debug session is its own run: reset the charts (the Run path
@@ -2996,6 +3196,8 @@ impl JadeApp {
     /// Stop everything (deliverable §3): kill the run, stop the debug session,
     /// reset lifecycle state.
     pub fn action_stop(&mut self) {
+        // The run that this kills is not a failure for the project log.
+        self.log_stop_requested();
         self.engine.stop();
         if let Some(driver) = self.driver.clone() {
             self.runtime.spawn(async move {
@@ -3297,6 +3499,10 @@ impl JadeApp {
         self.run_overlays.clear();
         self.pending_run = None;
         self.refresh_stored_runs();
+        // The project log is per-workspace too: its outbox, its open
+        // incident, its Claude Code sessions.
+        self.log.open(&dir, true);
+        self.log_sync();
 
         // Restore this folder's persisted `ui` blob (§1.2), same fields startup
         // reads: breakpoints / benchmarks / ai toggle / terminal visibility.
@@ -3784,6 +3990,7 @@ impl JadeApp {
         }) else {
             return;
         };
+        self.journal_action = Some(crate::edit_journal::Action::Replace);
         let record = self.with_edit(|b| b.edit(range.clone(), &replacement));
         self.after_edit(record, cx);
         // Rescan the changed text and jump to the first match past the insertion,
@@ -3814,6 +4021,7 @@ impl JadeApp {
         }) else {
             return;
         };
+        self.journal_action = Some(crate::edit_journal::Action::Replace);
         let record = self.with_edit(|b| b.batch_edit(edits));
         self.after_edit(record, cx);
         self.find_recompute();
@@ -5001,8 +5209,11 @@ impl JadeApp {
         self.hover_target = None;
         self.hover_gen += 1;
         let now = self.now_ms();
+        let action = self.journal_action.take();
+        let journal = &mut self.journal;
         let payload = self.editor.active_tab_mut().map(|tab| {
             tab.on_edited(now);
+            journal.record(now, &tab.path, &mut tab.buffer, action);
             (
                 tab.path.clone(),
                 tab.lsp_opened,
@@ -5167,6 +5378,15 @@ impl JadeApp {
                     }
                     for i in sync_fired {
                         changed |= app.sync_detect(i);
+                    }
+                    // Journal housekeeping on the same tick: write a typing
+                    // run that went quiet, and drain any mutation that landed
+                    // on a tab outside the usual edit paths.
+                    app.journal.idle(now);
+                    for tab in app.editor.tabs.iter_mut() {
+                        if !tab.buffer.journal_is_empty() {
+                            app.journal.record(now, &tab.path, &mut tab.buffer, None);
+                        }
                     }
                     if changed {
                         cx.notify();
@@ -5352,6 +5572,7 @@ impl JadeApp {
         match sug {
             sync::SyncSuggestion::SimilarLines { from, to, .. } => {
                 // One batch edit on the active buffer: one undo group.
+                self.journal_action = Some(crate::edit_journal::Action::Sync);
                 let record = self.with_edit(|b| {
                     b.group_boundary();
                     let text = b.to_string();
@@ -5471,6 +5692,12 @@ impl JadeApp {
                 tab.buffer.group_boundary();
                 let record = tab.buffer.batch_edit(edits);
                 tab.on_edited(now);
+                self.journal.record(
+                    now,
+                    &tab.path,
+                    &mut tab.buffer,
+                    Some(crate::edit_journal::Action::Sync),
+                );
                 tab.sync_snapshot = tab.buffer.to_string();
                 let payload = (
                     tab.path.clone(),
@@ -5531,6 +5758,8 @@ impl JadeApp {
                 if let Some(tab) = self.editor.tab_mut_for(&path) {
                     tab.buffer.mark_saved();
                 }
+                let now = self.now_ms();
+                self.journal.save(now, &path, &text);
                 self.lsp_did_save(&path);
                 self.status_line(&format!("[jade] Saved {}", path.display()));
                 // Hardware mode: a saved HDL source rebuilds the simulation
@@ -5577,11 +5806,18 @@ impl JadeApp {
             clang_format::Outcome::NoConfig | clang_format::Outcome::Unchanged => return None,
         };
         let now = self.now_ms();
+        let journal = &mut self.journal;
         let payload = self.editor.active_tab_mut().map(|tab| {
             let len = tab.buffer.len_bytes();
             let record = tab.buffer.edit(0..len, &formatted);
             tab.buffer.set_caret(cursor);
             tab.on_edited(now);
+            journal.record(
+                now,
+                &tab.path,
+                &mut tab.buffer,
+                Some(crate::edit_journal::Action::Format),
+            );
             (
                 tab.lsp_opened,
                 tab.lsp_version(),
@@ -5613,6 +5849,7 @@ impl JadeApp {
     /// with a full-text `didChange`.
     fn editor_history(&mut self, undo: bool, cx: &mut Context<Self>) {
         let now = self.now_ms();
+        let journal = &mut self.journal;
         let payload = self.editor.active_tab_mut().and_then(|tab| {
             let changed = if undo {
                 tab.buffer.undo()
@@ -5623,6 +5860,12 @@ impl JadeApp {
                 return None;
             }
             tab.on_edited(now);
+            let action = if undo {
+                crate::edit_journal::Action::Undo
+            } else {
+                crate::edit_journal::Action::Redo
+            };
+            journal.record(now, &tab.path, &mut tab.buffer, Some(action));
             Some((
                 tab.path.clone(),
                 tab.lsp_opened,
@@ -5684,12 +5927,25 @@ impl JadeApp {
     fn editor_copy(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.journal_copy();
+        }
+    }
+
+    /// Log the active selection as a copy source, so a later paste of the
+    /// same text can be traced back to where it came from.
+    fn journal_copy(&mut self) {
+        let now = self.now_ms();
+        if let Some(tab) = self.editor.active_tab() {
+            let range = tab.buffer.selection().range();
+            self.journal.copy(now, &tab.path, range);
         }
     }
 
     fn editor_cut(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.journal_copy();
+            self.journal_action = Some(crate::edit_journal::Action::Cut);
             let r = self.with_edit(|b| b.delete_backward());
             self.after_edit(r, cx);
         }
@@ -5699,6 +5955,7 @@ impl JadeApp {
         let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
             return;
         };
+        self.journal_action = Some(crate::edit_journal::Action::Paste);
         let r = self.with_edit(|b| b.insert_text(&text));
         self.after_edit(r, cx);
     }
@@ -6153,6 +6410,7 @@ impl JadeApp {
         let Some(item) = item else {
             return;
         };
+        self.journal_action = Some(crate::edit_journal::Action::Complete);
         let record = match self.editor.active_tab_mut() {
             Some(tab) => {
                 let caret = tab.buffer.selection().caret();
@@ -6450,6 +6708,7 @@ impl JadeApp {
             return;
         };
         self.completion = None;
+        self.journal_action = Some(crate::edit_journal::Action::Ghost);
         let record = self.with_edit(|b| b.insert_text(&g.text));
         self.after_edit(record, cx);
     }
@@ -6480,6 +6739,7 @@ impl JadeApp {
         }
         // Same reason as `ghost_accept`: the popup was filtered for the old caret.
         self.completion = None;
+        self.journal_action = Some(crate::edit_journal::Action::GhostWord);
         let record = self.with_edit(|b| b.insert_text(&word));
         self.after_edit(record, cx);
     }
@@ -8339,6 +8599,11 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        // The quick note owns text input while it is open: every method of
+        // this impl hands over to the note first (`project_log.rs`).
+        if self.log.note.is_some() {
+            return self.note_text_for_range(range_utf16, adjusted);
+        }
         let tab = self.editor.active_tab()?;
         let text = tab.buffer.to_string();
         let s = editor_view::doc_utf16_to_byte(&tab.buffer, range_utf16.start).min(text.len());
@@ -8357,6 +8622,9 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if self.log.note.is_some() {
+            return self.note_selected_range();
+        }
         let tab = self.editor.active_tab()?;
         let sel = tab.buffer.selection();
         let range = editor_view::byte_to_doc_utf16(&tab.buffer, sel.start())
@@ -8372,6 +8640,9 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
+        if self.log.note.is_some() {
+            return self.note_marked_range();
+        }
         let tab = self.editor.active_tab()?;
         let m = tab.marked.clone()?;
         Some(
@@ -8381,6 +8652,11 @@ impl EntityInputHandler for JadeApp {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.log.note.is_some() {
+            self.note_unmark();
+            cx.notify();
+            return;
+        }
         if let Some(tab) = self.editor.active_tab_mut() {
             tab.marked = None;
         }
@@ -8394,6 +8670,11 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.log.note.is_some() {
+            self.note_replace(range_utf16, text, false);
+            cx.notify();
+            return;
+        }
         let record = self.editor.active_tab_mut().map(|tab| {
             let range = range_utf16
                 .map(|r| {
@@ -8440,6 +8721,11 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.log.note.is_some() {
+            self.note_replace(range_utf16, new_text, true);
+            cx.notify();
+            return;
+        }
         let record = self.editor.active_tab_mut().map(|tab| {
             let range = range_utf16
                 .map(|r| {
@@ -8470,6 +8756,9 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.log.note.is_some() {
+            return self.note_bounds(element_bounds);
+        }
         let tab = self.editor.active_tab()?;
         let byte = editor_view::doc_utf16_to_byte(&tab.buffer, range_utf16.start);
         let p = tab.buffer.offset_to_point(byte);
@@ -8708,7 +8997,11 @@ impl Render for JadeApp {
         // no Window; this render does). Skipped while an overlay owns input.
         if self.pending_editor_focus {
             self.pending_editor_focus = false;
-            if self.quick_open.is_none() && self.find.is_none() {
+            if self.quick_open.is_none()
+                && self.find.is_none()
+                && self.log.note.is_none()
+                && self.log.settings.is_none()
+            {
                 if let Some(h) = &self.editor_focus {
                     h.focus(window, cx);
                 }
@@ -8859,6 +9152,21 @@ impl Render for JadeApp {
                     }
                     "p" if m.platform => {
                         app.toggle_quick_open();
+                        cx.notify();
+                    }
+                    // ⌘⇧K / ⌘⇧J answer the project log's "Log this?" prompt.
+                    // Bound only while it shows, and before ⌘L below.
+                    "k" if m.platform && m.shift && !app.log.asks.is_empty() => {
+                        app.log_answer(Some(true));
+                        cx.notify();
+                    }
+                    "j" if m.platform && m.shift && !app.log.asks.is_empty() => {
+                        app.log_answer(Some(false));
+                        cx.notify();
+                    }
+                    // ⌘L: the quick note for the project log.
+                    "l" if m.platform && !m.shift && app.workspace_opened => {
+                        app.toggle_note();
                         cx.notify();
                     }
                     // ⌘\ splits the editor (also bound in the editor path;
@@ -9162,6 +9470,37 @@ impl Render for JadeApp {
             root = root.child(overlay);
         }
 
+        // Project log quick note (⌘L): focused so that its keys, and the
+        // system text input (Dictation), land on the field.
+        if self.log.note.is_some() {
+            let focus = self
+                .log
+                .note_focus
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
+            if !focus.is_focused(window) {
+                focus.focus(window, cx);
+            }
+            root = root.child(crate::panels::log_popup::overlay(self, focus, cx));
+        }
+        // Project log settings menu: focused, because its two fields are
+        // captured-keystroke buffers.
+        if self.log.settings.is_some() {
+            let focus = self
+                .log
+                .settings_focus
+                .get_or_insert_with(|| cx.focus_handle())
+                .clone();
+            if !focus.is_focused(window) {
+                focus.focus(window, cx);
+            }
+            root = root.child(crate::panels::log_popup::settings_menu(self, focus, cx));
+        }
+        // Project log "Log this?" prompt. It takes no focus.
+        if !self.log.asks.is_empty() {
+            root = root.child(crate::panels::log_popup::ask_prompt(self, cx));
+        }
+
         // Pre-run tracking panel: pick timers/buffers before Run/Debug launches.
         // Focused so Esc/Enter land on the overlay, not the editor.
         if self.pre_run.is_some() {
@@ -9374,6 +9713,15 @@ fn embedded_action_bar(
             false,
             cx,
             |a, _| a.action_stop(),
+        ))
+        // Project log settings for the open directory (Notion URL, token).
+        .child(icon_btn(
+            "btn-log",
+            "book-open",
+            theme,
+            app.log.settings.is_some(),
+            cx,
+            |a, _| a.toggle_log_settings(),
         ))
         .child(icon_btn(
             "btn-ai",
@@ -9621,7 +9969,7 @@ fn software_action_bar(
 ) -> gpui::AnyElement {
     // An embedded Run builds first (docs/embedded-mode.md §3.7), so it needs
     // no earlier build.
-    let can_run = app.can_run() || app.embedded_project.is_some();
+    let can_run = app.can_run() || app.embedded_project.is_some() || app.python_file().is_some();
     let build_label = if app.building { "Building…" } else { "Build" }.to_string();
     let run_label = if app.running { "Running…" } else { "Run" }.to_string();
     let ai_active = matches!(app.ai_status.state, AiState::Ready);
@@ -9681,6 +10029,15 @@ fn software_action_bar(
             |a, cx| {
                 a.toggle_md_preview(cx) // markdownVisible
             },
+        ))
+        // Quick note for the project log (⌘L).
+        .child(icon_btn(
+            "tgl-note",
+            "notebook-pen",
+            theme,
+            app.log.note.is_some(),
+            cx,
+            |a, _| a.toggle_note(),
         ));
 
     // Diagnostic pills (always visible, zero included — screenshot center-left).
@@ -9785,6 +10142,15 @@ fn software_action_bar(
         // The former standalone AI toggles (ghost/eye, multiline/layers) plus the
         // model selector now live in the sparkle popover (see `ai_menu`), matching
         // the old Jade's single AI menu.
+        // Project log settings for the open directory (Notion URL, token).
+        .child(icon_btn(
+            "btn-log",
+            "book-open",
+            theme,
+            app.log.settings.is_some(),
+            cx,
+            |a, _| a.toggle_log_settings(),
+        ))
         .child(icon_btn(
             "btn-ai",
             "sparkles",
@@ -11575,6 +11941,10 @@ fn status_bar(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl I
         right = right
             .child(metric("CPU", v.cpu, v.cpu_level, theme))
             .child(metric("GPU", v.gpu, v.gpu_level, theme));
+    }
+    // The project log's Notion state. A click opens the database.
+    if app.log.enabled() {
+        right = right.child(crate::panels::log_popup::status_item(app, cx, theme));
     }
     // The clang-format style for ⌘S, shown only while a C-family or Metal
     // file is active. A click opens the picker above the bar.

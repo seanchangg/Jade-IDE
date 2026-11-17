@@ -128,6 +128,49 @@ impl EditRecord {
     }
 }
 
+/// One text mutation as the edit journal records it: the ops of one
+/// transaction (or one undo/redo) plus the selections around it. The journal
+/// is the raw material for the next-edit model, so it keeps the removed text
+/// as well as the inserted text — the undo stack has both, the LSP record
+/// has only the new text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalEntry {
+    /// The buffer version after this mutation.
+    pub version: u64,
+    /// What happened: a forward edit, an undo, or a redo.
+    pub kind: JournalKind,
+    /// The ops in forward order. Each `start` is a byte offset in the buffer
+    /// state produced by the earlier ops of the same entry, so replaying them
+    /// in order reproduces the mutation and reverting them in reverse order
+    /// restores the text before it.
+    pub ops: Vec<JournalOp>,
+    /// Selections before the mutation.
+    pub before: Vec<Selection>,
+    /// Selections after the mutation.
+    pub after: Vec<Selection>,
+}
+
+/// One op of a [`JournalEntry`]: replace `old` at `start` with `new`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalOp {
+    pub start: usize,
+    pub old: String,
+    pub new: String,
+}
+
+/// The direction of a [`JournalEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalKind {
+    Edit,
+    Undo,
+    Redo,
+}
+
+/// The journal keeps at most this many entries that nobody has drained. The
+/// editor drains after every mutation, so the cap only guards buffers that
+/// live outside the editor (tests, snapshots).
+pub const JOURNAL_CAP: usize = 512;
+
 /// One reversible text op within an undo group. `start` is the byte offset in
 /// the buffer state produced by all *earlier* ops in the same group (so forward
 /// replay applies ops in order, and undo replays inverses in reverse).

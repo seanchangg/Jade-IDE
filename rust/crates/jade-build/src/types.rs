@@ -72,6 +72,10 @@ pub struct RunConfig {
     /// resolve like they do in CLion — otherwise the binary runs from
     /// `cmake-build-*/` and can't find its sibling data files.
     pub cwd: Option<PathBuf>,
+    /// The executable is an interpreter (Python), not a program that Jade
+    /// built. No dylib goes into the process: the malloc interposer would
+    /// report each allocation of the interpreter itself.
+    pub plain: bool,
 }
 
 /// Whether a memory event is an allocation or a free.
@@ -164,6 +168,11 @@ pub struct RunResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sanitizer_output: Option<String>,
     pub interpose_active: bool,
+    /// The signal that ended the process, when it did not exit by itself:
+    /// a crash (SIGSEGV, SIGABRT) or a kill. `exit_code` is -1 then, the
+    /// same as for a failed launch, so this field is what tells them apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instrumentation_summary: Option<InstrumentationSummary>,
 }

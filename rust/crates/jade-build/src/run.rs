@@ -64,6 +64,7 @@ fn error_result(start: Instant, msg: String) -> RunResult {
         executed_lines: HashMap::new(),
         sanitizer_output: Some(msg),
         interpose_active: false,
+        signal: None,
         instrumentation_summary: None,
     }
 }
@@ -101,11 +102,11 @@ async fn run_task(
     // Metal probe is safe with ASan → always attempted (build-runner.ts:592-608).
     let mut dylibs: Vec<&str> = Vec::new();
     let mut interpose_active = false;
-    if !cfg.enable_sanitizers && ensure_interpose_dylib(&config.interpose_c) {
+    if !cfg.plain && !cfg.enable_sanitizers && ensure_interpose_dylib(&config.interpose_c) {
         dylibs.push(INTERPOSE_DYLIB);
         interpose_active = true;
     }
-    if ensure_probe_dylib(&config.probe_mm) {
+    if !cfg.plain && ensure_probe_dylib(&config.probe_mm) {
         dylibs.push(PROBE_DYLIB);
     }
     if !dylibs.is_empty() {
@@ -172,7 +173,9 @@ async fn run_task(
     // Flush anything the interval didn't (partial-line already handled by lines()).
     flush_batch(&mut alloc_batch, &events_tx);
 
-    let exit_code = child.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
+    let status = child.wait().await.ok();
+    let exit_code = status.and_then(|s| s.code()).unwrap_or(-1);
+    let signal = status.and_then(|s| std::os::unix::process::ExitStatusExt::signal(&s));
 
     // ── Post-exit ASan parsing ──
     if cfg.enable_sanitizers && !sanitizer_output.is_empty() {
@@ -221,6 +224,7 @@ async fn run_task(
             Some(sanitizer_output)
         },
         interpose_active,
+        signal,
         instrumentation_summary,
     }
 }

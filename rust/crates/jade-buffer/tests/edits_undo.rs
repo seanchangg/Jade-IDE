@@ -313,3 +313,44 @@ fn a_programmatic_edit_stays_a_separate_group() {
     assert!(b.undo());
     assert_eq!(b.to_string(), "ab");
 }
+
+#[test]
+fn the_journal_records_every_mutation_with_both_texts() {
+    use jade_buffer::{JournalKind, JournalOp};
+    let mut b = Buffer::from_text("abc");
+    b.set_caret(3);
+    b.type_char('d');
+    b.edit(0..1, "Z");
+    assert!(b.undo());
+    assert!(b.redo());
+    let j = b.take_journal();
+    assert!(b.journal_is_empty(), "take drains");
+    let kinds: Vec<JournalKind> = j.iter().map(|e| e.kind).collect();
+    assert_eq!(
+        kinds,
+        [JournalKind::Edit, JournalKind::Edit, JournalKind::Undo, JournalKind::Redo]
+    );
+    let versions: Vec<u64> = j.iter().map(|e| e.version).collect();
+    assert_eq!(versions, [1, 2, 3, 4], "one version per entry");
+    assert_eq!(
+        j[1].ops,
+        vec![JournalOp { start: 0, old: "a".into(), new: "Z".into() }]
+    );
+    // The undo is the inverse op; the redo repeats the forward op.
+    assert_eq!(
+        j[2].ops,
+        vec![JournalOp { start: 0, old: "Z".into(), new: "a".into() }]
+    );
+    assert_eq!(j[3].ops, j[1].ops);
+    assert_eq!(j[1].before, vec![Selection::at(4)]);
+    assert_eq!(j[1].after, vec![Selection::at(1)]);
+    // Replaying the ops from the start reproduces the text.
+    let mut text = String::from("abc");
+    for e in &j {
+        for op in &e.ops {
+            assert_eq!(&text[op.start..op.start + op.old.len()], op.old);
+            text.replace_range(op.start..op.start + op.old.len(), &op.new);
+        }
+    }
+    assert_eq!(text, b.to_string());
+}

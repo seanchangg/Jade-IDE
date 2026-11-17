@@ -14,6 +14,7 @@ pub mod file_tree;
 pub mod md_view;
 pub mod metric_popout;
 pub mod pre_run;
+pub mod log_popup;
 pub mod quick_open;
 pub mod runtime_panel;
 pub mod schematic_view;

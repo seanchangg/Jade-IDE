@@ -11,7 +11,8 @@ use std::ops::Range;
 use ropey::Rope;
 
 use crate::edit::{
-    Clock, EditKind, EditOp, EditRecord, LspChange, SystemClock, UndoGroup, UndoStack, COALESCE_MS,
+    Clock, EditKind, EditOp, EditRecord, JournalEntry, JournalKind, JournalOp, LspChange,
+    SystemClock, UndoGroup, UndoStack, COALESCE_MS, JOURNAL_CAP,
 };
 use crate::point::{LspPosition, Point};
 use crate::selection::{CursorSet, Selection};
@@ -48,6 +49,9 @@ pub struct Buffer {
     version: u64,
     saved_version: u64,
     clock: Box<dyn Clock>,
+    /// Mutations nobody has drained yet, oldest first. See
+    /// [`Buffer::take_journal`].
+    journal: Vec<JournalEntry>,
 }
 
 impl Buffer {
@@ -63,6 +67,7 @@ impl Buffer {
             version: 0,
             saved_version: 0,
             clock: Box::new(SystemClock::default()),
+            journal: Vec::new(),
         }
     }
 
@@ -76,7 +81,43 @@ impl Buffer {
             version: 0,
             saved_version: 0,
             clock,
+            journal: Vec::new(),
         }
+    }
+
+    // ---- edit journal ---------------------------------------------------
+
+    /// Take every mutation since the last call, oldest first. Each forward
+    /// edit, undo, and redo adds one entry, so the entries' versions run
+    /// consecutively. The editor drains this after every mutation and writes
+    /// the entries to the on-disk edit journal.
+    pub fn take_journal(&mut self) -> Vec<JournalEntry> {
+        std::mem::take(&mut self.journal)
+    }
+
+    /// True when [`Buffer::take_journal`] would return nothing.
+    pub fn journal_is_empty(&self) -> bool {
+        self.journal.is_empty()
+    }
+
+    fn journal_push(&mut self, kind: JournalKind, ops: &[EditOp], before: &[Selection], after: &[Selection]) {
+        if self.journal.len() >= JOURNAL_CAP {
+            self.journal.remove(0);
+        }
+        self.journal.push(JournalEntry {
+            version: self.version,
+            kind,
+            ops: ops
+                .iter()
+                .map(|op| JournalOp {
+                    start: op.start,
+                    old: op.old.clone(),
+                    new: op.new.clone(),
+                })
+                .collect(),
+            before: before.to_vec(),
+            after: after.to_vec(),
+        });
     }
 
     /// Crate-internal access to the backing rope (used by `movement.rs`).
@@ -349,6 +390,7 @@ impl Buffer {
 
         self.cursors.set_from_selections(&final_selections);
         self.version += 1;
+        self.journal_push(JournalKind::Edit, &ops, &before, &final_selections);
 
         // Where this edit leaves the carets, for the next edit's adjacency test.
         // A live selection anchors nothing: the edit after it replaces text, so
@@ -418,8 +460,21 @@ impl Buffer {
             self.raw_splice(op.start, op.start + op.new.len(), &op.old);
         }
         self.cursors.set_from_selections(&group.before);
-        self.undo.undone.push(group);
         self.version += 1;
+        // The journal keeps forward ops, so an undo is the group inverted:
+        // reverse order, old and new swapped.
+        let inverse: Vec<EditOp> = group
+            .ops
+            .iter()
+            .rev()
+            .map(|op| EditOp {
+                start: op.start,
+                old: op.new.clone(),
+                new: op.old.clone(),
+            })
+            .collect();
+        self.journal_push(JournalKind::Undo, &inverse, &group.after, &group.before);
+        self.undo.undone.push(group);
         self.undo.boundary = true;
         self.undo.last_time = None;
         self.undo.last_carets.clear();
@@ -436,8 +491,9 @@ impl Buffer {
             self.raw_splice(op.start, op.start + op.old.len(), &op.new);
         }
         self.cursors.set_from_selections(&group.after);
-        self.undo.done.push(group);
         self.version += 1;
+        self.journal_push(JournalKind::Redo, &group.ops, &group.before, &group.after);
+        self.undo.done.push(group);
         self.undo.boundary = true;
         self.undo.last_time = None;
         self.undo.last_carets.clear();

@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use jade_ai::AiModelId;
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiPrefs {
     /// Managed-model tier (`aiModel`): serialized lowercase — `"fast"` /
     /// `"balanced"` / `"best"` (see `AiModelId`'s `serde(rename_all)`).
@@ -30,9 +30,31 @@ pub struct AiPrefs {
     /// one-time consent card instead of a request. Explain works without it.
     #[serde(default)]
     pub visualize_enabled: bool,
+    /// Edit journal ([`crate::edit_journal`]): record edits, copies, and
+    /// saves to `~/.config/jade/journal/` as training data for the next-edit
+    /// model. On by default; the `JADE_EDIT_JOURNAL` environment variable
+    /// (`0` or `1`) overrides this for one launch.
+    #[serde(default = "yes")]
+    pub edit_journal: bool,
 
     #[serde(skip)]
     path: Option<PathBuf>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Default for AiPrefs {
+    fn default() -> Self {
+        AiPrefs {
+            model: AiModelId::default(),
+            multiline: false,
+            visualize_enabled: false,
+            edit_journal: true,
+            path: None,
+        }
+    }
 }
 
 impl AiPrefs {
@@ -89,6 +111,7 @@ mod tests {
         assert_eq!(p.model, AiModelId::Fast);
         assert!(!p.multiline);
         assert!(!p.visualize_enabled, "visualize must default to off");
+        assert!(p.edit_journal, "the edit journal defaults to on");
 
         p.model = AiModelId::Balanced;
         p.multiline = true;

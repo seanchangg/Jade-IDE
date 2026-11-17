@@ -61,7 +61,8 @@ mod typing;
 
 pub use buffer::Buffer;
 pub use edit::{
-    Clock, EditRecord, LspChange, ManualClock, ManualClockHandle, SystemClock, COALESCE_MS,
+    Clock, EditRecord, JournalEntry, JournalKind, JournalOp, LspChange, ManualClock,
+    ManualClockHandle, SystemClock, COALESCE_MS, JOURNAL_CAP,
 };
 pub use indent::IndentLang;
 pub use point::{LspPosition, Point};

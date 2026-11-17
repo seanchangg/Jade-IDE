@@ -75,6 +75,8 @@ icons![
     "eye-off",
     // toolbar extras
     "panel-left",
+    "notebook-pen",
+    "book-open",
     "panel-right",
     "moon",
     "sun",

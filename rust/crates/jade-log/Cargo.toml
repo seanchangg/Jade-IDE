@@ -1,0 +1,21 @@
+[package]
+name = "jade-log"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Jade project log: capture of incidents, notes and Claude Code sessions, and the Notion sync"
+
+[dependencies]
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The outbox, the same engine and version as the run store in `jade`.
+rusqlite = { version = "0.40.1", features = ["bundled"] }
+# The Notion API client. The same feature set as jade-ai, without `stream`.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# `localtime_r`: the repo has no date crate, and a page needs a local date.
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tempfile = "3"

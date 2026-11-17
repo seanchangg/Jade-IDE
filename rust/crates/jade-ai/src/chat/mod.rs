@@ -42,15 +42,19 @@ pub use sse::{SseDecoder, SseEvent};
 pub enum Lane {
     Explain,
     Visualize,
+    /// The project log's keep-or-skip decisions. Background work: it must
+    /// never cancel a card the user is reading.
+    Log,
 }
 
 impl Lane {
-    const ALL: [Lane; 2] = [Lane::Explain, Lane::Visualize];
+    const ALL: [Lane; 3] = [Lane::Explain, Lane::Visualize, Lane::Log];
 
     fn index(self) -> usize {
         match self {
             Lane::Explain => 0,
             Lane::Visualize => 1,
+            Lane::Log => 2,
         }
     }
 }
@@ -96,7 +100,7 @@ pub struct ChatBackend {
     /// `tokio::spawn` there panics with "no reactor running". A stored
     /// `Handle` schedules onto the app's runtime from anywhere.
     runtime: RwLock<Option<tokio::runtime::Handle>>,
-    slots: [Slot; 2],
+    slots: [Slot; 3],
 }
 
 impl Default for ChatBackend {
@@ -118,7 +122,7 @@ impl ChatBackend {
             credential: RwLock::new((None, KeySource::None, false)),
             local: RwLock::new(LocalStatus::Off),
             runtime: RwLock::new(None),
-            slots: [Slot::default(), Slot::default()],
+            slots: [Slot::default(), Slot::default(), Slot::default()],
         }
     }
 
@@ -256,6 +260,27 @@ impl ChatBackend {
     /// the in-flight response future and closes the connection — the same
     /// mechanism [`crate::backend::InlineCompletionBackend::infill`] uses.
     pub fn start(&self, lane: Lane, req: ChatRequest, sink: UnboundedSender<ChatDelta>) -> u64 {
+        self.start_on(lane, req, sink, false)
+    }
+
+    /// [`start`](Self::start), but only ever on the local server, whatever
+    /// model is selected and whether or not a key exists.
+    ///
+    /// For background work the user did not ask for by hand (the project
+    /// log's decisions): it must cost nothing and send no code to the
+    /// network. Fails with [`ChatError::LocalStarting`] or a transport error
+    /// when the server is not ready.
+    pub fn start_local(&self, lane: Lane, req: ChatRequest, sink: UnboundedSender<ChatDelta>) -> u64 {
+        self.start_on(lane, req, sink, true)
+    }
+
+    fn start_on(
+        &self,
+        lane: Lane,
+        req: ChatRequest,
+        sink: UnboundedSender<ChatDelta>,
+        local_only: bool,
+    ) -> u64 {
         let slot = &self.slots[lane.index()];
         slot.abort();
         let gen = slot.gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -263,9 +288,21 @@ impl ChatBackend {
         let model = self.model();
         let client = self.client.clone();
 
+        let provider = if local_only {
+            match self.local_status() {
+                LocalStatus::Ready { .. } => Ok(ChatProviderId::LlamaServer),
+                LocalStatus::Starting => Err(ChatError::LocalStarting),
+                LocalStatus::Off => Err(ChatError::Transport(
+                    "the local model server is not running".into(),
+                )),
+            }
+        } else {
+            self.effective_provider()
+        };
+
         // Resolve everything the task needs up front: it must not touch `self`,
         // so the backend can be shared without the task borrowing it.
-        let plan = self.effective_provider().and_then(|p| match p {
+        let plan = provider.and_then(|p| match p {
             ChatProviderId::Anthropic => match self.credential().0 {
                 Some(key) => Ok(Plan::Anthropic { key, model }),
                 // `effective_provider` already proved a key exists; this arm is
@@ -549,6 +586,39 @@ mod tests {
         assert_eq!(b.start(Lane::Explain, req(), tx.clone()), 2);
         // The other lane counts on its own.
         assert_eq!(b.start(Lane::Visualize, req(), tx), 1);
+    }
+
+    /// A background request must not reach the network because a key exists.
+    #[test]
+    fn start_local_ignores_the_key_and_fails_without_a_server() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _g = rt.enter();
+        let b = ChatBackend::new();
+        *b.credential.write().unwrap() =
+            (Some(ApiKey::new("sk-ant-test")), KeySource::Env, true);
+        let req = ChatRequest {
+            system: "s".into(),
+            user: "u".into(),
+            max_tokens: 16,
+            effort: Effort::Low,
+            json_schema: None,
+            timeout: Duration::from_secs(1),
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(b.start_local(Lane::Log, req.clone(), tx.clone()), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ChatDelta::Failed(ChatError::Transport(_)))
+        ));
+        b.set_local_status(LocalStatus::Starting);
+        b.start_local(Lane::Log, req, tx);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            ChatDelta::Failed(ChatError::LocalStarting)
+        );
     }
 
     // ── provider fallback ─────────────────────────────────────────────────

@@ -245,6 +245,60 @@ pub const VERILOG_HIGHLIGHT_QUERY: &str = r##"
 ] @delimiter
 "##;
 
+/// The Python highlight query (docs/python-mode.md). Same architecture as the
+/// C++ one: captures map onto the existing [`TokenPalette`].
+pub const PYTHON_HIGHLIGHT_QUERY: &str = r##"
+; ── Comments / strings / numbers ──
+(comment) @comment
+(string) @string
+; The `{...}` part of an f-string is code, not string text.
+(interpolation) @variable
+(integer) @number
+(float) @number
+
+; ── Constants ──
+(true) @constant
+(false) @constant
+(none) @constant
+((identifier) @variable
+ (#any-of? @variable "self" "cls"))
+
+; ── Decorators ──
+(decorator) @annotation
+
+; ── Types ──
+(class_definition name: (identifier) @type)
+(type (identifier) @type)
+((identifier) @type.builtin
+ (#any-of? @type.builtin
+   "int" "float" "str" "bool" "bytes" "list" "dict" "set" "tuple" "object"))
+
+; ── Functions ──
+(function_definition name: (identifier) @function)
+(call function: (identifier) @function)
+(call function: (attribute attribute: (identifier) @function))
+
+; ── Keywords ──
+[
+  "def" "class" "lambda" "return" "yield" "pass" "break" "continue"
+  "if" "elif" "else" "for" "while" "in" "is" "not" "and" "or"
+  "try" "except" "finally" "raise" "assert" "with" "as"
+  "import" "from" "global" "nonlocal" "del" "async" "await"
+  "match" "case"
+] @keyword
+
+; ── Operators / punctuation ──
+[
+  "+" "-" "*" "**" "/" "//" "%" "=" "==" "!=" "<" ">" "<=" ">="
+  "&" "|" "^" "~" "<<" ">>" "+=" "-=" "*=" "/=" "//=" "%=" "**="
+  "&=" "|=" "^=" "<<=" ">>=" "->" ":="
+] @operator
+
+[
+  "(" ")" "{" "}" "[" "]" "," "." ":" ";"
+] @delimiter
+"##;
+
 /// Which tree-sitter grammar highlights a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grammar {
@@ -252,6 +306,8 @@ pub enum Grammar {
     Cpp,
     /// Plain Verilog (hardware mode). SystemVerilog files parse best-effort.
     Verilog,
+    /// Python 3.
+    Python,
 }
 
 /// The grammar for a path, or `None` for plain text.
@@ -262,6 +318,7 @@ pub fn grammar_for(path: &Path) -> Option<Grammar> {
             | "cu" | "cuh" | "mm" | "m" | "ino",
         ) => Some(Grammar::Cpp),
         Some("v" | "sv" | "svh" | "vh") => Some(Grammar::Verilog),
+        Some("py" | "pyi") => Some(Grammar::Python),
         _ => None,
     }
 }
@@ -274,8 +331,8 @@ pub fn indent_lang_for(path: &Path) -> jade_buffer::IndentLang {
     match grammar_for(path) {
         Some(Grammar::Cpp) => IndentLang::CFamily,
         Some(Grammar::Verilog) => IndentLang::Verilog,
+        Some(Grammar::Python) => IndentLang::Python,
         None => match ext_lower(path).as_deref() {
-            Some("py") => IndentLang::Python,
             Some(
                 "rs" | "js" | "jsx" | "ts" | "tsx" | "java" | "cs" | "go" | "json" | "swift" | "kt",
             ) => IndentLang::CFamily,
@@ -329,12 +386,22 @@ impl Highlighter {
         )
     }
 
+    /// Build the Python highlighter.
+    pub fn new_python(palette: TokenPalette) -> Result<Self, tree_sitter::QueryError> {
+        Self::new(
+            tree_sitter_python::LANGUAGE.into(),
+            PYTHON_HIGHLIGHT_QUERY,
+            palette,
+        )
+    }
+
     /// Build the highlighter that matches `path`, or `None` for plain text or
     /// a query-compile failure.
     pub fn for_path(path: &Path, palette: TokenPalette) -> Option<Self> {
         match grammar_for(path)? {
             Grammar::Cpp => Self::new_cpp(palette).ok(),
             Grammar::Verilog => Self::new_verilog(palette).ok(),
+            Grammar::Python => Self::new_python(palette).ok(),
         }
     }
 
@@ -579,8 +646,35 @@ mod tests {
         assert_eq!(color_of(&spans, text, 5, "endmodule"), Some(p.keyword));
     }
 
+    /// The Python query must compile against its grammar.
+    #[test]
+    fn python_query_compiles() {
+        let h = Highlighter::new_python(TokenPalette::jade_dark());
+        assert!(h.is_ok(), "{:?}", h.err());
+    }
+
+    #[test]
+    fn python_keywords_and_literals() {
+        let text = "# train\n@cache\nclass Net(Base):\n    def step(self, lr: float = 0.5):\n        print(f\"loss {self.loss}\")\n        return None\n";
+        let p = TokenPalette::jade_dark();
+        let h = Highlighter::new_python(p).unwrap();
+        let spans = h.highlight(text);
+        assert_eq!(color_of(&spans, text, 0, "# train"), Some(p.comment));
+        assert_eq!(color_of(&spans, text, 1, "@cache"), Some(p.annotation));
+        assert_eq!(color_of(&spans, text, 2, "class"), Some(p.keyword));
+        assert_eq!(color_of(&spans, text, 2, "Net"), Some(p.types));
+        assert_eq!(color_of(&spans, text, 3, "def"), Some(p.keyword));
+        assert_eq!(color_of(&spans, text, 3, "step"), Some(p.function));
+        assert_eq!(color_of(&spans, text, 3, "0.5"), Some(p.number));
+        assert_eq!(color_of(&spans, text, 4, "print"), Some(p.function));
+        assert_eq!(color_of(&spans, text, 4, "\"loss "), Some(p.string));
+        assert_eq!(color_of(&spans, text, 5, "None"), Some(p.constant));
+    }
+
     #[test]
     fn grammar_dispatch_by_path() {
+        assert_eq!(grammar_for(Path::new("train.py")), Some(Grammar::Python));
+        assert!(!is_cpp_family(Path::new("train.py")));
         assert_eq!(grammar_for(Path::new("a.cpp")), Some(Grammar::Cpp));
         assert_eq!(grammar_for(Path::new("a.metal")), Some(Grammar::Cpp));
         assert_eq!(grammar_for(Path::new("blink.v")), Some(Grammar::Verilog));

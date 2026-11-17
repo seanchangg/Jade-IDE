@@ -32,7 +32,7 @@ const CHATML_STOPS: [&str; 3] = ["<|im_end|>", "<|im_start|>", "<|endoftext|>"];
 /// Build the request body. llama-server ignores `model`, but the field is
 /// required by the OpenAI schema it validates against.
 pub fn build_body(req: &ChatRequest) -> Value {
-    json!({
+    let mut body = json!({
         // Router mode serves two presets; name the instruct one. A request that
         // reached the completion preset would stream ChatML control tokens.
         "model": crate::presets::CHAT_MODEL,
@@ -46,7 +46,17 @@ pub fn build_body(req: &ChatRequest) -> Value {
             { "role": "system", "content": req.system },
             { "role": "user", "content": req.user },
         ],
-    })
+    });
+    // llama-server turns the schema into a grammar, so even a small tier
+    // emits parseable JSON. Callers still parse defensively: a server that
+    // is not llama.cpp may ignore the field.
+    if let Some(schema) = &req.json_schema {
+        body["response_format"] = json!({
+            "type": "json_schema",
+            "json_schema": { "name": "reply", "schema": schema },
+        });
+    }
+    body
 }
 
 /// Strip `<|...|>` control tokens from a text delta.
@@ -224,6 +234,16 @@ mod tests {
         assert_eq!(b["messages"][0]["content"], "SYS");
         assert_eq!(b["messages"][1]["role"], "user");
         assert_eq!(b["messages"][1]["content"], "USR");
+    }
+
+    #[test]
+    fn a_schema_becomes_a_response_format() {
+        assert!(build_body(&req()).get("response_format").is_none());
+        let mut r = req();
+        r.json_schema = Some(json!({ "type": "object" }));
+        let b = build_body(&r);
+        assert_eq!(b["response_format"]["type"], "json_schema");
+        assert_eq!(b["response_format"]["json_schema"]["schema"]["type"], "object");
     }
 
     #[test]

@@ -28,6 +28,8 @@ jade-lsp = { path = "../jade-lsp" }
 lsp-types = "0.97"
 jade-sysmon = { path = "../jade-sysmon" }
 jade-ai = { path = "../jade-ai" }
+# The project log: incident capture, Claude Code session reader, Notion sync.
+jade-log = { path = "../jade-log" }
 # Headless terminal engine (PTY + alacritty grid state machine); Jade renders
 # its GridSnapshots in the bottom TERMINAL strip (Phase-4 wave 2, §5.2).
 jade-term = { path = "../jade-term" }
@@ -49,6 +51,8 @@ tree-sitter-cpp = "0.23"
 # same query architecture as the C++ one. Preferred over the huge
 # tree-sitter-systemverilog grammar. Verify duplicates with `cargo tree -d`.
 tree-sitter-verilog = "1.0.3"
+# Python grammar: syntax colors for `.py` files (docs/python-mode.md).
+tree-sitter-python = "0.25"
 # Hardware mode (FPGA board simulation): Verilator compile + persistent sim
 # child + the DK-DEV-10M50-A board model.
 jade-hw = { path = "../jade-hw" }

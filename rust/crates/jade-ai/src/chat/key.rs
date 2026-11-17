@@ -15,6 +15,8 @@ use std::process::{Command, Stdio};
 /// The keychain service and account the key is stored under.
 const KEYCHAIN_SERVICE: &str = "jade-ai";
 const KEYCHAIN_ACCOUNT: &str = "anthropic";
+/// The account of the Notion integration token, for the project log.
+const NOTION_ACCOUNT: &str = "notion";
 
 /// An API key that will not print itself.
 ///
@@ -74,8 +76,19 @@ impl KeySource {
 pub fn resolve() -> (Option<ApiKey>, KeySource) {
     resolve_with(
         || std::env::var("ANTHROPIC_API_KEY").ok(),
-        keychain_read,
+        || keychain_read(KEYCHAIN_ACCOUNT),
     )
+}
+
+/// Resolve the Notion integration token: `NOTION_TOKEN` → the keychain item
+/// `jade-ai` / `notion` → nothing. The same order and the same reasons as
+/// [`resolve`].
+pub fn resolve_notion() -> Option<ApiKey> {
+    resolve_with(
+        || std::env::var("NOTION_TOKEN").ok(),
+        || keychain_read(NOTION_ACCOUNT),
+    )
+    .0
 }
 
 /// The resolution order, with both lookups injected so it is testable without
@@ -93,11 +106,11 @@ pub fn resolve_with(
     (None, KeySource::None)
 }
 
-/// `security find-generic-password -s jade-ai -a anthropic -w`.
+/// `security find-generic-password -s jade-ai -a <account> -w`.
 ///
 /// A missing item exits non-zero, which is the common case on a fresh machine
 /// and must not be noisy. Any failure is `None`.
-fn keychain_read() -> Option<String> {
+fn keychain_read(account: &str) -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
@@ -107,7 +120,7 @@ fn keychain_read() -> Option<String> {
             "-s",
             KEYCHAIN_SERVICE,
             "-a",
-            KEYCHAIN_ACCOUNT,
+            account,
             "-w",
         ])
         .stdin(Stdio::null())
@@ -129,6 +142,15 @@ fn keychain_read() -> Option<String> {
 /// alternative is linking the Security framework; the exposure is a few
 /// milliseconds on the user's own machine, at their explicit request.
 pub fn store(key: &str) -> Result<(), String> {
+    store_account(KEYCHAIN_ACCOUNT, key)
+}
+
+/// Store (or replace) the Notion integration token. See [`store`].
+pub fn store_notion(token: &str) -> Result<(), String> {
+    store_account(NOTION_ACCOUNT, token)
+}
+
+fn store_account(account: &str, key: &str) -> Result<(), String> {
     let out = Command::new("/usr/bin/security")
         .args([
             "add-generic-password",
@@ -136,7 +158,7 @@ pub fn store(key: &str) -> Result<(), String> {
             "-s",
             KEYCHAIN_SERVICE,
             "-a",
-            KEYCHAIN_ACCOUNT,
+            account,
             "-w",
             key,
         ])

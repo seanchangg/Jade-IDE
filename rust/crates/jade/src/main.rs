@@ -45,6 +45,7 @@ mod clang_format;
 mod counters;
 mod debug;
 mod decorations;
+mod edit_journal;
 mod editor_view;
 mod explain;
 mod find;
@@ -58,7 +59,9 @@ mod implement;
 #[cfg(test)]
 mod interaction_tests;
 mod kumo;
+mod log_prefs;
 mod memory_bar;
+mod note_popup;
 mod output;
 mod panels;
 mod panes;

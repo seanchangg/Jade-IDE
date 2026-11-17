@@ -8,6 +8,7 @@ members = [
     "crates/jade-debug",
     "crates/jade-lsp",
     "crates/jade-ai",
+    "crates/jade-log",
     "crates/jade-sysmon",
     "crates/jade-term",
     "crates/jade",

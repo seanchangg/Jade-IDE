@@ -539,6 +539,7 @@ fn stale_seeded_rows_prune_after_run() {
             executed_lines: HashMap::new(),
             sanitizer_output: None,
             interpose_active: false,
+            signal: None,
             instrumentation_summary: None,
         })
     };
@@ -6528,5 +6529,568 @@ async fn board_settings_round_trip_through_the_ui_blob(cx: &mut TestAppContext) 
         app.select_board("esp32:esp32:esp32s3", cx);
         assert!(app.embedded.as_ref().unwrap().board_options.is_empty());
         assert!(app.board_options.is_empty());
+    });
+}
+
+/// The edit journal (`edit_journal.rs`) sees what the user does through the
+/// real key path: typing, ⌘C, ⌘V, and ⌘S each leave their line in the
+/// session file, and replaying the lines reproduces the saved text.
+#[gpui::test]
+async fn edit_journal_records_typing_copy_paste_and_save(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _window, cx| {
+        assert!(app.journal.is_enabled(), "tests journal into the workspace");
+        app.open_file(file.clone());
+        let tab = app.editor.active_tab_mut().unwrap();
+        let end = tab.buffer.len_bytes();
+        tab.buffer.set_caret(end);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // Type a comment, then copy row 1 and paste it at the end.
+    cx.simulate_input("// x");
+    cx.simulate_keystrokes("enter");
+    app.update_in(cx, |app, _w, cx| {
+        select_bytes(app, 13..32); // "    int alpha = 1;\n"
+        cx.notify();
+    });
+    cx.simulate_keystrokes("cmd-c");
+    app.update_in(cx, |app, _w, cx| {
+        let tab = app.editor.active_tab_mut().unwrap();
+        let end = tab.buffer.len_bytes();
+        tab.buffer.set_caret(end);
+        cx.notify();
+    });
+    cx.simulate_keystrokes("cmd-v");
+    cx.simulate_keystrokes("cmd-s");
+    cx.run_until_parked();
+
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(saved.ends_with("// x\n    int alpha = 1;\n"), "saved: {saved:?}");
+    app.update_in(cx, |app, _w, _cx| app.journal.flush());
+
+    // One session file under the workspace's `.jade/journal/`.
+    let journal_dir = dir.join(".jade").join("journal");
+    let mut files: Vec<_> = std::fs::read_dir(&journal_dir).unwrap().flatten().collect();
+    assert_eq!(files.len(), 1, "one session file in {journal_dir:?}");
+    let text = std::fs::read_to_string(files.remove(0).path()).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kinds: Vec<&str> = lines.iter().map(|l| l["k"].as_str().unwrap()).collect();
+    assert_eq!(kinds[..3], ["session", "file", "snap"], "{kinds:?}");
+    assert_eq!(lines[1]["p"], file.to_string_lossy().as_ref());
+    let actions: Vec<&str> = lines
+        .iter()
+        .filter(|l| l["k"] == "e" || l["k"] == "copy")
+        .map(|l| {
+            if l["k"] == "copy" {
+                "copy"
+            } else {
+                l["a"].as_str().unwrap()
+            }
+        })
+        .collect();
+    assert_eq!(actions, ["type", "copy", "paste"], "{actions:?}");
+    let copy = lines.iter().find(|l| l["k"] == "copy").unwrap();
+    assert_eq!(copy["r"], serde_json::json!([13, 32]));
+
+    // Replay: snapshot + ops reproduce the saved text, and the save line's
+    // hash matches it.
+    let mut replayed = lines[2]["text"].as_str().unwrap().to_string();
+    for l in lines.iter().filter(|l| l["k"] == "e") {
+        for op in l["ops"].as_array().unwrap() {
+            let start = op[0].as_u64().unwrap() as usize;
+            let old = op[1].as_str().unwrap();
+            assert_eq!(&replayed[start..start + old.len()], old);
+            replayed.replace_range(start..start + old.len(), op[2].as_str().unwrap());
+        }
+    }
+    assert_eq!(replayed, saved);
+    let save = lines.iter().find(|l| l["k"] == "save").unwrap();
+    let hash = format!("{:016x}", crate::edit_journal::fnv1a64(saved.as_bytes()));
+    assert_eq!(save["h"], hash);
+}
+
+// ── Project log (docs/project-log.md) ───────────────────────────────────────
+
+fn log_build_done(ok: bool, message: &str) -> crate::app::AppEvent {
+    let errors = if ok {
+        Vec::new()
+    } else {
+        vec![jade_build::BuildError {
+            file: PathBuf::from("/w/main.cpp"),
+            line: 3,
+            column: 5,
+            message: message.to_string(),
+            severity: jade_build::Severity::Error,
+        }]
+    };
+    crate::app::AppEvent::BuildDone(jade_build::BuildResult {
+        success: ok,
+        executable: None,
+        errors,
+        duration: std::time::Duration::from_millis(5),
+        project_root: None,
+    })
+}
+
+fn log_run_done(exit_code: i32, signal: Option<i32>) -> crate::app::AppEvent {
+    crate::app::AppEvent::RunDone(jade_build::RunResult {
+        exit_code,
+        duration: std::time::Duration::from_millis(5),
+        executed_lines: std::collections::HashMap::new(),
+        sanitizer_output: None,
+        interpose_active: false,
+        signal,
+        instrumentation_summary: None,
+    })
+}
+
+fn log_decision(job: u64, reply: Option<&str>) -> crate::app::AppEvent {
+    crate::app::AppEvent::Log(crate::app::project_log::LogEvent::Decision {
+        job,
+        reply: reply.map(str::to_string),
+    })
+}
+
+/// The pages in the outbox that are not the day page.
+fn log_pages(app: &JadeApp) -> Vec<jade_log::Page> {
+    app.log
+        .pending_pages()
+        .into_iter()
+        .filter(|p| p.kind != jade_log::Kind::Day)
+        .collect()
+}
+
+/// Fail, fail, pass is one incident with two attempts. The rules cannot
+/// decide it, so it waits for the model; the model's answer sets `Notable`
+/// and writes the title.
+#[test]
+fn log_pairs_a_failure_with_its_fix_and_lets_the_model_decide() {
+    let (dir, _file) = test_workspace();
+    let (deps, _rx) = test_deps(dir);
+    let mut app = JadeApp::assemble(deps);
+    assert!(app.log.enabled(), "the outbox opens in a fresh workspace");
+
+    app.apply_app_event(log_build_done(false, "no member named 'x' in 'Buf'"));
+    app.apply_app_event(log_build_done(false, "no member named 'x' in 'Buf'"));
+    assert_eq!(app.log.open_incident().map(|i| i.attempts), Some(2));
+    assert!(log_pages(&app).is_empty(), "nothing is sent while it is open");
+
+    app.apply_app_event(log_build_done(true, ""));
+    assert!(app.log.open_incident().is_none());
+    let job = app.log.job_in_flight().expect("the model is asked");
+    app.apply_app_event(log_decision(
+        job,
+        Some(r#"{"keep":"yes","title":"Buf lost its x field","problem":"p","solution":"s"}"#),
+    ));
+    let pages = log_pages(&app);
+    assert_eq!(pages.len(), 1);
+    let p = &pages[0];
+    assert_eq!(p.kind, jade_log::Kind::Incident);
+    assert_eq!(p.title, "Buf lost its x field");
+    assert_eq!((p.notable, p.attempts), (true, Some(2)));
+    assert_eq!(p.status, Some(jade_log::Status::Solved));
+
+    // The day page counts all three builds.
+    let day = app
+        .log
+        .pending_pages()
+        .into_iter()
+        .find(|p| p.kind == jade_log::Kind::Day)
+        .expect("a day page");
+    assert_eq!(day.counts, Some([3, 0, 2]));
+
+    // The same story with a "no": the page still goes out, not notable.
+    app.apply_app_event(log_build_done(false, "expected ';'"));
+    app.apply_app_event(log_build_done(false, "expected ';'"));
+    app.apply_app_event(log_build_done(true, ""));
+    let job = app.log.job_in_flight().unwrap();
+    app.apply_app_event(log_decision(job, Some(r#"{"keep":"no","title":"Missing semicolon"}"#)));
+    let pages = log_pages(&app);
+    assert_eq!(pages.len(), 2);
+    assert!(!pages[1].notable);
+}
+
+/// A decision that nobody can make becomes the "Log this?" prompt. Keep
+/// gives a notable page; no answer in time gives a page for review.
+#[test]
+fn log_asks_the_user_when_the_model_is_unsure() {
+    let (dir, _file) = test_workspace();
+    let (deps, _rx) = test_deps(dir);
+    let mut app = JadeApp::assemble(deps);
+
+    let fail_fail_pass = |app: &mut JadeApp, message: &str| {
+        app.apply_app_event(log_build_done(false, message));
+        app.apply_app_event(log_build_done(false, message));
+        app.apply_app_event(log_build_done(true, ""));
+        app.log.job_in_flight().unwrap()
+    };
+
+    // No reply at all (the model is off) and an "unsure" reply both ask.
+    let job = fail_fail_pass(&mut app, "use of undeclared identifier 'y'");
+    app.apply_app_event(log_decision(job, None));
+    let job = fail_fail_pass(&mut app, "no matching function for call to 'f'");
+    app.apply_app_event(log_decision(job, Some(r#"{"keep":"unsure","title":"Wrong overload of f"}"#)));
+    assert_eq!(app.log.asks.len(), 2);
+    assert!(log_pages(&app).is_empty());
+    assert_eq!(app.log.asks[0].title, "use of undeclared identifier 'y'");
+    assert_eq!(app.log.asks[1].title, "Wrong overload of f");
+
+    app.log_answer(Some(true));
+    let pages = log_pages(&app);
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].notable);
+    assert_eq!(pages[0].status, Some(jade_log::Status::Solved));
+
+    // The second prompt gets its own 30 seconds, then goes out for review.
+    let now = std::time::Instant::now();
+    assert!(!app.log_tick_at(0, now + std::time::Duration::from_secs(5)));
+    assert_eq!(app.log.asks.len(), 1);
+    assert!(app.log_tick_at(0, now + crate::app::project_log::ASK_TIMEOUT + std::time::Duration::from_secs(1)));
+    assert!(app.log.asks.is_empty());
+    let pages = log_pages(&app);
+    assert_eq!(pages.len(), 2);
+    assert!(!pages[1].notable);
+    assert_eq!(pages[1].status, Some(jade_log::Status::Review));
+}
+
+/// A Stop is not a failure. A crash by signal is, and the rules keep it
+/// without a question.
+#[test]
+fn log_ignores_a_stop_and_keeps_a_crash() {
+    let (dir, _file) = test_workspace();
+    let (deps, _rx) = test_deps(dir);
+    let mut app = JadeApp::assemble(deps);
+
+    app.action_stop();
+    app.apply_app_event(log_run_done(-1, Some(9)));
+    assert!(app.log.open_incident().is_none(), "the kill came from Stop");
+
+    app.log_started();
+    app.apply_app_event(log_run_done(-1, Some(11)));
+    let inc = app.log.open_incident().expect("a crash opens an incident");
+    assert_eq!(inc.signal, Some(11));
+    assert!(inc.headline.contains("SIGSEGV"), "{}", inc.headline);
+
+    // A passing build does not close a run incident. A passing run does.
+    app.apply_app_event(log_build_done(true, ""));
+    assert!(app.log.open_incident().is_some());
+    app.apply_app_event(log_run_done(0, None));
+    assert!(app.log.open_incident().is_none());
+
+    // The rules kept it: with no model reply it is sent, with no prompt.
+    let job = app.log.job_in_flight().unwrap();
+    app.apply_app_event(log_decision(job, None));
+    assert!(app.log.asks.is_empty());
+    let pages = log_pages(&app);
+    assert_eq!(pages.len(), 1);
+    assert!(pages[0].notable);
+}
+
+/// A Python file runs with no build, and Debug does not apply. A traceback
+/// marks the error line and gives the incident its file and line.
+#[test]
+fn python_file_runs_without_a_build_and_its_traceback_opens_an_incident() {
+    let (dir, cpp) = test_workspace();
+    let py = dir.join("train.py");
+    std::fs::write(&py, "x = 1\nraise ValueError('bad')\n").unwrap();
+    if jade_build::python::interpreter(&dir).is_none() {
+        return; // no Python on this machine
+    }
+    let (deps, _rx) = test_deps(dir);
+    let mut app = JadeApp::assemble(deps);
+
+    app.open_file(cpp);
+    assert!(app.python_file().is_none());
+    app.open_file(py.clone());
+    assert_eq!(app.python_file(), Some(py.clone()));
+
+    app.action_debug_direct();
+    assert!(!app.debugging && !app.building);
+
+    assert!(app.last_build.is_none());
+    app.action_run();
+    assert!(app.running && app.python_run, "Run starts with no build");
+
+    let traceback = format!(
+        "Traceback (most recent call last):\n  File \"{}\", line 2, in <module>\n    raise ValueError('bad')\nValueError: bad\n",
+        py.display()
+    );
+    app.apply_app_event(crate::app::AppEvent::RunDone(jade_build::RunResult {
+        exit_code: 1,
+        duration: std::time::Duration::from_millis(5),
+        executed_lines: std::collections::HashMap::new(),
+        sanitizer_output: Some(traceback),
+        interpose_active: false,
+        signal: None,
+        instrumentation_summary: None,
+    }));
+    assert!(!app.running);
+    assert_eq!(app.error_line, Some(2));
+    let inc = app.log.open_incident().expect("a traceback opens an incident");
+    assert_eq!(inc.headline, "ValueError: bad");
+    assert_eq!(inc.file.as_deref(), Some("train.py"));
+    assert_eq!(inc.line, Some(2));
+}
+
+/// A question to Claude Code during an incident lands on the incident's
+/// page. A quiet session with two questions becomes a Chat page.
+#[test]
+fn log_reads_claude_code_sessions() {
+    use jade_log::{Phase, RunOutcome, Section};
+
+    let (dir, _file) = test_workspace();
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+    let sessions = dir.join("claude-sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    app.log.set_transcript_dir(sessions.clone(), true);
+
+    let outcome = |ok: bool, epoch: i64| RunOutcome {
+        phase: Phase::Build,
+        ok,
+        stopped: false,
+        signal: None,
+        headline: "loss is NaN".to_string(),
+        file: None,
+        line: None,
+        error_text: "loss is NaN".to_string(),
+        output_tail: String::new(),
+        epoch,
+    };
+    let user = |ts: &str, text: &str| {
+        format!(r#"{{"type":"user","timestamp":"{ts}","message":{{"role":"user","content":"{text}"}}}}"#)
+    };
+    let assistant = |ts: &str, text: &str| {
+        format!(r#"{{"type":"assistant","timestamp":"{ts}","message":{{"content":[{{"type":"text","text":"{text}"}}]}}}}"#)
+    };
+
+    // Epoch 1000 = 00:16:40. The question at 1005 is inside the incident.
+    app.log_outcome(outcome(false, 1000));
+    app.log_outcome(outcome(false, 1002));
+    std::fs::write(
+        sessions.join("s1.jsonl"),
+        format!(
+            "{}\n{}\n",
+            user("1970-01-01T00:16:45Z", "why is the loss NaN?"),
+            assistant("1970-01-01T00:16:50Z", "The learning rate is not scaled.")
+        ),
+    )
+    .unwrap();
+    app.log_outcome(outcome(true, 1010));
+    let job = app.log.job_in_flight().unwrap();
+    app.apply_app_event(log_decision(job, Some(r#"{"keep":"yes","title":"Unscaled learning rate"}"#)));
+    let pages = log_pages(&app);
+    assert_eq!(pages.len(), 1);
+    let s = &pages[0].sections;
+    let asked = s.iter().position(|x| *x == Section::Heading("Asked Claude".into()));
+    let asked = asked.expect("the question is on the incident page");
+    assert_eq!(s[asked + 1], Section::Bullets(vec!["why is the loss NaN?".into()]));
+    assert_eq!(s[asked + 2], Section::Text("The learning rate is not scaled.".into()));
+
+    // A second question, then ten quiet minutes: one Chat page for the
+    // session. It has both questions; the model said "unsure", so it asks.
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().append(true).open(sessions.join("s1.jsonl")).unwrap();
+    writeln!(f, "{}", user("1970-01-01T00:17:30Z", "how do I scale it?")).unwrap();
+    drop(f);
+    let now = std::time::Instant::now();
+    app.log_tick_at(1060, now);
+    assert!(app.log.job_in_flight().is_none(), "the session is still active");
+    app.log_tick_at(1050 + crate::app::project_log::SESSION_IDLE_S + 1, now + std::time::Duration::from_secs(60));
+    let job = app.log.job_in_flight().expect("the quiet session is decided");
+    app.apply_app_event(log_decision(job, Some(r#"{"keep":"unsure","title":"Scaling the learning rate","points":["a"]}"#)));
+    assert_eq!(app.log.asks.len(), 1);
+    assert_eq!(app.log.asks[0].kind, jade_log::Kind::Chat);
+    app.log_answer(Some(false));
+    let pages = log_pages(&app);
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[1].kind, jade_log::Kind::Chat);
+    assert_eq!(pages[1].title, "Scaling the learning rate");
+    assert!(!pages[1].notable);
+    let questions = pages[1].sections.iter().filter(|x| matches!(x, Section::Bullets(_))).count();
+    assert_eq!(questions, 3, "one summary point and two questions");
+}
+
+/// ⌘L from the editor opens the note field. Text arrives through the system
+/// input path (what Dictation uses), not through key events. Enter queues a
+/// page; Esc queues nothing; neither leaves text in the editor.
+#[gpui::test]
+async fn log_quick_note_takes_dictated_text(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _window, cx| {
+        app.open_file(file.clone()); // focuses the editor
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let source = std::fs::read_to_string(&file).unwrap();
+
+    cx.simulate_keystrokes("cmd-l");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("note-popup").is_some(), "the field is on screen");
+    cx.simulate_input("first token out");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("shift-enter");
+    cx.simulate_input("with the KV cache");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let note = app.log.note.as_ref().expect("the note is open");
+        assert_eq!(note.text, "first token out\nwith the KV cache");
+        assert_eq!(note.kind(), jade_log::Kind::Note);
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.buffer.to_string(), source, "the editor got none of it");
+    });
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.log.note.is_none());
+        let pages = log_pages(app);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].kind, jade_log::Kind::Note);
+        assert_eq!(pages[0].title, "first token out");
+        assert!(pages[0].notable);
+        assert_eq!(pages[0].files, vec!["main.cpp".to_string()]);
+    });
+
+    // Esc drops the note, and the keyboard is back in the editor.
+    cx.simulate_keystrokes("cmd-l");
+    cx.run_until_parked();
+    cx.simulate_input("never mind");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.log.note.is_none());
+        assert_eq!(log_pages(app).len(), 1);
+    });
+    cx.simulate_input("z");
+    app.read_with(cx, |app, _| {
+        let tab = app.editor.active_tab().unwrap();
+        assert!(tab.buffer.to_string().contains('z'), "typing reaches the editor again");
+    });
+}
+
+/// The prompt answers from the keyboard, with the editor focused.
+#[gpui::test]
+async fn log_prompt_answers_with_one_chord(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _window, cx| {
+        app.open_file(file.clone());
+        for _ in 0..2 {
+            app.apply_app_event(log_build_done(false, "expected ';'"));
+            app.apply_app_event(log_build_done(false, "expected ';'"));
+            app.apply_app_event(log_build_done(true, ""));
+            let job = app.log.job_in_flight().unwrap();
+            app.apply_app_event(log_decision(job, None));
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-ask").is_some(), "the prompt is on screen");
+
+    cx.simulate_keystrokes("cmd-shift-j");
+    cx.simulate_keystrokes("cmd-shift-k");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-ask").is_none());
+    app.read_with(cx, |app, _| {
+        let pages = log_pages(app);
+        assert_eq!(pages.iter().map(|p| p.notable).collect::<Vec<_>>(), [false, true]);
+    });
+}
+
+/// `<workspace>/.jade/log.json` overrides the global prefs for that
+/// workspace only: its own Notion page, or no log at all.
+#[test]
+fn log_prefs_follow_the_workspace() {
+    let (dir, _file) = test_workspace();
+    std::fs::create_dir_all(dir.join(".jade")).unwrap();
+    let file = crate::log_prefs::LogPrefs::workspace_path(&dir);
+    std::fs::write(&file, r#"{"notionUrl": "page-of-this-project"}"#).unwrap();
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+    assert!(app.log.enabled());
+    assert_eq!(app.log.prefs.notion_url, "page-of-this-project");
+
+    // Another workspace without a file is back on the global prefs.
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    app.log.open(&other, true);
+    assert_eq!(app.log.prefs.notion_url, "");
+
+    // A workspace can turn the log off for itself.
+    std::fs::write(&file, r#"{"enabled": false}"#).unwrap();
+    app.log.open(&dir, true);
+    assert!(!app.log.enabled());
+    app.apply_app_event(log_build_done(false, "expected ';'"));
+    assert!(app.log.open_incident().is_none());
+    app.toggle_note();
+    assert!(app.log.note.is_none(), "no note field without a log");
+}
+
+/// The settings menu belongs to the open directory: a pasted URL and a
+/// switch land in `<workspace>/.jade/log.json`. The token never does.
+#[gpui::test]
+async fn log_settings_are_saved_to_the_project_directory(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _window, cx| {
+        app.open_file(file.clone());
+        app.toggle_log_settings();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-settings").is_some(), "the menu is on screen");
+    let source = std::fs::read_to_string(&file).unwrap();
+
+    // The URL field has the keys at once, because it is empty. Paste, Enter.
+    let url = "https://app.notion.com/p/41a9b331a6a680f68d3effc37eec134c?v=41a9b331a6a680538bab000cefe7b764";
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("{url}\n")));
+    cx.simulate_keystrokes("cmd-v enter");
+    cx.run_until_parked();
+    let saved = || {
+        let text = std::fs::read_to_string(crate::log_prefs::LogPrefs::workspace_path(&dir)).unwrap();
+        serde_json::from_str::<serde_json::Value>(&text).unwrap()
+    };
+    assert_eq!(saved()["notionUrl"], url);
+    app.read_with(cx, |app, _| assert_eq!(app.log.prefs.notion_url, url));
+
+    // A token: typed into its field, kept in memory, not written to disk.
+    let field = cx.debug_bounds("log-set-token").expect("the token field");
+    cx.simulate_click(field.center(), Modifiers::default());
+    cx.simulate_keystrokes("n t n _ 1 enter");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.log.has_token());
+        assert_eq!(app.log.settings.as_ref().unwrap().token, "", "the field is cleared");
+    });
+    assert!(!saved().to_string().contains("ntn_1"));
+
+    // A switch turns the log off for this directory, and on again.
+    let row = cx.debug_bounds("log-set-enabled").expect("the switch");
+    cx.simulate_click(row.center(), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(saved()["enabled"], false);
+    app.read_with(cx, |app, _| assert!(!app.log.enabled()));
+    cx.simulate_click(row.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(app.log.enabled()));
+
+    // Esc closes the menu, and none of this reached the editor.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("log-settings").is_none());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.editor.active_tab().unwrap().buffer.to_string(), source);
     });
 }

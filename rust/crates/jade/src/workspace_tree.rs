@@ -1,13 +1,18 @@
 //! Workspace file-tree model (feature inventory §5.1, deliverable §1).
 //!
-//! Pure logic + filesystem scan, no GPUI. Mirrors the Electron
-//! `src/main/workspace.ts` ignore rules and sort order exactly:
+//! Pure logic + filesystem scan, no GPUI. Starts from the Electron
+//! `src/main/workspace.ts` ignore rules and sort order:
 //!   - ignored dirs: `node_modules`, `.git/.svn/.hg`, build dirs incl.
 //!     `cmake-build-jade`, caches, IDE dirs (`workspace.ts:6-10`);
 //!   - ignored file extensions: `.o .obj .a .lib .so .dylib .exe .out .class
 //!     .pyc` (`workspace.ts:12-15`);
-//!   - dotfiles hidden except `.jade`; `*.dSYM` hidden; root-level extensionless
-//!     files hidden (compiled-binary heuristic, `workspace.ts:91-94`);
+//!   - `*.dSYM` and `.DS_Store` hidden; root-level extensionless files hidden
+//!     only when they are executable (compiled-binary heuristic);
+//!   - every other dotfile and dot-directory is shown. The Electron app hid
+//!     them all, and hid every root-level extensionless file, which took
+//!     `.gitignore`, `.clang-format`, `Makefile`, and `sdkconfig` out of the
+//!     tree. A dot-directory other than `.jade` loads only on expansion, so
+//!     the full scan never descends into one;
 //!   - directories first, then files grouped by file kind ([`FileKind::rank`])
 //!     and case-insensitive alphabetical inside each group.
 //!
@@ -319,7 +324,7 @@ fn reexpand(nodes: &mut [FileNode], path: &Path) -> bool {
 }
 
 /// True if a changed path is one the tree would display — i.e. no path component
-/// is an ignored directory / hidden dotfile / `.dSYM` bundle, and the leaf's
+/// is an ignored directory / `.DS_Store` / `.dSYM` bundle, and the leaf's
 /// extension is not an ignored build-artifact type. Used to drop the FSEvents
 /// bursts that build artifacts (`.o`, `cmake-build-jade/…`) generate (§5.1).
 pub fn is_watch_relevant(path: &Path) -> bool {
@@ -339,9 +344,6 @@ pub fn is_watch_relevant(path: &Path) -> bool {
             continue;
         }
         if IGNORED_DIRS.contains(&name.as_ref()) {
-            return false;
-        }
-        if name.starts_with('.') && name != ".jade" {
             return false;
         }
         if name.ends_with(".dSYM") {
@@ -475,10 +477,15 @@ fn scan_dir(dir: &Path, is_root: bool, load_levels: usize) -> Vec<FileNode> {
 
     let mut nodes = Vec::new();
     for (name, is_dir, path, kind) in entries {
-        if !keep(&name, is_dir, is_root) {
+        if !keep(&name, &path, is_dir, is_root) {
             continue;
         }
-        let children = if is_dir && load_levels > 1 {
+        // A dot-directory (`.venv`, `.pio`, `.github`) is shown, but it stays
+        // a placeholder until a click expands it. The full scan behind Quick
+        // Open would otherwise walk every file of a virtualenv on the UI
+        // thread and fill the cache with them. `.jade` is ours, and small.
+        let eager = load_levels > 1 && !(name.starts_with('.') && name != ".jade");
+        let children = if is_dir && eager {
             Some(scan_dir(&path, false, load_levels - 1))
         } else {
             None // file, or unloaded dir placeholder
@@ -495,22 +502,23 @@ fn scan_dir(dir: &Path, is_root: bool, load_levels: usize) -> Vec<FileNode> {
     nodes
 }
 
-/// Apply the visibility rules (`workspace.ts:90-111`). `is_root` gates the
-/// extensionless-file heuristic to the top level only.
-fn keep(name: &str, is_dir: bool, is_root: bool) -> bool {
+/// Apply the visibility rules. `is_root` gates the compiled-binary heuristic
+/// to the top level only.
+fn keep(name: &str, path: &Path, is_dir: bool, is_root: bool) -> bool {
     if is_dir && IGNORED_DIRS.contains(&name) {
         return false;
     }
-    // Dotfiles hidden except `.jade`.
-    if name.starts_with('.') && name != ".jade" {
+    // Dotfiles are shown; Finder's per-folder metadata is the one exception.
+    if name == ".DS_Store" {
         return false;
     }
     // `*.dSYM` bundles hidden.
     if name.ends_with(".dSYM") {
         return false;
     }
-    // Root-level extensionless files: likely compiled binaries.
-    if is_root && !is_dir && !name.contains('.') {
+    // Root-level extensionless EXECUTABLES: likely compiled binaries. The
+    // mode bit is what tells `a_out` from `Makefile`, `LICENSE`, `sdkconfig`.
+    if is_root && !is_dir && !name.contains('.') && is_executable(path) {
         return false;
     }
     // Ignored build-artifact extensions (files only).
@@ -523,6 +531,21 @@ fn keep(name: &str, is_dir: bool, is_root: bool) -> bool {
         }
     }
     true
+}
+
+/// Whether any execute bit is set. An unreadable file counts as not
+/// executable, so it is shown rather than silently dropped.
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -550,12 +573,20 @@ mod tests {
         fs::write(base.join("main.cpp"), "int main(){}").unwrap();
         fs::write(base.join("util.h"), "#pragma once").unwrap();
         fs::write(base.join("notes.txt"), "hi").unwrap();
-        // Ignored: build-artifact ext, dotfile, extensionless root binary.
+        // Kept: a dotfile, and an extensionless root file that is not a binary.
+        fs::write(base.join(".clang-format"), "").unwrap();
+        fs::write(base.join("sdkconfig"), "").unwrap();
+        // Ignored: build-artifact ext, Finder metadata, extensionless root binary.
         fs::write(base.join("main.o"), "").unwrap();
-        fs::write(base.join(".hidden"), "").unwrap();
+        fs::write(base.join(".DS_Store"), "").unwrap();
         fs::write(base.join("a.out"), "").unwrap();
         fs::write(base.join("compiled_binary"), "").unwrap(); // extensionless @ root
-                                                              // `.jade` dotdir is the one dotfile exception.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exe = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(base.join("compiled_binary"), exe).unwrap();
+        }
         fs::create_dir_all(base.join(".jade")).unwrap();
         fs::write(base.join(".jade").join("workspace.json"), "{}").unwrap();
         // Ignored dirs.
@@ -613,8 +644,12 @@ mod tests {
             .map(|n| n.name.as_str())
             .collect();
         // main.cpp (Source) < util.h (Header) < notes.txt (Doc), even though the
-        // plain alphabetical order would be main.cpp, notes.txt, util.h.
-        assert_eq!(files, vec!["main.cpp", "util.h", "notes.txt"]);
+        // plain alphabetical order would be main.cpp, notes.txt, util.h. The
+        // two files of no known kind come last.
+        assert_eq!(
+            files,
+            vec!["main.cpp", "util.h", "notes.txt", ".clang-format", "sdkconfig"]
+        );
     }
 
     #[test]
@@ -628,13 +663,21 @@ mod tests {
         assert!(names.contains(&"util.h"));
         assert!(names.contains(&"notes.txt"));
         assert!(names.contains(&"src"));
-        assert!(names.contains(&".jade")); // dotfile exception
+        assert!(names.contains(&".jade"));
+        assert!(names.contains(&".clang-format"), "dotfiles are shown");
+        assert!(
+            names.contains(&"sdkconfig"),
+            "an extensionless root file that is not executable is not a binary"
+        );
 
         // Ignored.
         assert!(!names.contains(&"main.o"), "build artifact ext");
-        assert!(!names.contains(&".hidden"), "dotfile");
+        assert!(!names.contains(&".DS_Store"), "Finder metadata");
         assert!(!names.contains(&"a.out"), "ignored ext");
-        assert!(!names.contains(&"compiled_binary"), "root extensionless");
+        assert!(
+            !names.contains(&"compiled_binary"),
+            "root extensionless executable"
+        );
         assert!(!names.contains(&"node_modules"));
         assert!(!names.contains(&"cmake-build-jade"));
         assert!(!names.contains(&"app.dSYM"));
@@ -672,6 +715,25 @@ mod tests {
             .unwrap()
             .iter()
             .any(|n| n.name == "gpu.metal"));
+    }
+
+    /// A dot-directory is listed, but even the full scan leaves it unloaded —
+    /// otherwise Quick Open's cache would fill with a virtualenv's files. A
+    /// click still opens it.
+    #[test]
+    fn dot_directories_show_but_load_only_on_expand() {
+        let dir = temp_fixture();
+        let venv = dir.0.join(".venv");
+        fs::create_dir_all(venv.join("lib")).unwrap();
+        fs::write(venv.join("lib").join("site.py"), "").unwrap();
+
+        let mut tree = FileTree::scan_full(dir.0.clone());
+        let node = tree.roots.iter().find(|n| n.name == ".venv").unwrap();
+        assert!(node.is_unloaded_dir(), "the full scan must not descend");
+
+        tree.toggle_dir(&venv);
+        let rows = tree.visible_rows();
+        assert!(rows.iter().any(|r| r.name == "lib" && r.depth == 1));
     }
 
     #[test]
@@ -763,12 +825,15 @@ mod tests {
         // Kept.
         assert!(is_watch_relevant(&root.join("src/main.cpp")));
         assert!(is_watch_relevant(&root.join("util.h")));
-        assert!(is_watch_relevant(&root.join(".jade/workspace.json"))); // exception
-                                                                        // Dropped: ignored dir component, build-artifact ext, dotfile, dSYM.
+        assert!(is_watch_relevant(&root.join(".jade/workspace.json")));
+        assert!(is_watch_relevant(&root.join(".clang-format")));
+        assert!(is_watch_relevant(&root.join(".github/workflows/ci.yml")));
+        // Dropped: ignored dir component, build-artifact ext, Finder metadata, dSYM.
         assert!(!is_watch_relevant(&root.join("cmake-build-jade/out.o")));
         assert!(!is_watch_relevant(&root.join("node_modules/x/index.js")));
         assert!(!is_watch_relevant(&root.join("src/main.o")));
         assert!(!is_watch_relevant(&root.join(".git/HEAD")));
+        assert!(!is_watch_relevant(&root.join("src/.DS_Store")));
         assert!(!is_watch_relevant(&root.join("app.dSYM/Contents")));
         assert!(!is_watch_relevant(&root.join("lib.dylib")));
     }
