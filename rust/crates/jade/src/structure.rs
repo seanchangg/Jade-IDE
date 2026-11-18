@@ -1,4 +1,4 @@
-//! Tree-sitter C++ symbol outline (feature inventory §5.5).
+//! Tree-sitter symbol outline for C++ and Python (feature inventory §5.5).
 //!
 //! Replaces the Electron regex parser (`panels/structure-panel.ts`) with a real
 //! parse: the same `tree-sitter-cpp` grammar already used by [`crate::highlight`]
@@ -171,27 +171,97 @@ struct Raw {
     children: Vec<usize>,
 }
 
-/// Parse C++/Metal source into a nested outline. Returns an empty vec if the
-/// grammar/query fails to load or the parse produces no symbols.
-/// The compiled [`STRUCTURE_QUERY`], built once.
+/// The Python outline query (docs/python-mode.md). Same capture scheme as
+/// [`STRUCTURE_QUERY`]: `@def.func` becomes `Method` under a class. A decorated
+/// definition is captured at its `def`/`class` node, so the row reveals that
+/// line and not the decorator. Members are the assignments directly in a class
+/// body (`x = 1`, `x: int`); `self.x` assignments inside methods are not listed.
+pub const PYTHON_STRUCTURE_QUERY: &str = r#"
+(class_definition name: (identifier) @name) @def.class
+(function_definition name: (identifier) @name) @def.func
+(class_definition
+  body: (block
+    (expression_statement
+      (assignment left: (identifier) @name) @def.member)))
+"#;
+
+/// Which outline query (and grammar) a parse uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lang {
+    Cpp,
+    Python,
+}
+
+impl Lang {
+    fn language(self) -> tree_sitter::Language {
+        match self {
+            Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+            Lang::Python => tree_sitter_python::LANGUAGE.into(),
+        }
+    }
+}
+
+/// The compiled outline query for `lang`, built once.
 ///
-/// Compiling it analyzes the whole C++ parse table — about 45 ms, measured,
-/// against 10 ms to parse a 2,600-line header — so paying it per call made
-/// every outline cost several frames before any parsing began.
-fn structure_query() -> Option<&'static Query> {
-    static QUERY: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
-    QUERY
-        .get_or_init(|| Query::new(&tree_sitter_cpp::LANGUAGE.into(), STRUCTURE_QUERY).ok())
+/// Compiling [`STRUCTURE_QUERY`] analyzes the whole C++ parse table — about
+/// 45 ms, measured, against 10 ms to parse a 2,600-line header — so paying it
+/// per call made every outline cost several frames before any parsing began.
+fn structure_query(lang: Lang) -> Option<&'static Query> {
+    static CPP: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
+    static PYTHON: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
+    let (cell, text) = match lang {
+        Lang::Cpp => (&CPP, STRUCTURE_QUERY),
+        Lang::Python => (&PYTHON, PYTHON_STRUCTURE_QUERY),
+    };
+    cell.get_or_init(|| Query::new(&lang.language(), text).ok())
         .as_ref()
 }
 
+/// Parse C++/Metal source into a nested outline. Returns an empty vec if the
+/// grammar/query fails to load or the parse produces no symbols.
 pub fn parse_symbols(source: &str) -> Vec<Symbol> {
-    let language = tree_sitter_cpp::LANGUAGE;
-    let Some(query) = structure_query() else {
+    parse_with(Lang::Cpp, source)
+}
+
+/// Parse Python source into a nested outline: classes, functions, methods,
+/// and class-body attributes. A class that derives from an `Enum`/`Flag` base
+/// shows as an enum. `access` is always `None` (Python has no access levels).
+pub fn parse_python_symbols(source: &str) -> Vec<Symbol> {
+    parse_with(Lang::Python, source)
+}
+
+/// The outline for a file, by its grammar ([`crate::highlight::grammar_for`]).
+/// Empty for a language without an outline query (Verilog, plain text).
+pub fn parse_symbols_for(path: &std::path::Path, source: &str) -> Vec<Symbol> {
+    use crate::highlight::Grammar;
+    match crate::highlight::grammar_for(path) {
+        Some(Grammar::Cpp) => parse_symbols(source),
+        Some(Grammar::Python) => parse_python_symbols(source),
+        Some(Grammar::Verilog) | None => Vec::new(),
+    }
+}
+
+/// True if a Python `class_definition` lists an enum base (`Enum`, `IntEnum`,
+/// `enum.Flag` …). Name-based: an alias or an indirect base is not seen.
+fn is_python_enum(class: Node, src: &[u8]) -> bool {
+    let Some(bases) = class.child_by_field_name("superclasses") else {
+        return false;
+    };
+    let mut cursor = bases.walk();
+    let found = bases.named_children(&mut cursor).any(|base| {
+        let text = base.utf8_text(src).unwrap_or("");
+        let last = text.rsplit('.').next().unwrap_or(text);
+        matches!(last, "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag")
+    });
+    found
+}
+
+fn parse_with(lang: Lang, source: &str) -> Vec<Symbol> {
+    let Some(query) = structure_query(lang) else {
         return Vec::new();
     };
     let mut parser = tree_sitter::Parser::new();
-    if parser.set_language(&language.into()).is_err() {
+    if parser.set_language(&lang.language()).is_err() {
         return Vec::new();
     }
     let Some(tree) = parser.parse(source, None) else {
@@ -227,9 +297,12 @@ pub fn parse_symbols(source: &str) -> Vec<Symbol> {
                 });
             }
         }
-        let (Some(node), Some(kind), Some(name_node)) = (container, raw_kind, name_node) else {
+        let (Some(node), Some(mut kind), Some(name_node)) = (container, raw_kind, name_node) else {
             continue;
         };
+        if lang == Lang::Python && kind == RawKind::Class && is_python_enum(node, src) {
+            kind = RawKind::Enum;
+        }
         if id_to_idx.contains_key(&node.id()) {
             continue;
         }
@@ -268,7 +341,10 @@ pub fn parse_symbols(source: &str) -> Vec<Symbol> {
         .filter(|(_, r)| r.parent.is_none())
         .map(|(i, _)| i)
         .collect();
-    let mut out: Vec<Symbol> = roots.iter().map(|&i| build(i, &raws, source)).collect();
+    let mut out: Vec<Symbol> = roots
+        .iter()
+        .map(|&i| build(i, &raws, source, lang))
+        .collect();
     out.sort_by_key(|s| s.line);
     out
 }
@@ -300,10 +376,16 @@ fn resolve_parents(
 
 /// Convert a raw entry (and its subtree) into an owned [`Symbol`], resolving the
 /// final kind and access.
-fn build(idx: usize, raws: &[Raw], source: &str) -> Symbol {
+fn build(idx: usize, raws: &[Raw], source: &str, lang: Lang) -> Symbol {
     let r = &raws[idx];
     let parent_kind = r.parent.map(|p| raws[p].raw_kind);
-    let in_aggregate = matches!(parent_kind, Some(RawKind::Class) | Some(RawKind::Struct));
+    // A Python enum is a class, so its functions are methods. A C++ enum has
+    // no captured children.
+    let in_aggregate = match parent_kind {
+        Some(RawKind::Class) | Some(RawKind::Struct) => true,
+        Some(RawKind::Enum) => lang == Lang::Python,
+        _ => false,
+    };
 
     let kind = match r.raw_kind {
         RawKind::Namespace => SymbolKind::Namespace,
@@ -320,8 +402,11 @@ fn build(idx: usize, raws: &[Raw], source: &str) -> Symbol {
         }
     };
 
-    // Access only meaningful for members/methods of a class/struct.
-    let access = if in_aggregate && matches!(kind, SymbolKind::Method | SymbolKind::Member) {
+    // Access only meaningful for members/methods of a C++ class/struct.
+    let access = if lang == Lang::Cpp
+        && in_aggregate
+        && matches!(kind, SymbolKind::Method | SymbolKind::Member)
+    {
         let parent_line = r.parent.map(|p| raws[p].line).unwrap_or(0);
         Some(access_at(r.line, parent_line, source, parent_kind))
     } else {
@@ -331,7 +416,7 @@ fn build(idx: usize, raws: &[Raw], source: &str) -> Symbol {
     let mut children: Vec<Symbol> = raws[idx]
         .children
         .iter()
-        .map(|&c| build(c, raws, source))
+        .map(|&c| build(c, raws, source, lang))
         .collect();
     children.sort_by_key(|s| s.line);
 
@@ -515,6 +600,87 @@ int add(int a, int b) {
         // A line outside any symbol has no tint.
         assert_eq!(line_tint(&syms, 3), Some(0)); // still inside a()'s block
         assert_eq!(line_tint(&syms, 99), None);
+    }
+
+    const PY_FIXTURE: &str = r#"
+import enum
+from dataclasses import dataclass
+
+LIMIT = 3
+
+class Color(enum.Enum):
+    RED = 1
+    GREEN = 2
+
+    def label(self):
+        return self.name
+
+@dataclass
+class Point:
+    x: int
+    y: int = 0
+
+    @property
+    def norm(self):
+        return 1
+
+    async def load(self):
+        def inner():
+            pass
+        self.z = 1
+
+def main():
+    pass
+"#;
+
+    #[test]
+    fn python_query_compiles() {
+        let language = tree_sitter_python::LANGUAGE;
+        assert!(Query::new(&language.into(), PYTHON_STRUCTURE_QUERY).is_ok());
+    }
+
+    #[test]
+    fn python_classes_functions_methods_and_members() {
+        let syms = parse_python_symbols(PY_FIXTURE);
+        // Module-level assignments (`LIMIT`) are not symbols.
+        let top: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(top, vec!["Color", "Point", "main"]);
+
+        let color = &syms[0];
+        assert_eq!(color.kind, SymbolKind::Enum);
+        assert_eq!(find(&color.children, "RED").unwrap().kind, SymbolKind::Member);
+        assert_eq!(find(&color.children, "label").unwrap().kind, SymbolKind::Method);
+
+        let point = &syms[1];
+        assert_eq!(point.kind, SymbolKind::Class);
+        // The decorated class starts on its `class` line.
+        assert!(PY_FIXTURE.lines().nth(point.line - 1).unwrap().starts_with("class Point"));
+        let x = find(&point.children, "x").expect("annotated attribute");
+        assert_eq!(x.kind, SymbolKind::Member);
+        assert_eq!(x.access, None);
+        assert_eq!(find(&point.children, "y").unwrap().kind, SymbolKind::Member);
+        assert_eq!(find(&point.children, "norm").unwrap().kind, SymbolKind::Method);
+        // `self.z = 1` is not a member.
+        assert!(find(&point.children, "z").is_none());
+
+        // A nested def sits under its method, as a function.
+        let load = find(&point.children, "load").expect("async method");
+        assert_eq!(load.kind, SymbolKind::Method);
+        assert_eq!(find(&load.children, "inner").unwrap().kind, SymbolKind::Function);
+
+        assert_eq!(syms[2].kind, SymbolKind::Function);
+        assert_eq!(count(&syms), 11);
+    }
+
+    #[test]
+    fn parse_symbols_for_picks_the_grammar_by_path() {
+        use std::path::Path;
+        let py = parse_symbols_for(Path::new("train.py"), "def f():\n    pass\n");
+        assert_eq!(py.len(), 1);
+        let cpp = parse_symbols_for(Path::new("a.cpp"), "int f() {\n  return 1;\n}\n");
+        assert_eq!(cpp.len(), 1);
+        assert!(parse_symbols_for(Path::new("blink.v"), "module m; endmodule\n").is_empty());
+        assert!(parse_python_symbols("").is_empty());
     }
 
     #[test]

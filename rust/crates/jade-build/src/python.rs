@@ -50,6 +50,38 @@ pub fn interpreter(root: &Path) -> Option<PathBuf> {
     find_python3()
 }
 
+/// The virtual environment of the project (`.venv`, then `venv`), if one
+/// exists.
+pub fn project_venv(root: &Path) -> Option<PathBuf> {
+    [".venv", "venv"]
+        .iter()
+        .map(|dir| root.join(dir))
+        .find(|dir| dir.join("bin/python").is_file())
+}
+
+/// The language server programs that Jade can drive, best first.
+pub const LANGUAGE_SERVERS: [&str; 3] = ["basedpyright-langserver", "pyright-langserver", "pylsp"];
+
+/// The Python language server for a project in `root`, as `(program, name)`
+/// with `name` from [`LANGUAGE_SERVERS`]. `JADE_PYTHON_LSP` (must exist) wins.
+/// Then the search covers the project venv, the PATH, and the usual install
+/// directories.
+pub fn language_server(root: &Path) -> Option<(PathBuf, String)> {
+    if let Ok(explicit) = std::env::var("JADE_PYTHON_LSP") {
+        let program = PathBuf::from(&explicit);
+        if !explicit.is_empty() && program.exists() {
+            let file = program.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let name = LANGUAGE_SERVERS
+                .iter()
+                .find(|n| file.starts_with(*n))
+                .unwrap_or(&"pylsp");
+            return Some((program, name.to_string()));
+        }
+    }
+    let venv_bin: Vec<PathBuf> = project_venv(root).map(|v| v.join("bin")).into_iter().collect();
+    crate::venv::find_program(&LANGUAGE_SERVERS, &venv_bin)
+}
+
 /// True for a path that Build and Run handle as Python.
 pub fn is_python(path: &Path) -> bool {
     path.extension()

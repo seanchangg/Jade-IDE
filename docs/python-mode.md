@@ -6,16 +6,48 @@ Jade has no separate Python mode. When the active tab is a `.py` file, Build and
 
 | Function | Behavior |
 |---|---|
-| Syntax colors | The `tree-sitter-python` grammar (`.py` and `.pyi`) |
-| Indent | A line that ends with `:` indents the next line one step |
+| Syntax colors | The `tree-sitter-python` grammar (`.py` and `.pyi`). A `CamelCase` name shows as a type and an `UPPER_CASE` name shows as a constant |
+| Indent | Refer to "Indent" below |
+| Brackets and quotes | `(`, `[`, `{`, `"`, and `'` insert their closer. This applies to all languages |
+| Diagnostics, completion, hover | A Python language server supplies them. Refer to "The language server" below |
+| Structure tab | An outline of the classes, the functions, the methods, and the class attributes. Click a row to go to its line |
 | Build | A syntax check of the file. A syntax error shows as a build error with its line |
 | Run | The interpreter starts the file. No build is necessary first |
 | Stop | Stops the interpreter |
-| Project log | A failed check or a failed run opens an incident, as for a compiled program |
+| Project log | The output of a run is context for the draft of an entry (⌘L). Jade records nothing by itself |
 
 Build compiles the file in memory. It writes no `__pycache__` directory.
 
 Run uses the file as it is on disk. Save the file before you click Run.
+
+## Indent
+
+- One indent step is four spaces. A file that already indents with hard tabs keeps hard tabs.
+- The Tab key inserts spaces to the next stop. Backspace in the indent removes one step.
+- Enter after a line that ends with `:` adds one step.
+- Enter after an open bracket adds one step. Enter between `(` and `)` puts the `)` on its own line.
+- Enter after a `return`, `pass`, `break`, `continue`, or `raise` line removes one step.
+- `else:`, `elif ...:`, `except ...:`, and `finally:` move one step out when you type the `:`.
+- The third `"` of `"""` also inserts the three closing quotes.
+
+## The language server
+
+Jade does not include a Python language server. It starts the first of these that the machine has:
+
+1. The path in the environment variable `JADE_PYTHON_LSP`.
+2. `basedpyright-langserver`
+3. `pyright-langserver`
+4. `pylsp`
+
+For each name, Jade looks in the `bin` directory of the project virtual environment, then on the `PATH`, then in
+the usual install directories and `~/.local/bin`. To install one: `uv tool install basedpyright`.
+
+The server starts when the first Python file opens. It supplies the error and warning underlines, the counts in
+the top bar, completion, hover, signature help, and go-to-definition.
+
+- With `pylsp`, pyflakes finds the problems. The style checks (pycodestyle, mccabe) are off.
+- The server reads the packages of the project virtual environment (`.venv`, then `venv`).
+- If the machine has no server, the Output panel shows one line and the editor has no diagnostics.
 
 ## The interpreter
 
@@ -32,9 +64,10 @@ The file runs from the workspace directory. A file outside the workspace runs fr
 
 - The output panel shows the traceback.
 - If the traceback has a frame in the active file, the editor marks that line.
-- The incident in the project log gets the last line of the traceback as its title, for example
-  `ValueError: bad`. It gets the file and the line of the last frame that is in the project. Frames in
-  `.venv`, `venv`, and `site-packages` do not count.
+- The frame is the last one that is in the project. Frames in `.venv`, `venv`, and `site-packages` do not
+  count.
+- The project log does not record the failure. Press ⌘L to make an entry; the traceback is then context for
+  the draft.
 
 ## Telemetry
 
@@ -47,7 +80,7 @@ buffer views stay empty for a Python run.
 ## Limits
 
 - No debugger. The Debug button shows a message.
-- No language server: no completion, no diagnostics while you type, no go-to-definition.
+- The language server is not part of Jade. A machine without one has no diagnostics and no completion.
 - No arguments for the file, and no selection of the interpreter in the app.
 - "Run with tracking" starts a normal run.
 - Explain has no outline for a Python file.

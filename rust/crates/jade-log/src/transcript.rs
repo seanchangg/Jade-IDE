@@ -6,10 +6,10 @@
 //! line types it knows (a typed prompt, a text reply, the session title)
 //! and ignores every line it cannot read.
 //!
-//! [`Reader`] reads each file incrementally and groups the lines into a
-//! [`Session`]. A session is handed out once it has been quiet for a while;
-//! the caller stores the returned offset, so a restart reads a line again
-//! only when its session was not yet handed out.
+//! [`Reader`] reads each file incrementally and keeps the turns of each
+//! session until a log entry uses them ([`Reader::mark_logged`]). The caller
+//! stores the returned offsets, so a restart reads only the lines that came
+//! after the last entry.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -18,7 +18,6 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::incident::Question;
 
 /// One question and the last text that the assistant wrote in reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,14 +157,6 @@ struct FileState {
     session: Session,
 }
 
-/// A session that went quiet, with the offset to store for its file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Flushed {
-    pub file: String,
-    pub offset: u64,
-    pub session: Session,
-}
-
 /// Reads every session file of one workspace incrementally.
 #[derive(Debug)]
 pub struct Reader {
@@ -252,47 +243,30 @@ impl Reader {
         new_files
     }
 
-    /// The questions asked from `from` to `to` (Unix seconds), over every
-    /// session, in time order. For the page of an incident.
-    pub fn questions_between(&self, from: i64, to: i64) -> Vec<Question> {
-        let mut turns: Vec<&Turn> = self
+    /// The turns that no log entry has used yet, over every session, in
+    /// time order. The context of the next draft.
+    pub fn turns(&self) -> Vec<Turn> {
+        let mut turns: Vec<Turn> = self
             .files
             .values()
-            .flat_map(|f| f.session.turns.iter())
-            .filter(|t| t.epoch >= from && t.epoch <= to)
+            .flat_map(|f| f.session.turns.iter().cloned())
             .collect();
         turns.sort_by_key(|t| t.epoch);
         turns
-            .into_iter()
-            .map(|t| Question {
-                prompt: t.prompt.clone(),
-                reply: t.reply.clone(),
-            })
-            .collect()
     }
 
-    /// Hand out every session with turns that has had no new line for
-    /// `idle_s` seconds, and forget its turns.
-    pub fn take_idle(&mut self, now: i64, idle_s: i64) -> Vec<Flushed> {
-        let mut out = Vec::new();
-        for (name, state) in &mut self.files {
-            let s = &mut state.session;
-            if s.turns.is_empty() || now - s.last_epoch < idle_s {
-                continue;
-            }
-            let session = Session {
-                id: s.id.clone(),
-                title: s.title.clone(),
-                turns: std::mem::take(&mut s.turns),
-                last_epoch: s.last_epoch,
-            };
-            out.push(Flushed {
-                file: name.clone(),
-                offset: state.read,
-                session,
-            });
-        }
-        out.sort_by_key(|f| f.session.last_epoch);
+    /// A log entry used the turns: forget them. Returns the offset of each
+    /// file, for the caller to store.
+    pub fn mark_logged(&mut self) -> Vec<(String, u64)> {
+        let mut out: Vec<(String, u64)> = self
+            .files
+            .iter_mut()
+            .map(|(name, state)| {
+                state.session.turns.clear();
+                (name.clone(), state.read)
+            })
+            .collect();
+        out.sort();
         out
     }
 }
@@ -392,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_incrementally_and_flushes_idle_sessions() {
+    fn reads_incrementally_and_forgets_the_turns_of_an_entry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("abc.jsonl");
         let mut f = File::create(&path).unwrap();
@@ -403,7 +377,7 @@ mod tests {
         let seen = r.poll();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].0, "abc.jsonl");
-        assert!(r.take_idle(10_000, 600).is_empty());
+        assert!(r.turns().is_empty());
 
         writeln!(f, "{}", user("1970-01-01T00:16:40Z", "why does it crash?")).unwrap();
         writeln!(f, "{}", assistant("1970-01-01T00:16:50Z", "Let me look.")).unwrap();
@@ -413,16 +387,16 @@ mod tests {
         f.flush().unwrap();
         assert!(r.poll().is_empty());
 
-        let q = r.questions_between(1000, 1030);
+        let q = r.turns();
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].reply, "The index is stale.");
+        assert_eq!(r.turns().len(), 1, "a look does not use the turns");
 
-        assert!(r.take_idle(1100, 600).is_empty(), "still active");
-        let flushed = r.take_idle(1020 + 600, 600);
-        assert_eq!(flushed.len(), 1);
-        assert_eq!(flushed[0].session.id, "abc");
-        assert_eq!(flushed[0].session.turns.len(), 1);
-        assert!(r.take_idle(99_999, 600).is_empty(), "handed out once");
+        // An entry uses them. The offset is where the next reader starts.
+        let offsets = r.mark_logged();
+        assert_eq!(offsets.len(), 1);
+        assert_eq!(offsets[0].0, "abc.jsonl");
+        assert!(r.turns().is_empty(), "used once");
 
         // A session that starts after the first poll is read from its start.
         std::fs::write(
@@ -431,17 +405,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.poll(), vec![("new.jsonl".to_string(), 0)]);
-        let new = r.take_idle(99_999, 600);
-        assert_eq!(new[0].session.turns[0].prompt, "a new session");
+        assert_eq!(r.turns()[0].prompt, "a new session");
 
         // A new reader that starts at the stored offset sees only the rest.
         writeln!(f, "{}", &user("1970-01-01T00:17:10Z", "and the fix?")[30..]).unwrap();
         let mut r2 = Reader::new(dir.path().to_path_buf(), true);
-        r2.seed(&flushed[0].file, flushed[0].offset);
+        r2.seed(&offsets[0].0, offsets[0].1);
+        r2.seed("new.jsonl", u64::MAX);
         r2.poll();
-        let rest = r2.take_idle(99_999, 600);
-        assert_eq!(rest[0].session.turns.len(), 1);
-        assert_eq!(rest[0].session.turns[0].prompt, "and the fix?");
+        let rest = r2.turns();
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].prompt, "and the fix?");
     }
 
     #[test]
@@ -454,6 +428,6 @@ mod tests {
         .unwrap();
         let mut r = Reader::new(dir.path().to_path_buf(), true);
         r.poll();
-        assert_eq!(r.take_idle(1000, 600)[0].session.turns.len(), 2);
+        assert_eq!(r.turns().len(), 2);
     }
 }

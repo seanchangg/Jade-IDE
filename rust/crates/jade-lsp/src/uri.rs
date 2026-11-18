@@ -22,6 +22,7 @@ pub fn language_id(path: &Path) -> &'static str {
         Some("m") => "objective-c",
         Some("mm") => "objective-cpp",
         Some("cu") => "cuda",
+        Some("py") | Some("pyi") => "python",
         _ => "cpp",
     }
 }

@@ -136,17 +136,17 @@ impl OpenTab {
             Some(h) => h.highlight(text),
             None => highlight::highlight_file(path, text, palette),
         };
-        // Only the C++ family runs the static analyzers; Verilog highlights
-        // without flow/size/structure decorations.
-        let (sizes, flow, symbols) = if highlight::is_cpp_family(path) {
+        // Only the C++ family runs the flow/size analyzers. The outline also
+        // covers Python; Verilog highlights without any of the three.
+        let (sizes, flow) = if highlight::is_cpp_family(path) {
             (
                 size_annotations::collect_size_annotations(text),
                 flow::analyze(text),
-                structure::parse_symbols(text),
             )
         } else {
-            (HashMap::new(), FlowAnalysis::default(), Vec::new())
+            (HashMap::new(), FlowAnalysis::default())
         };
+        let symbols = structure::parse_symbols_for(path, text);
         OpenTab {
             path: path.to_path_buf(),
             name: path
@@ -253,8 +253,9 @@ impl OpenTab {
             changed = true;
         }
         if self.struct_debounce.poll(now_ms) {
-            if self.is_cpp_family() {
-                self.symbols = structure::parse_symbols(&self.buffer.to_string());
+            if highlight::grammar_for(&self.path).is_some() {
+                self.symbols =
+                    structure::parse_symbols_for(&self.path, &self.buffer.to_string());
             }
             changed = true;
         }

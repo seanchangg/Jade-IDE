@@ -18,20 +18,18 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct LogPrefs {
-    /// Record builds, runs, notes and sessions at all.
+    /// The log is on for this project: ⌘L opens the entry field.
     pub enabled: bool,
     /// The URL or the id of where the pages go in Notion: a database, used
     /// as it is, or a page, which gets a new database below it.
     /// Empty: capture continues into the outbox and nothing is sent.
     pub notion_url: String,
-    /// Let the local chat model decide the unclear cases and write the
-    /// titles. Off: the rules decide, and the user is asked about the rest.
+    /// Let a model write the draft of an entry and merge the words of the
+    /// user into it. Off: an entry is the words of the user as they are.
     pub use_model: bool,
-    /// Read the Claude Code sessions of the workspace.
+    /// Read the Claude Code sessions of the workspace as context for a
+    /// draft.
     pub claude_transcripts: bool,
-    /// Also turn the sessions from before the first run into pages. Off: a
-    /// session file is read from where it ends when Jade first sees it.
-    pub transcript_backfill: bool,
     /// When the URL is a page: write the entries to the page itself as a
     /// running journal. Off: the page gets a database below it, one row per
     /// entry, which can be sorted and filtered. No effect on a database URL.
@@ -47,7 +45,6 @@ impl Default for LogPrefs {
             notion_url: String::new(),
             use_model: true,
             claude_transcripts: true,
-            transcript_backfill: false,
             journal: false,
             path: None,
         }
@@ -146,7 +143,6 @@ mod tests {
 
         let mut p = LogPrefs::load_from(&path);
         assert!(p.enabled && p.use_model && p.claude_transcripts);
-        assert!(!p.transcript_backfill);
         p.notion_url = "abc".into();
         p.save();
         assert_eq!(LogPrefs::load_from(&path).notion_url, "abc");
@@ -171,10 +167,10 @@ mod tests {
         assert_eq!(global.for_workspace(&dir), global, "no file, no change");
 
         let file = LogPrefs::workspace_path(&dir);
-        std::fs::write(&file, r#"{"notionUrl": "metal-llm-page", "transcriptBackfill": true}"#).unwrap();
+        std::fs::write(&file, r#"{"notionUrl": "metal-llm-page", "journal": true}"#).unwrap();
         let p = global.for_workspace(&dir);
         assert_eq!(p.notion_url, "metal-llm-page");
-        assert!(p.transcript_backfill);
+        assert!(p.journal);
         assert!(!p.use_model, "the global value stays");
 
         std::fs::write(&file, r#"{"enabled": "yes"}"#).unwrap();

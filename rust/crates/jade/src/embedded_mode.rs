@@ -524,7 +524,6 @@ impl JadeApp {
             self.status_line(&format!("[jade] Uploading {name}..."));
         } else {
             self.building = true;
-            self.log_started();
             self.mem.reset();
             self.embedded_build_root = Some((req.root.clone(), driver.clone()));
             let board = if req.settings.board.is_empty() {

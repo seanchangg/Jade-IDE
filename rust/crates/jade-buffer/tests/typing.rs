@@ -1,7 +1,7 @@
 //! Typing helpers: bracket auto-close, type-over, auto-surround, quote rules,
 //! Enter auto-indent, the hard-tab Tab key, and the grapheme-aware deletes.
 
-use jade_buffer::{Buffer, Selection};
+use jade_buffer::{Buffer, IndentLang, Selection};
 
 #[test]
 fn typing_plain_char_inserts_and_advances() {
@@ -336,4 +336,70 @@ fn a_single_row_selection_does_not_span_rows() {
     let mut b = Buffer::from_text("abc");
     select_rows(&mut b, 0, 2);
     assert!(!b.selection_spans_rows()); // Tab inserts one tab over it instead
+}
+
+// ── Pair rules, soft tabs ───────────────────────────────────────────────────
+
+#[test]
+fn bracket_before_a_word_does_not_auto_close() {
+    let mut b = Buffer::from_text("foo");
+    b.set_caret(0);
+    b.type_char('(');
+    assert_eq!(b.to_string(), "(foo");
+}
+
+#[test]
+fn quote_auto_closes_after_a_string_prefix() {
+    let mut b = Buffer::from_text("x = f");
+    b.set_caret(5);
+    b.type_char('"');
+    assert_eq!(b.to_string(), "x = f\"\"");
+}
+
+#[test]
+fn python_third_quote_completes_a_triple_quote() {
+    let mut b = Buffer::from_text("");
+    for _ in 0..3 {
+        b.type_char_in('"', IndentLang::Python);
+    }
+    assert_eq!(b.to_string(), "\"\"\"\"\"\"");
+    assert_eq!(b.selection().caret(), 3);
+}
+
+#[test]
+fn backspace_between_an_empty_pair_removes_both_chars() {
+    let mut b = Buffer::from_text("f");
+    b.set_caret(1);
+    b.type_char('(');
+    b.delete_backward();
+    assert_eq!(b.to_string(), "f");
+}
+
+#[test]
+fn backspace_in_a_space_indent_removes_one_step() {
+    let mut b = Buffer::from_text("        x");
+    b.set_caret(8);
+    b.delete_backward();
+    assert_eq!(b.to_string(), "    x");
+    let mut b = Buffer::from_text("      x");
+    b.set_caret(6);
+    b.delete_backward();
+    assert_eq!(b.to_string(), "    x");
+}
+
+#[test]
+fn soft_tab_inserts_spaces_to_the_next_stop() {
+    let mut b = Buffer::from_text("ab");
+    b.set_caret(2);
+    b.insert_soft_tab();
+    assert_eq!(b.to_string(), "ab  ");
+    b.insert_soft_tab();
+    assert_eq!(b.to_string(), "ab      ");
+}
+
+#[test]
+fn indent_style_follows_the_file() {
+    assert_eq!(Buffer::from_text("a\nb\n").indents_with_spaces(), None);
+    assert_eq!(Buffer::from_text("a:\n    b\n").indents_with_spaces(), Some(true));
+    assert_eq!(Buffer::from_text("a {\n\tb\n}\n").indents_with_spaces(), Some(false));
 }

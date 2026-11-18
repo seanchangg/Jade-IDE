@@ -155,6 +155,40 @@ pub enum LspEvent {
     Exited,
 }
 
+/// A language server to start: the program and the options it gets.
+/// [`LspClient::initialize_with`] builds the clangd one; a Python server
+/// (pylsp, pyright) comes from the app.
+#[derive(Debug, Clone)]
+pub struct ServerSpec {
+    /// The server name for messages (`clangd`, `pylsp` …).
+    pub name: String,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// `initializationOptions` of the `initialize` request.
+    pub init_options: Value,
+    /// The settings tree. Sent once in `workspace/didChangeConfiguration`, and
+    /// each `workspace/configuration` item gets the subtree of its dotted
+    /// `section`. `Value::Null` sends nothing and answers `{}`.
+    pub settings: Value,
+}
+
+/// The subtree of `settings` at the dotted `section` (`python.analysis`), or
+/// `{}` when a step is missing. No section gives the whole tree.
+fn settings_section(settings: &Value, section: Option<&str>) -> Value {
+    let mut node = settings;
+    for key in section.unwrap_or("").split('.').filter(|k| !k.is_empty()) {
+        match node.get(key) {
+            Some(next) => node = next,
+            None => return json!({}),
+        }
+    }
+    if node.is_null() {
+        json!({})
+    } else {
+        node.clone()
+    }
+}
+
 /// Namespace for the constructor. `LspClient::initialize` spawns clangd and
 /// returns a live [`LspHandle`].
 pub struct LspClient;
@@ -184,15 +218,32 @@ impl LspClient {
         include_dir: Option<&Path>,
         extra_args: &[String],
     ) -> Result<LspHandle> {
-        let mut child = Command::new("clangd")
-            .args(clangd_args(extra_args))
+        let mut fallback_flags = vec![json!("-std=c++17")];
+        if let Some(inc) = include_dir {
+            fallback_flags.push(json!(format!("-I{}", inc.display())));
+        }
+        let spec = ServerSpec {
+            name: "clangd".into(),
+            program: PathBuf::from("clangd"),
+            args: clangd_args(extra_args),
+            init_options: json!({ "fallbackFlags": fallback_flags }),
+            settings: Value::Null,
+        };
+        Self::initialize_server(root, &spec).await
+    }
+
+    /// Spawn the server that `spec` describes with `cwd = root`, run the
+    /// initialize handshake, and return a handle.
+    pub async fn initialize_server(root: &Path, spec: &ServerSpec) -> Result<LspHandle> {
+        let mut child = Command::new(&spec.program)
+            .args(&spec.args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| LspError::Init(format!("spawn clangd: {e}")))?;
+            .map_err(|e| LspError::Init(format!("spawn {}: {e}", spec.name)))?;
 
         let mut stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
@@ -214,10 +265,6 @@ impl LspClient {
 
         // ── initialize request (id 0) ──
         let root_uri = uri_from_path(root);
-        let mut fallback_flags = vec![json!("-std=c++17")];
-        if let Some(inc) = include_dir {
-            fallback_flags.push(json!(format!("-I{}", inc.display())));
-        }
         let workspace_name = root
             .file_name()
             .and_then(|s| s.to_str())
@@ -227,7 +274,7 @@ impl LspClient {
         let init_params = json!({
             "processId": std::process::id(),
             "rootUri": root_uri.as_str(),
-            "initializationOptions": { "fallbackFlags": fallback_flags },
+            "initializationOptions": spec.init_options,
             "capabilities": {
                 "textDocument": {
                     "completion": {
@@ -308,6 +355,20 @@ impl LspClient {
         .await
         .map_err(|e| LspError::Init(format!("write initialized: {e}")))?;
 
+        // pylsp reads its plugin settings only from this notification.
+        if !spec.settings.is_null() {
+            write_message(
+                &mut stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "method": "workspace/didChangeConfiguration",
+                    "params": { "settings": spec.settings },
+                }),
+            )
+            .await
+            .map_err(|e| LspError::Init(format!("write settings: {e}")))?;
+        }
+
         // Spin up reader + actor.
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let (incoming_tx, incoming_rx) = mpsc::unbounded_channel();
@@ -329,6 +390,7 @@ impl LspClient {
             pending: HashMap::new(),
             next_id: 1,
             event_tx: event_tx.clone(),
+            settings: spec.settings.clone(),
         };
         tokio::spawn(actor.run(cmd_rx, incoming_rx));
 
@@ -596,6 +658,8 @@ struct Actor {
     pending: HashMap<u64, oneshot::Sender<Result<Value>>>,
     next_id: u64,
     event_tx: mpsc::UnboundedSender<LspEvent>,
+    /// [`ServerSpec::settings`], for `workspace/configuration` answers.
+    settings: Value,
 }
 
 impl Actor {
@@ -699,14 +763,23 @@ impl Actor {
         let method = method.and_then(Value::as_str).unwrap_or("");
         let result = match method {
             // Return one settings object per requested item (clangd asks for
-            // per-file config); empty objects = "use defaults".
+            // per-file config); empty objects = "use defaults". pyright asks
+            // for the `python` section to find the interpreter.
             "workspace/configuration" => {
-                let n = params
+                let items = params
                     .and_then(|p| p.get("items"))
                     .and_then(Value::as_array)
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                Value::Array(vec![json!({}); n])
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|item| {
+                            let section = item.get("section").and_then(Value::as_str);
+                            settings_section(&self.settings, section)
+                        })
+                        .collect(),
+                )
             }
             // registerCapability / unregisterCapability / workDoneProgress/create
             // and every other server request: null is the correct/benign reply.

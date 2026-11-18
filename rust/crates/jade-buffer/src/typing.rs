@@ -5,6 +5,7 @@
 
 use crate::buffer::{Buffer, PlannedEdit};
 use crate::edit::EditRecord;
+use crate::indent::IndentLang;
 use crate::point::Point;
 use crate::selection::Selection;
 
@@ -39,6 +40,13 @@ impl Buffer {
     /// over), auto-close (opener → insert the pair, caret between), and plain
     /// insertion. Coalesces into the current undo group.
     pub fn type_char(&mut self, ch: char) -> EditRecord {
+        self.type_char_in(ch, IndentLang::None)
+    }
+
+    /// [`Buffer::type_char`] with the language rules of `lang`. Python adds
+    /// one rule: the third quote of `"""` (or `'''`) also inserts the three
+    /// closing quotes.
+    pub fn type_char_in(&mut self, ch: char, lang: IndentLang) -> EditRecord {
         let mut plans: Vec<PlannedEdit> = Vec::new();
         let mut finals: Vec<Selection> = Vec::new();
         // Running byte delta so multi-cursor final positions stay correct.
@@ -82,7 +90,17 @@ impl Buffer {
 
             let caret = sel.head;
             let right = self.char_at(caret);
-            if is_closer(ch) && right == Some(ch) {
+            if lang == IndentLang::Python && self.completes_triple_quote(ch, caret) {
+                // `""|` + `"` → `"""|"""`.
+                let text: String = std::iter::repeat(ch).take(4).collect();
+                plans.push(PlannedEdit {
+                    start: caret,
+                    end: caret,
+                    text,
+                });
+                finals.push(Selection::at(shift(caret) + ch_len));
+                delta += 4 * ch_len as i64;
+            } else if is_closer(ch) && right == Some(ch) {
                 // Type-over: step across the existing closing char. No text edit.
                 finals.push(Selection::at(shift(caret) + ch_len));
             } else if self.should_auto_close(ch, caret) {
@@ -107,20 +125,54 @@ impl Buffer {
         self.transact(plans, finals, true)
     }
 
-    /// Whether typing `ch` at `caret` should auto-close. Brackets always do;
-    /// quotes only when not adjacent to a word char on either side (so an
-    /// apostrophe in `don't` or a closing string quote isn't doubled).
+    /// Whether typing `ch` at `caret` should auto-close. A bracket does unless
+    /// text follows the caret (`(` before `foo` must not become `()foo`).
+    /// Quotes only when not adjacent to a word char on either side (so an
+    /// apostrophe in `don't` or a closing string quote isn't doubled); a
+    /// string prefix (`f"`, `rb'`, `u8"`) does not count as a word.
     fn should_auto_close(&self, ch: char, caret: usize) -> bool {
         let Some(close) = closer_for(ch) else {
             return false;
         };
+        let right = self.char_at(caret);
         if ch != close {
-            return true; // a real bracket
+            // A real bracket: close before whitespace, a closer, or punctuation.
+            return right.is_none_or(|c| c.is_whitespace() || is_closer(c) || ",;:.".contains(c));
         }
         // Quote: suppress when a word char sits immediately left or right.
-        let left_word = self.char_before(caret).is_some_and(is_word);
-        let right_word = self.char_at(caret).is_some_and(is_word);
+        let left_word = self.char_before(caret).is_some_and(is_word)
+            && !self.string_prefix_before(caret);
+        let right_word = right.is_some_and(is_word);
         !left_word && !right_word
+    }
+
+    /// True when the word that ends at `caret` is a string-literal prefix
+    /// (Python `f`, `rb`, …; C++ `L`, `u8`, `R`).
+    fn string_prefix_before(&self, caret: usize) -> bool {
+        let row = self.byte_to_row(caret);
+        let line = self.line(row);
+        let head = &line[..caret - self.line_start_byte(row)];
+        let word_len = head.chars().rev().take_while(|c| is_word(*c)).count();
+        let word: String = head.chars().skip(head.chars().count() - word_len).collect();
+        matches!(
+            word.to_ascii_lowercase().as_str(),
+            "r" | "b" | "f" | "u" | "t" | "l" | "rb" | "br" | "rf" | "fr" | "rt" | "tr" | "u8"
+        )
+    }
+
+    /// True when `ch` is a quote, the two chars before `caret` are the same
+    /// quote, and no third one exists on either side.
+    fn completes_triple_quote(&self, ch: char, caret: usize) -> bool {
+        if ch != '"' && ch != '\'' {
+            return false;
+        }
+        let q = ch.len_utf8();
+        if caret < 2 * q || self.char_at(caret) == Some(ch) {
+            return false;
+        }
+        self.char_at(caret - q) == Some(ch)
+            && self.char_at(caret - 2 * q) == Some(ch)
+            && (caret < 3 * q || self.char_at(caret - 3 * q) != Some(ch))
     }
 
     /// The char immediately before `offset`, if any.
@@ -187,6 +239,49 @@ impl Buffer {
         self.transact(plans, finals, true)
     }
 
+    /// Insert spaces up to the next [`TAB_WIDTH`] stop at each caret (the Tab
+    /// key in a file that indents with spaces). A non-empty selection is
+    /// replaced.
+    pub fn insert_soft_tab(&mut self) -> EditRecord {
+        let mut plans = Vec::new();
+        let mut finals = Vec::new();
+        let mut delta: i64 = 0;
+        for sel in self.cursors.selections() {
+            let (start, end) = (sel.start(), sel.end());
+            let row = self.byte_to_row(start);
+            let line = self.line(row);
+            let col = display_col(&line[..start - self.line_start_byte(row)]);
+            let n = TAB_WIDTH - col % TAB_WIDTH;
+            plans.push(PlannedEdit {
+                start,
+                end,
+                text: " ".repeat(n),
+            });
+            let caret = (start as i64 + delta) as usize + n;
+            finals.push(Selection::at(caret));
+            delta += n as i64 - (end - start) as i64;
+        }
+        self.transact(plans, finals, true)
+    }
+
+    /// How the file indents: `Some(true)` for spaces, `Some(false)` for hard
+    /// tabs, `None` when no line is indented. Reads the first 2,000 lines.
+    pub fn indents_with_spaces(&self) -> Option<bool> {
+        let (mut spaces, mut tabs) = (0usize, 0usize);
+        for row in 0..self.line_count().min(2000) {
+            let line = self.line(row);
+            if line.starts_with('\t') {
+                tabs += 1;
+            } else if line.starts_with("  ") && !line.trim().is_empty() {
+                spaces += 1;
+            }
+        }
+        match (spaces, tabs) {
+            (0, 0) => None,
+            (s, t) => Some(s >= t),
+        }
+    }
+
     /// True when a selection covers more than one row. Tab indents the block in
     /// that case, and inserts one tab in every other case.
     pub fn selection_spans_rows(&self) -> bool {
@@ -200,6 +295,15 @@ impl Buffer {
     /// multi-row selection). An empty line stays empty, so the edit adds no
     /// trailing whitespace. The selections keep the same text.
     pub fn indent_lines(&mut self) -> EditRecord {
+        self.indent_lines_with("\t")
+    }
+
+    /// [`Buffer::indent_lines`] with [`TAB_WIDTH`] spaces as the indent step.
+    pub fn indent_lines_soft(&mut self) -> EditRecord {
+        self.indent_lines_with(&" ".repeat(TAB_WIDTH))
+    }
+
+    fn indent_lines_with(&mut self, unit: &str) -> EditRecord {
         let mut plans = Vec::new();
         for row in self.selected_rows() {
             if self.line(row).is_empty() {
@@ -209,7 +313,7 @@ impl Buffer {
             plans.push(PlannedEdit {
                 start,
                 end: start,
-                text: "\t".to_string(),
+                text: unit.to_string(),
             });
         }
         self.reindent(plans)
@@ -294,14 +398,31 @@ impl Buffer {
     }
 
     /// Delete backward: a non-empty selection, else one grapheme before the
-    /// caret (grapheme-aware — an emoji deletes as one unit).
+    /// caret (grapheme-aware — an emoji deletes as one unit). Two cases remove
+    /// more than one char:
+    /// * Between an empty pair (`(|)`, `"|"`), both chars go.
+    /// * In an indent made of spaces only, the caret goes back to the previous
+    ///   [`TAB_WIDTH`] stop, so one press removes one indent step.
     pub fn delete_backward(&mut self) -> EditRecord {
         self.delete_with(|b, sel| {
-            if sel.is_empty() {
-                b.grapheme_before(sel.head)..sel.head
-            } else {
-                sel.range()
+            if !sel.is_empty() {
+                return sel.range();
             }
+            let caret = sel.head;
+            let prev = b.grapheme_before(caret);
+            if let Some(close) = b.char_at(prev).and_then(closer_for) {
+                if prev < caret && b.char_at(caret) == Some(close) {
+                    return prev..caret + close.len_utf8();
+                }
+            }
+            let row = b.byte_to_row(caret);
+            let col = caret - b.line_start_byte(row);
+            let line = b.line(row);
+            if col > 1 && line.as_bytes()[..col].iter().all(|c| *c == b' ') {
+                let stop = (col - 1) / TAB_WIDTH * TAB_WIDTH;
+                return caret - (col - stop)..caret;
+            }
+            prev..caret
         })
     }
 
@@ -394,4 +515,16 @@ fn map_offset(plans: &[PlannedEdit], off: usize) -> usize {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// The display column after `head` (the text from the line start), with each
+/// hard tab drawn to the next [`TAB_WIDTH`] stop.
+fn display_col(head: &str) -> usize {
+    head.chars().fold(0, |col, c| {
+        if c == '\t' {
+            col + TAB_WIDTH - col % TAB_WIDTH
+        } else {
+            col + 1
+        }
+    })
 }

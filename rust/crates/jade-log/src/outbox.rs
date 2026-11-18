@@ -1,12 +1,12 @@
 //! The outbox: the pages that wait for Notion, in `<workspace>/.jade/log.db`.
 //!
 //! This is sync state, not a log to read. A page leaves the table when
-//! Notion has it. Three more things live here because they must survive a
-//! restart: the open incident and the day counters (the `meta` table), and
-//! how far each Claude Code session file was read (the `offsets` table).
+//! Notion has it. Two more things live here because they must survive a
+//! restart: small values such as the Notion database id (the `meta` table),
+//! and how far each Claude Code session file was read (the `offsets` table).
 //!
-//! A page with a `key` is one that changes after its first push (the day
-//! page). Its row stays, with the Notion page id, and [`Outbox::upsert`]
+//! A page with a `key` is one that changes after its first push . No
+//! entry uses a key now. Its row stays, with the Notion page id, and [`Outbox::upsert`]
 //! marks it pending again.
 
 use std::path::Path;
@@ -18,8 +18,6 @@ use serde::Serialize;
 use crate::Page;
 
 /// `meta` keys.
-pub const META_INCIDENT: &str = "incident";
-pub const META_DAY: &str = "day";
 pub const META_DATABASE_ID: &str = "notion_database_id";
 pub const META_DATABASE_URL: &str = "notion_database_url";
 
@@ -194,20 +192,16 @@ fn to_json<T: Serialize>(value: &T) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{day_page, DayStats};
+    use crate::{entry_page, Context, Entry, Kind};
 
-    fn day(builds: u32) -> DayStats {
-        DayStats {
-            date: "2026-11-16".into(),
-            builds,
-            ..DayStats::default()
-        }
+    fn page(title: &str) -> Page {
+        entry_page(&Entry::from_words(Kind::Note, title), 0, &Context::default())
     }
 
     #[test]
     fn a_plain_page_leaves_when_synced() {
         let ob = Outbox::open_in_memory().unwrap();
-        let id = ob.enqueue(&day_page(&day(1))).unwrap();
+        let id = ob.enqueue(&page("one")).unwrap();
         assert_eq!(ob.pending_count(), 1);
         assert_eq!(ob.pending().unwrap()[0].id, id);
         ob.mark_synced(id, "n1").unwrap();
@@ -218,17 +212,17 @@ mod tests {
     #[test]
     fn a_keyed_page_keeps_its_notion_id_across_updates() {
         let ob = Outbox::open_in_memory().unwrap();
-        ob.upsert("day:2026-11-16", &day_page(&day(1))).unwrap();
+        ob.upsert("k", &page("one")).unwrap();
         let first = ob.pending().unwrap().remove(0);
         assert_eq!(first.notion_page_id, None);
         ob.mark_synced(first.id, "n1").unwrap();
         assert_eq!(ob.pending_count(), 0);
 
-        ob.upsert("day:2026-11-16", &day_page(&day(2))).unwrap();
+        ob.upsert("k", &page("two")).unwrap();
         let again = ob.pending().unwrap().remove(0);
         assert_eq!(again.id, first.id);
         assert_eq!(again.notion_page_id.as_deref(), Some("n1"));
-        assert_eq!(again.page.counts, Some([2, 0, 0]));
+        assert_eq!(again.page.title, "two");
 
         // A new database: the kept row goes out again as a new page.
         ob.mark_synced(again.id, "n1").unwrap();
@@ -240,11 +234,11 @@ mod tests {
     #[test]
     fn meta_and_offsets_round_trip() {
         let ob = Outbox::open_in_memory().unwrap();
-        assert_eq!(ob.meta(META_DAY), None);
-        ob.set_meta_json(META_DAY, &day(3));
-        assert_eq!(ob.meta_json::<DayStats>(META_DAY).map(|d| d.builds), Some(3));
-        ob.clear_meta(META_DAY);
-        assert_eq!(ob.meta(META_DAY), None);
+        assert_eq!(ob.meta("k"), None);
+        ob.set_meta_json("k", &vec![3]);
+        assert_eq!(ob.meta_json::<Vec<i32>>("k"), Some(vec![3]));
+        ob.clear_meta("k");
+        assert_eq!(ob.meta("k"), None);
 
         ob.set_offset("a.jsonl", 10);
         ob.set_offset("a.jsonl", 25);

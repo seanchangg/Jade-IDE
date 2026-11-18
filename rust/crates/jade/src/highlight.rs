@@ -266,22 +266,36 @@ pub const PYTHON_HIGHLIGHT_QUERY: &str = r##"
 ; ── Decorators ──
 (decorator) @annotation
 
-; ── Types ──
-(class_definition name: (identifier) @type)
-(type (identifier) @type)
-((identifier) @type.builtin
- (#any-of? @type.builtin
-   "int" "float" "str" "bool" "bytes" "list" "dict" "set" "tuple" "object"))
-
 ; ── Functions ──
 (function_definition name: (identifier) @function)
 (call function: (identifier) @function)
 (call function: (attribute attribute: (identifier) @function))
 
+; ── Names by convention (PEP 8) ──
+; Python has no declarations to tell a class from a variable, so the case of
+; the name decides: `CamelCase` is a class, `UPPER_CASE` is a constant. These
+; come after the function patterns, so `Point(1, 2)` reads as a type.
+((identifier) @type
+ (#match? @type "^_*[A-Z][A-Za-z0-9_]*[a-z][A-Za-z0-9_]*$"))
+((identifier) @constant
+ (#match? @constant "^_*[A-Z][A-Z0-9_]*$"))
+
+; ── Types ──
+(class_definition name: (identifier) @type)
+(type (identifier) @type)
+(type (generic_type (identifier) @type))
+(type (subscript value: (identifier) @type))
+(type (binary_operator (identifier) @type))
+((identifier) @type.builtin
+ (#any-of? @type.builtin
+   "int" "float" "str" "bool" "bytes" "list" "dict" "set" "tuple" "object"
+   "frozenset" "bytearray" "complex" "type"))
+
 ; ── Keywords ──
 [
   "def" "class" "lambda" "return" "yield" "pass" "break" "continue"
   "if" "elif" "else" "for" "while" "in" "is" "not" "and" "or"
+  "not in" "is not"
   "try" "except" "finally" "raise" "assert" "with" "as"
   "import" "from" "global" "nonlocal" "del" "async" "await"
   "match" "case"
@@ -291,7 +305,7 @@ pub const PYTHON_HIGHLIGHT_QUERY: &str = r##"
 [
   "+" "-" "*" "**" "/" "//" "%" "=" "==" "!=" "<" ">" "<=" ">="
   "&" "|" "^" "~" "<<" ">>" "+=" "-=" "*=" "/=" "//=" "%=" "**="
-  "&=" "|=" "^=" "<<=" ">>=" "->" ":="
+  "&=" "|=" "^=" "<<=" ">>=" "->" ":=" "@="
 ] @operator
 
 [
@@ -669,6 +683,24 @@ mod tests {
         assert_eq!(color_of(&spans, text, 4, "print"), Some(p.function));
         assert_eq!(color_of(&spans, text, 4, "\"loss "), Some(p.string));
         assert_eq!(color_of(&spans, text, 5, "None"), Some(p.constant));
+    }
+
+    #[test]
+    fn python_names_color_by_convention() {
+        let text = "from a.b import LossFn, MAX_STEPS, build\nx: Callable[[int], str] = LossFn(MAX_STEPS)\nif x not in seen:\n    y = build(x)\n";
+        let p = TokenPalette::jade_dark();
+        let h = Highlighter::new_python(p).unwrap();
+        let spans = h.highlight(text);
+        assert_eq!(color_of(&spans, text, 0, "LossFn"), Some(p.types));
+        assert_eq!(color_of(&spans, text, 0, "MAX_STEPS"), Some(p.constant));
+        assert_eq!(color_of(&spans, text, 1, "Callable"), Some(p.types));
+        assert_eq!(color_of(&spans, text, 1, "int"), Some(p.types));
+        // A CamelCase call is a class, not a function.
+        assert_eq!(color_of(&spans, text, 1, "LossFn"), Some(p.types));
+        assert_eq!(color_of(&spans, text, 1, "MAX_STEPS"), Some(p.constant));
+        assert_eq!(color_of(&spans, text, 2, "not in"), Some(p.keyword));
+        assert_eq!(color_of(&spans, text, 3, "build"), Some(p.function));
+        assert_eq!(color_of(&spans, text, 3, "y"), None);
     }
 
     #[test]

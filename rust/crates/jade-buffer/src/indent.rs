@@ -2,7 +2,8 @@
 //!
 //! Two entry points:
 //! * [`Buffer::insert_newline_auto`] — Enter copies the current indent and adds
-//!   one step after an opener (`{`, `(`, `begin`, `case`, a Python `:` …).
+//!   one step after an opener (`{`, `(`, `begin`, `case`, a Python `:` …). In
+//!   Python a `return`/`pass`/`break`/`continue`/`raise` line removes one step.
 //! * [`Buffer::auto_reindent_line`] — after a typed character, a line that holds
 //!   only a closer (`}`, `end`, `endmodule`, `join` …) re-aligns to the line of
 //!   the matching opener. In Verilog the line moves again as the word grows:
@@ -125,7 +126,8 @@ fn line_delta(code: &str, lang: IndentLang) -> i32 {
     match lang {
         IndentLang::None => 0,
         IndentLang::Python => {
-            if code.trim_end().ends_with(':') {
+            // A block opener (`def f():`) or an open bracket (`foo(a,`).
+            if code.trim_end().ends_with(':') || bracket_delta(code) > 0 {
                 1
             } else {
                 0
@@ -152,6 +154,48 @@ fn line_delta(code: &str, lang: IndentLang) -> i32 {
     }
 }
 
+/// Open brackets minus close brackets in `code`.
+fn bracket_delta(code: &str) -> i32 {
+    tokens(code)
+        .iter()
+        .map(|t| match t {
+            Tok::Open => 1,
+            Tok::Close => -1,
+            Tok::Word(_) => 0,
+        })
+        .sum()
+}
+
+/// Python statements that end a block: the next line goes back one step.
+const PYTHON_BLOCK_ENDERS: &[&str] = &["return", "pass", "break", "continue", "raise"];
+
+/// True when `code` is a complete Python statement that ends its block
+/// (`return x`, `pass` …). An open bracket means the statement continues.
+fn python_ends_block(code: &str) -> bool {
+    let first: String = code.trim_start().chars().take_while(|c| is_word_char(*c)).collect();
+    PYTHON_BLOCK_ENDERS.contains(&first.as_str()) && bracket_delta(code) == 0
+}
+
+/// True when `head` is a complete Python clause that continues a compound
+/// statement one step out: `else:`, `elif x:`, `except E:`, `finally:`.
+fn python_dedent_clause(head: &str) -> bool {
+    let code = head.trim();
+    let first: String = code.chars().take_while(|c| is_word_char(*c)).collect();
+    matches!(first.as_str(), "else" | "elif" | "except" | "finally")
+        && code.ends_with(':')
+        && bracket_delta(code) == 0
+}
+
+/// `base` with one indent step removed: a hard tab, or up to [`TAB_WIDTH`]
+/// spaces.
+fn one_step_back(base: &str) -> &str {
+    if let Some(s) = base.strip_suffix('\t') {
+        return s;
+    }
+    let spaces = base.len() - base.trim_end_matches(' ').len();
+    &base[..base.len() - spaces.min(TAB_WIDTH)]
+}
+
 /// True when `rest` (the text after the caret) starts with a closer, so Enter
 /// between a pair splits into three lines with the closer on its own line.
 fn starts_with_closer(rest: &str, lang: IndentLang) -> bool {
@@ -167,9 +211,15 @@ fn starts_with_closer(rest: &str, lang: IndentLang) -> bool {
 }
 
 /// One indent step in the style of `base` (the indent it extends): spaces when
-/// `base` is a non-empty space run, else a hard tab.
-fn indent_unit(base: &str) -> String {
-    if !base.is_empty() && base.chars().all(|c| c == ' ') {
+/// `base` is a space run, else a hard tab. An empty `base` has no style, so
+/// `soft_default` (the style of the file) decides.
+fn indent_unit(base: &str, soft_default: bool) -> String {
+    let soft = if base.is_empty() {
+        soft_default
+    } else {
+        base.chars().all(|c| c == ' ')
+    };
+    if soft {
         " ".repeat(TAB_WIDTH)
     } else {
         "\t".to_string()
@@ -193,6 +243,10 @@ impl Buffer {
         let mut plans = Vec::new();
         let mut finals = Vec::new();
         let mut delta: i64 = 0;
+        // The first indent step of a Python file is spaces (PEP 8), unless the
+        // file already indents with hard tabs. Other languages use a hard tab.
+        let soft_default =
+            lang == IndentLang::Python && self.indents_with_spaces().unwrap_or(true);
         for sel in self.cursors.selections() {
             let (start, end) = (sel.start(), sel.end());
             let row = self.byte_to_row(start);
@@ -210,12 +264,20 @@ impl Buffer {
 
             let (text, caret_in_text) = if opens && starts_with_closer(rest, lang) {
                 // Split the pair: body line one step deeper, closer re-aligned.
-                let body = format!("\n{base}{}", indent_unit(base));
+                let body = format!("\n{base}{}", indent_unit(base, soft_default));
                 let closer_line = format!("\n{base}");
                 let caret = body.len();
                 (format!("{body}{closer_line}"), caret)
             } else if opens {
-                let t = format!("\n{base}{}", indent_unit(base));
+                let t = format!("\n{base}{}", indent_unit(base, soft_default));
+                let caret = t.len();
+                (t, caret)
+            } else if lang == IndentLang::Python
+                && rest.trim().is_empty()
+                && python_ends_block(code_of(before, lang))
+            {
+                // After `return`/`pass`/… the block is done.
+                let t = format!("\n{}", one_step_back(base));
                 let caret = t.len();
                 (t, caret)
             } else {
@@ -242,7 +304,9 @@ impl Buffer {
     /// the caret is only whitespace plus one closer token, the line's leading
     /// whitespace becomes the indent of the matching opener's line.
     ///
-    /// Closers: `}` (CFamily and Verilog) and the Verilog closer words. The
+    /// Closers: `}` (all languages), `)` and `]` (Python), and the Verilog
+    /// closer words. A Python `else:`/`elif`/`except`/`finally` clause typed at
+    /// the indent of the body above it moves one step out. The
     /// call is a no-op for every other line, for multi-cursor states, and when
     /// no opener matches. Coalesces into the typing burst, so one undo removes
     /// the word and the shift together.
@@ -251,7 +315,7 @@ impl Buffer {
             changes: Vec::new(),
             version: self.version(),
         };
-        if !matches!(lang, IndentLang::CFamily | IndentLang::Verilog) {
+        if lang == IndentLang::None {
             return noop;
         }
         let sels = self.cursors.selections();
@@ -269,23 +333,36 @@ impl Buffer {
         let ws_len = leading_ws_len(head);
         let token = &head[ws_len..];
 
-        let target_row = if token == "}" {
-            self.match_open_bracket(row, lang)
-        } else if lang == IndentLang::Verilog && verilog_pair(token).is_some() {
-            self.match_verilog_opener(row, token)
+        let target = if lang == IndentLang::Python && python_dedent_clause(token) {
+            // `else:` typed at the indent of the body above it: one step out.
+            // A line that the user already moved has another indent, and stays.
+            let ws = &head[..ws_len];
+            let above = (0..row).rev().map(|r| self.line(r)).find(|l| !l.trim().is_empty());
+            match above {
+                Some(l) if !ws.is_empty() && &l[..leading_ws_len(&l)] == ws => {
+                    one_step_back(ws).to_string()
+                }
+                _ => return noop,
+            }
         } else {
-            return noop;
+            let target_row = match (token, lang) {
+                ("}", _) => self.match_open_bracket(row, lang, '{', '}'),
+                (")", IndentLang::Python) => self.match_open_bracket(row, lang, '(', ')'),
+                ("]", IndentLang::Python) => self.match_open_bracket(row, lang, '[', ']'),
+                (_, IndentLang::Verilog) if verilog_pair(token).is_some() => {
+                    self.match_verilog_opener(row, token)
+                }
+                _ => return noop,
+            };
+            let Some(target_row) = target_row else {
+                return noop;
+            };
+            let target_line = self.line(target_row);
+            target_line[..leading_ws_len(&target_line)].to_string()
         };
-        let Some(target_row) = target_row else {
-            return noop;
-        };
-
-        let target_line = self.line(target_row);
-        let target = &target_line[..leading_ws_len(&target_line)];
-        if target == &head[..ws_len] {
+        if target == head[..ws_len] {
             return noop;
         }
-        let target = target.to_string();
         let tlen = target.len();
         let plans = vec![PlannedEdit {
             start: line_start,
@@ -314,23 +391,27 @@ impl Buffer {
         record
     }
 
-    /// The row of the `{` that matches a `}` at the start of `from_row`. Scans
-    /// upward, right to left, and counts nested brace pairs.
-    fn match_open_bracket(&self, from_row: usize, lang: IndentLang) -> Option<usize> {
+    /// The row of the `open` that matches a `close` at the start of
+    /// `from_row`. Scans upward, right to left, and counts nested pairs.
+    fn match_open_bracket(
+        &self,
+        from_row: usize,
+        lang: IndentLang,
+        open: char,
+        close: char,
+    ) -> Option<usize> {
         let mut depth = 1i32;
         for row in (0..from_row).rev() {
             let line = self.line(row);
             let code = code_of(&line, lang);
             for c in code.chars().rev() {
-                match c {
-                    '}' => depth += 1,
-                    '{' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(row);
-                        }
+                if c == close {
+                    depth += 1;
+                } else if c == open {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(row);
                     }
-                    _ => {}
                 }
             }
         }

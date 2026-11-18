@@ -245,14 +245,8 @@ fn property_schemas() -> serde_json::Map<String, Value> {
         "Date": { "date": {} },
         "Kind": select_options(Kind::ALL.iter().map(|k| k.label())),
         "Status": select_options(Status::ALL.iter().map(|s| s.label())),
-        "Notable": { "checkbox": {} },
-        "Attempts": { "number": {} },
-        "Time spent": { "number": {} },
         "Files": { "rich_text": {} },
         "Commit": { "rich_text": {} },
-        "Builds": { "number": {} },
-        "Runs": { "number": {} },
-        "Failures": { "number": {} },
     });
     schemas.as_object().cloned().unwrap_or_default()
 }
@@ -262,17 +256,10 @@ pub fn page_properties(page: &Page, title_prop: &str) -> Value {
         title_prop: { "title": rich_text(&page.title) },
         "Date": { "date": { "start": crate::time::iso_local(page.created_epoch) } },
         "Kind": { "select": { "name": page.kind.label() } },
-        "Notable": { "checkbox": page.notable },
     });
     let map = p.as_object_mut().expect("an object literal");
     if let Some(s) = page.status {
         map.insert("Status".into(), json!({ "select": { "name": s.label() } }));
-    }
-    if let Some(n) = page.attempts {
-        map.insert("Attempts".into(), json!({ "number": n }));
-    }
-    if let Some(n) = page.minutes {
-        map.insert("Time spent".into(), json!({ "number": n }));
     }
     if !page.files.is_empty() {
         let files = crate::clip(&page.files.join(", "), TEXT_CHUNK);
@@ -281,11 +268,6 @@ pub fn page_properties(page: &Page, title_prop: &str) -> Value {
     if let Some(c) = &page.commit {
         let short: String = c.chars().take(12).collect();
         map.insert("Commit".into(), json!({ "rich_text": rich_text(&short) }));
-    }
-    if let Some([builds, runs, failures]) = page.counts {
-        map.insert("Builds".into(), json!({ "number": builds }));
-        map.insert("Runs".into(), json!({ "number": runs }));
-        map.insert("Failures".into(), json!({ "number": failures }));
     }
     p
 }
@@ -354,19 +336,11 @@ fn styled(text: &str, bold: bool, gray: bool) -> Value {
     })
 }
 
-/// Whether an entry belongs in a journal. A journal has no filter, so it
-/// takes what a reader wants in the text: the notable entries, and the
-/// ones that still wait for a decision. A day page is a row of counters
-/// and has no place in prose.
-pub fn in_journal(page: &Page) -> bool {
-    page.kind != Kind::Day && (page.notable || page.status == Some(Status::Review))
-}
-
 /// One journal entry as blocks for the end of the page:
 ///
 /// - a date heading, when `new_day` (the first entry of that day),
 /// - a heading with the time, the kind and the title,
-/// - one gray line of facts (status, attempts, time, files, commit),
+/// - one gray line of facts (status, files, commit),
 /// - the text sections as paragraphs with a bold label,
 /// - each code section (error, output, diff) folded into a toggle, so the
 ///   journal stays readable and the detail is one click away.
@@ -389,12 +363,6 @@ pub fn journal_blocks(page: &Page, new_day: bool) -> Vec<Value> {
     let mut facts = Vec::new();
     if let Some(s) = page.status {
         facts.push(s.label().to_string());
-    }
-    if let Some(n) = page.attempts {
-        facts.push(format!("{n} attempt{}", if n == 1 { "" } else { "s" }));
-    }
-    if let Some(m) = page.minutes.filter(|_| page.kind != Kind::Milestone && page.kind != Kind::Note) {
-        facts.push(format!("{m} min"));
     }
     if !page.files.is_empty() {
         facts.push(crate::clip(&page.files.join(", "), 200));
@@ -486,18 +454,14 @@ pub async fn sync(
     };
     for item in items {
         if database.journal {
-            // An entry that the journal does not take is done: it must not
-            // wait in the outbox for ever.
-            if in_journal(&item.page) {
-                let day = crate::time::local_date(item.page.created_epoch);
-                let new_day = journal_day.as_deref() != Some(day.as_str());
-                if let Err(e) = client.append(&database.id, journal_blocks(&item.page, new_day)).await {
-                    report.error = Some(e);
-                    break;
-                }
-                journal_day = Some(day.clone());
-                report.journal_day = Some(day);
+            let day = crate::time::local_date(item.page.created_epoch);
+            let new_day = journal_day.as_deref() != Some(day.as_str());
+            if let Err(e) = client.append(&database.id, journal_blocks(&item.page, new_day)).await {
+                report.error = Some(e);
+                break;
             }
+            journal_day = Some(day.clone());
+            report.journal_day = Some(day);
             report.done.push((item.id, String::new()));
             continue;
         }
@@ -522,7 +486,7 @@ pub async fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{day_page, note_page, DayStats, NoteContext};
+    use crate::{entry_page, Context, Entry};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -545,7 +509,7 @@ mod tests {
 
     #[test]
     fn long_code_is_split_into_text_objects() {
-        let mut page = note_page(Kind::Note, "n", 0, &NoteContext::default(), None);
+        let mut page = page_of(Kind::Note, "n", 0);
         page.sections.push(Section::Code {
             lang: "diff".into(),
             text: "x".repeat(TEXT_CHUNK * 2 + 5),
@@ -558,16 +522,14 @@ mod tests {
 
     #[test]
     fn properties_carry_the_page() {
-        let mut page = note_page(Kind::Problem, "loss is NaN after step 40", 1_794_700_000, &NoteContext::default(), None);
+        let mut page = page_of(Kind::Problem, "loss is NaN after step 40", 1_794_700_000);
         page.commit = Some("0123456789abcdef0123".into());
         let p = page_properties(&page, "Name");
         assert_eq!(p["Name"]["title"][0]["text"]["content"], "loss is NaN after step 40");
         assert!(p.get("Title").is_none(), "the title goes into the column that the database has");
         assert_eq!(p["Kind"]["select"]["name"], "Problem");
         assert_eq!(p["Status"]["select"]["name"], "open");
-        assert_eq!(p["Notable"]["checkbox"], true);
         assert_eq!(p["Commit"]["rich_text"][0]["text"]["content"], "0123456789ab");
-        assert!(p.get("Builds").is_none());
     }
 
     /// A one-thread HTTP server that answers every request with the next
@@ -617,6 +579,10 @@ mod tests {
         (base, seen)
     }
 
+    fn page_of(kind: Kind, title: &str, epoch: i64) -> Page {
+        entry_page(&Entry::from_words(kind, title), epoch, &Context::default())
+    }
+
     fn pending(id: i64, page: Page, notion_page_id: Option<&str>) -> Pending {
         Pending {
             id,
@@ -656,9 +622,9 @@ mod tests {
         ])
         .await;
         let client = NotionClient::with_base("secret", base);
-        let note = note_page(Kind::Milestone, "first token", 0, &NoteContext::default(), None);
-        let day = day_page(&DayStats { date: "2026-11-16".into(), builds: 4, ..DayStats::default() });
-        let items = vec![pending(7, note, None), pending(8, day, Some("p2"))];
+        let note = page_of(Kind::Milestone, "first token", 0);
+        let edited = page_of(Kind::Note, "edited", 60);
+        let items = vec![pending(7, note, None), pending(8, edited, Some("p2"))];
         let report = sync(&client, None, &target(PAGE_ID, false), None, items).await;
         assert_eq!(report.error, None);
         assert_eq!(report.database, Some(db("Title")));
@@ -675,12 +641,11 @@ mod tests {
         assert_eq!(seen[2].1["parent"]["database_id"], "db1");
         assert_eq!(seen[2].1["properties"]["Title"]["title"][0]["text"]["content"], "first token");
         assert!(seen[3].0.starts_with("PATCH /v1/pages/p2"));
-        assert_eq!(seen[3].1["properties"]["Builds"]["number"], 4);
+        assert_eq!(seen[3].1["properties"]["Title"]["title"][0]["text"]["content"], "edited");
     }
 
     /// The target is a page and the journal setting is on. Each entry is
-    /// appended to the page; nothing is created. The date heading comes once a day,
-    /// and an entry that a journal does not take leaves the outbox.
+    /// appended to the page; nothing is created. The date heading comes once a day.
     #[tokio::test]
     async fn sync_appends_entries_to_a_journal_page() {
         let (base, seen) = mock(vec![
@@ -691,31 +656,23 @@ mod tests {
         ])
         .await;
         let client = NotionClient::with_base("secret", base);
-        let mut note = note_page(Kind::Milestone, "first token", 1000, &NoteContext::default(), None);
+        let mut note = page_of(Kind::Milestone, "first token", 1000);
         note.sections.push(Section::Heading("Problem".into()));
         note.sections.push(Section::Text("The cache was stale.".into()));
         note.sections.push(Section::Heading("Fix".into()));
         note.sections.push(Section::Code { lang: "diff".into(), text: "+x".into() });
-        let later = note_page(Kind::Note, "second", 1060, &NoteContext::default(), None);
-        let mut skipped = note_page(Kind::Note, "model said no", 1070, &NoteContext::default(), None);
-        skipped.notable = false;
-        let day = day_page(&DayStats { date: "2026-11-16".into(), ..DayStats::default() });
-        let items = vec![
-            pending(1, note, None),
-            pending(2, day, None),
-            pending(3, skipped, None),
-            pending(4, later, None),
-        ];
+        let later = page_of(Kind::Note, "second", 1060);
+        let items = vec![pending(1, note, None), pending(4, later, None)];
         let report = sync(&client, None, &target(PAGE_ID, true), None, items).await;
         assert_eq!(report.error, None);
         let target = report.database.clone().expect("the target is reported");
         assert!(target.journal);
         assert_eq!(target.id, "page1");
-        assert_eq!(report.done.iter().map(|d| d.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(report.done.iter().map(|d| d.0).collect::<Vec<_>>(), [1, 4]);
         assert_eq!(report.journal_day, Some(crate::time::local_date(1060)));
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 4, "the day page and the skipped entry send nothing");
+        assert_eq!(seen.len(), 4);
         assert!(seen[1].0.starts_with(&format!("GET /v1/pages/{PAGE_ID}")));
         assert!(seen[2].0.starts_with("PATCH /v1/blocks/page1/children"));
         let blocks = seen[2].1["children"].as_array().unwrap();
@@ -752,7 +709,7 @@ mod tests {
         ])
         .await;
         let client = NotionClient::with_base("secret", base);
-        let note = note_page(Kind::Milestone, "first token", 0, &NoteContext::default(), None);
+        let note = page_of(Kind::Milestone, "first token", 0);
         let url = format!("https://app.notion.com/p/{PAGE_ID}?v=41a9b331a6a680538bab000cefe7b764");
         let report = sync(&client, None, &target(&url, false), None, vec![pending(1, note, None)]).await;
         assert_eq!(report.error, None);
@@ -762,7 +719,7 @@ mod tests {
         assert!(seen[0].0.starts_with(&format!("GET /v1/databases/{PAGE_ID}")));
         assert!(seen[1].0.starts_with(&format!("PATCH /v1/databases/{PAGE_ID}")));
         let added = seen[1].1["properties"].as_object().unwrap();
-        assert!(added.contains_key("Kind") && added.contains_key("Notable"));
+        assert!(added.contains_key("Kind") && added.contains_key("Files"));
         assert!(!added.contains_key("Status"), "a column that exists is left alone");
         assert!(!added.contains_key("Name") && !added.contains_key("Title"));
         assert_eq!(seen[2].1["properties"]["Name"]["title"][0]["text"]["content"], "first token");
@@ -776,7 +733,7 @@ mod tests {
         ])
         .await;
         let client = NotionClient::with_base("secret", base);
-        let note = note_page(Kind::Note, "n", 0, &NoteContext::default(), None);
+        let note = page_of(Kind::Note, "n", 0);
         let items = vec![
             pending(1, note.clone(), None),
             pending(2, note.clone(), None),

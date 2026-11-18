@@ -1,56 +1,50 @@
-//! The project log: Jade captures, Notion shows.
+//! The project log: the user asks, a model drafts, Notion shows.
 //!
-//! This module is the glue between the app and `jade-log`. It has no panel.
-//! The app shows three things only: the quick note field (⌘L), the "Log
-//! this?" prompt for a decision that nobody could make, and one status bar
-//! item for the Notion state.
+//! This module is the glue between the app and `jade-log`. It has no panel
+//! and it records nothing by itself. ⌘L opens the entry field. Then:
 //!
-//! What feeds it:
-//! - every finished build, run and debug session ([`JadeApp::log_outcome`]),
-//! - the quick note ([`JadeApp::note_save`]),
-//! - the Claude Code session files of the workspace ([`JadeApp::log_tick`]).
+//! 1. Jade collects the context: the diff from the checkpoint of the last
+//!    entry, the end of the output panel, and the Claude Code turns since
+//!    the last entry ([`JadeApp::toggle_note`]).
+//! 2. A model writes a draft from the context and the field shows it.
+//! 3. The user presses Enter to send the draft, or speaks or types first.
+//!    With words, the model writes the final entry from the words, the
+//!    draft, and the context ([`JadeApp::note_save`]). The words win.
+//! 4. The entry goes to the outbox as a [`Page`], and a sync pass sends it
+//!    to Notion.
 //!
-//! What comes out is a [`Page`] in the outbox, and a sync pass to Notion.
+//! With nothing useful in the context, or with the model off, the words of
+//! the user are the entry.
+//!
+//! The model is Claude in headless mode (`claude -p`, the login of Claude
+//! Code). The local chat model is the fallback, only while its server is on.
 //!
 //! Slow work never runs on the UI thread: git runs on a blocking thread, the
 //! model and Notion on the tokio runtime. Each sends one [`LogEvent`] back
 //! through the app channel. Under test (`inline`), git runs in place and the
 //! model and Notion do not run at all; a test feeds their events by hand.
 
-use std::collections::VecDeque;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use gpui::{Bounds, Context, FocusHandle, Pixels, UTF16Selection};
 use jade_ai::{ChatBackend, ChatDelta, ChatRequest, Effort, Lane, LocalStatus};
-use jade_log::outbox::{META_DATABASE_ID, META_DATABASE_URL, META_DAY, META_INCIDENT};
-use jade_log::{
-    decide, incident, notion, rules, snapshot, time, transcript, DayStats, Decision, Diff,
-    Incident, Keep, Kind, NoteContext, NotionClient, Outbox, Page, Phase, RunOutcome, Session,
-    Status, SyncReport, Verdict,
-};
+use jade_log::outbox::{META_DATABASE_ID, META_DATABASE_URL};
+use jade_log::{draft, notion, snapshot, time, transcript, Entry, Kind, NotionClient, Outbox, Page, SyncReport};
 
 use super::{AppEvent, JadeApp, ToastKind};
 use crate::log_prefs::LogPrefs;
 use crate::note_popup::{NoteKey, NoteState};
 
-/// How long the "Log this?" prompt waits for an answer.
-pub const ASK_TIMEOUT: Duration = Duration::from_secs(30);
-/// A Claude Code session with no new line for this long becomes a page.
-pub const SESSION_IDLE_S: i64 = 600;
-/// A session with fewer questions is not worth a page.
-const MIN_SESSION_TURNS: usize = 2;
-/// How long a decision waits for the local model before the user is asked.
-const MODEL_WAIT: Duration = Duration::from_secs(60);
-/// An open incident older than this at startup is abandoned.
-const STALE_INCIDENT_S: i64 = 6 * 3600;
-/// How often the session files are read.
-const TRANSCRIPT_POLL: Duration = Duration::from_secs(20);
-/// How often [`JadeApp::log_tick`] runs (the driver is in `JadeApp::new`).
-pub const TICK: Duration = Duration::from_secs(2);
-/// Lines of the output panel that an incident keeps.
-const OUTPUT_TAIL_LINES: usize = 30;
-/// `meta` key: the checkpoint of the last note, the base of the next diff.
+/// How long one model request can take.
+const MODEL_TIMEOUT: Duration = Duration::from_secs(90);
+/// The model alias that `claude -p` gets.
+const CLAUDE_MODEL: &str = "sonnet";
+/// Lines of the output panel that go into the context.
+const OUTPUT_TAIL_LINES: usize = 40;
+/// `meta` key: the checkpoint of the last entry, the base of the next diff.
 const META_LAST_CHECKPOINT: &str = "last_checkpoint";
 /// `meta` key: present when the target is a page that Jade appends to.
 const META_JOURNAL: &str = "notion_journal";
@@ -65,84 +59,40 @@ const META_SESSIONS_PRIMED: &str = "sessions_primed";
 
 /// The result of background work, applied by [`JadeApp::on_log_event`].
 pub enum LogEvent {
-    /// The checkpoint for a new incident is taken.
-    Opened {
-        signature: String,
-        sha: Option<String>,
-        excerpt: Option<String>,
-    },
-    /// The fix diff for a closed incident is computed.
-    Closed {
-        incident: Incident,
-        closed_epoch: i64,
-        diff: Option<Diff>,
-    },
-    /// The checkpoint and the diff for a quick note are taken.
-    NoteSaved {
-        page: Page,
-        checkpoint: Option<String>,
-    },
-    /// The model answered (or did not) for decision job `job`.
-    Decision { job: u64, reply: Option<String> },
+    /// The checkpoint and the diff for the open entry field are taken.
+    Context { job: u64, ctx: jade_log::Context },
+    /// The model answered the draft request `job`, or did not (`None`).
+    Draft { job: u64, reply: Option<String> },
+    /// The model wrote the final entry for save `job`, or did not (`None`).
+    Composed { job: u64, reply: Option<String> },
     Synced(SyncReport),
 }
 
-/// What a decision is about.
-enum Subject {
-    Incident {
-        incident: Incident,
-        closed_epoch: i64,
-        diff: Option<Diff>,
-    },
-    Chat { session: Session },
+/// What the entry field shows above the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DraftState {
+    /// Git is at work: the context is not complete yet.
+    Collecting,
+    /// The model is at work.
+    Writing,
+    Ready(Entry),
+    /// The model found nothing to suggest, or there was no context.
+    Nothing,
+    /// The model did not answer.
+    Failed,
+    /// The model is off for this project.
+    Off,
 }
 
-impl Subject {
-    fn fallback_title(&self) -> String {
-        match self {
-            Subject::Incident { incident, .. } => jade_log::clip(&incident.headline, 90),
-            Subject::Chat { session } => session
-                .title
-                .clone()
-                .or_else(|| session.turns.first().map(|t| jade_log::clip(&t.prompt, 90)))
-                .unwrap_or_else(|| "Claude Code session".to_string()),
-        }
-    }
-
-    /// The page for this subject. `keep` is the answer: `None` means that
-    /// nobody answered, and the page goes out for review in Notion.
-    fn page(&self, decision: Option<&Decision>, keep: Option<bool>) -> Page {
-        let notable = keep == Some(true);
-        match self {
-            Subject::Incident {
-                incident,
-                closed_epoch,
-                diff,
-            } => {
-                let status = if keep.is_none() { Status::Review } else { Status::Solved };
-                jade_log::incident_page(incident, Some(*closed_epoch), diff.as_ref(), decision, notable, status)
-            }
-            Subject::Chat { session } => jade_log::chat_page(session, decision, notable, keep.is_none()),
-        }
-    }
-}
-
-/// One decision that waits for the model.
-struct Job {
-    id: u64,
-    subject: Subject,
-    /// The rules already said "keep": the model only writes the summary.
-    keep: bool,
-}
-
-/// One decision that waits for the user.
-pub struct Ask {
-    pub title: String,
-    /// `Incident` or `Chat`, for the prompt's label.
-    pub kind: Kind,
-    subject: Subject,
-    decision: Option<Decision>,
-    shown_at: Option<Instant>,
+/// An entry that waits for the model to write its final text.
+struct Save {
+    job: u64,
+    ctx: jade_log::Context,
+    epoch: i64,
+    /// The kind that the user selected, if any: the model does not change it.
+    kind: Option<Kind>,
+    /// What goes to the log when the model does not answer.
+    fallback: Entry,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +122,6 @@ pub enum LogSwitch {
     Enabled,
     UseModel,
     Sessions,
-    Backfill,
 }
 
 /// The settings menu for the open project (`Some` on [`LogState`] == open).
@@ -194,20 +143,20 @@ pub struct LogState {
     /// The global file alone, the base for the next workspace.
     global: LogPrefs,
     outbox: Option<Outbox>,
-    incident: Option<Incident>,
-    day: DayStats,
-    /// Stop was pressed: the next outcome is neither a failure nor a fix.
-    stop_requested: bool,
     reader: Option<transcript::Reader>,
-    last_poll: Option<Instant>,
-    jobs: VecDeque<Job>,
-    in_flight: Option<Job>,
-    next_job: u64,
-    /// The front entry is the prompt on screen.
-    pub asks: VecDeque<Ask>,
-    /// The quick note field (`Some` == open).
+    /// The entry field (`Some` == open).
     pub note: Option<NoteState>,
     pub note_focus: Option<FocusHandle>,
+    /// The draft for the open field.
+    pub draft: DraftState,
+    /// The context for the open field, once git is done.
+    context: Option<jade_log::Context>,
+    /// The job of the open field. A result with another id is stale.
+    field_job: u64,
+    /// Enter came before the draft: send as soon as there is something.
+    pub send_when_ready: bool,
+    saves: Vec<Save>,
+    next_job: u64,
     /// The settings menu (`Some` == open).
     pub settings: Option<SettingsState>,
     pub settings_focus: Option<FocusHandle>,
@@ -228,17 +177,15 @@ impl LogState {
             prefs: prefs.clone(),
             global: prefs,
             outbox: None,
-            incident: None,
-            day: DayStats::default(),
-            stop_requested: false,
             reader: None,
-            last_poll: None,
-            jobs: VecDeque::new(),
-            in_flight: None,
-            next_job: 0,
-            asks: VecDeque::new(),
             note: None,
             note_focus: None,
+            draft: DraftState::Off,
+            context: None,
+            field_job: 0,
+            send_when_ready: false,
+            saves: Vec::new(),
+            next_job: 0,
             settings: None,
             settings_focus: None,
             sync: SyncState::Off,
@@ -252,17 +199,23 @@ impl LogState {
         state
     }
 
-    /// Point the log at a workspace: its outbox, its open incident, its
-    /// session files. Everything that waited on the old workspace is dropped.
+    /// Point the log at a workspace: its outbox and its session files.
     pub fn open(&mut self, workspace_root: &Path, opened: bool) {
         let claude_dir = if self.inline { None } else { transcript::default_projects_dir() };
+        // An entry that waits for the model belongs to the old workspace:
+        // it goes to that outbox now, with the text that it has.
+        if let Some(outbox) = &self.outbox {
+            for save in self.saves.drain(..) {
+                let _ = outbox.enqueue(&jade_log::entry_page(&save.fallback, save.epoch, &save.ctx));
+            }
+        }
+        self.saves.clear();
         self.outbox = None;
-        self.incident = None;
-        self.day = DayStats::default();
         self.reader = None;
-        self.jobs.clear();
-        self.in_flight = None;
-        self.asks.clear();
+        self.note = None;
+        self.context = None;
+        self.send_when_ready = false;
+        self.field_job = 0;
         self.database_url = None;
         self.last_checkpoint = None;
         self.sync = SyncState::Off;
@@ -275,33 +228,17 @@ impl LogState {
             eprintln!("[jade] project log unavailable: cannot open .jade/log.db");
             return;
         };
-        self.day = outbox.meta_json(META_DAY).unwrap_or_default();
         self.database_url = outbox.meta(META_DATABASE_URL);
         self.last_checkpoint = outbox.meta(META_LAST_CHECKPOINT);
-        // An incident from the last session: continue it, unless it is old.
-        // Then the user gave up or fixed it elsewhere; a hard-fought one
-        // still gets its page, marked open.
-        if let Some(inc) = outbox.meta_json::<Incident>(META_INCIDENT) {
-            if time::now_epoch() - inc.last_epoch < STALE_INCIDENT_S {
-                self.incident = Some(inc);
-            } else {
-                if rules::keep_abandoned(&inc) {
-                    let page = jade_log::incident_page(&inc, None, None, None, true, Status::Open);
-                    let _ = outbox.enqueue(&page);
-                }
-                outbox.clear_meta(META_INCIDENT);
-            }
-        }
         if let (true, Some(dir)) = (self.prefs.claude_transcripts, claude_dir) {
             // Claude Code names the directory after the real path.
             let real = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-            // Once the workspace is primed, every older session file has an
-            // offset, so a file without one started while Jade was closed.
+            // The first time, the sessions that are already there are old
+            // news: start at their ends. After that, each file continues at
+            // the offset of the last entry, and a file with no offset is a
+            // session that started while Jade was closed.
             let primed = outbox.meta(META_SESSIONS_PRIMED).is_some();
-            let mut reader = transcript::Reader::new(
-                transcript::project_dir(&dir, &real),
-                self.prefs.transcript_backfill || primed,
-            );
+            let mut reader = transcript::Reader::new(transcript::project_dir(&dir, &real), primed);
             for (file, offset) in outbox.offsets() {
                 reader.seed(&file, offset);
             }
@@ -316,8 +253,8 @@ impl LogState {
 
     /// Read session files from `dir` (test seam; the GUI finds `~/.claude`).
     #[cfg(test)]
-    pub fn set_transcript_dir(&mut self, dir: std::path::PathBuf, backfill: bool) {
-        self.reader = Some(transcript::Reader::new(dir, backfill));
+    pub fn set_transcript_dir(&mut self, dir: PathBuf) {
+        self.reader = Some(transcript::Reader::new(dir, true));
     }
 
     pub fn enabled(&self) -> bool {
@@ -346,14 +283,22 @@ impl LogState {
             .collect()
     }
 
-    pub fn open_incident(&self) -> Option<&Incident> {
-        self.incident.as_ref()
+    /// The job of the open entry field (test seam).
+    #[cfg(test)]
+    pub fn field_job(&self) -> u64 {
+        self.field_job
     }
 
-    /// The id of the decision that waits for the model (test seam).
+    /// The job of the entry that waits for the model (test seam).
     #[cfg(test)]
-    pub fn job_in_flight(&self) -> Option<u64> {
-        self.in_flight.as_ref().map(|j| j.id)
+    pub fn save_job(&self) -> Option<u64> {
+        self.saves.last().map(|s| s.job)
+    }
+
+    /// The context of the open entry field (test seam).
+    #[cfg(test)]
+    pub fn context(&self) -> Option<&jade_log::Context> {
+        self.context.as_ref()
     }
 
     /// The status bar text, and whether it reports a problem.
@@ -369,139 +314,13 @@ impl LogState {
         }
     }
 
-    fn persist_incident(&self) {
-        let Some(outbox) = &self.outbox else { return };
-        match &self.incident {
-            Some(inc) => outbox.set_meta_json(META_INCIDENT, inc),
-            None => outbox.clear_meta(META_INCIDENT),
-        }
-    }
-
-    /// Give the front prompt its clock when it has none yet.
-    fn arm_ask(&mut self) {
-        if let Some(ask) = self.asks.front_mut() {
-            ask.shown_at.get_or_insert_with(Instant::now);
-        }
+    fn job(&mut self) -> u64 {
+        self.next_job += 1;
+        self.next_job
     }
 }
 
 impl JadeApp {
-    // ── Capture: builds and runs ─────────────────────────────────────────────
-
-    /// A build, run or debug session is starting: a Stop from before it no
-    /// longer applies.
-    pub(crate) fn log_started(&mut self) {
-        self.log.stop_requested = false;
-    }
-
-    pub(crate) fn log_stop_requested(&mut self) {
-        self.log.stop_requested = true;
-    }
-
-    fn log_output_tail(&self) -> String {
-        let from = self.output.len().saturating_sub(OUTPUT_TAIL_LINES);
-        self.output[from..].join("\n")
-    }
-
-    pub(crate) fn log_build_done(&mut self, res: &jade_build::BuildResult) {
-        if !self.log.enabled() {
-            return;
-        }
-        let errors: Vec<&jade_build::BuildError> = res
-            .errors
-            .iter()
-            .filter(|e| e.severity == jade_build::Severity::Error)
-            .collect();
-        let first = errors.first();
-        // A page reads better with `src/model.cpp` than with the full path.
-        // The compiler may report the real path of a symlinked root.
-        let root = self.workspace_root.clone();
-        let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let rel = |p: &Path| {
-            p.strip_prefix(&root)
-                .or_else(|_| p.strip_prefix(&real_root))
-                .unwrap_or(p)
-                .to_string_lossy()
-                .into_owned()
-        };
-        let error_text = if errors.is_empty() {
-            self.log_output_tail()
-        } else {
-            errors
-                .iter()
-                .map(|e| format!("{}:{}:{}: {}", rel(&e.file), e.line, e.column, e.message))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let outcome = RunOutcome {
-            phase: Phase::Build,
-            ok: res.success,
-            stopped: std::mem::take(&mut self.log.stop_requested),
-            signal: None,
-            headline: first.map_or_else(|| "Build failed".to_string(), |e| e.message.clone()),
-            file: first.map(|e| rel(&e.file)),
-            line: first.map(|e| e.line),
-            error_text,
-            output_tail: self.log_output_tail(),
-            epoch: time::now_epoch(),
-        };
-        self.log_outcome(outcome);
-    }
-
-    /// A run (`Phase::Run`) or a debug session (`Phase::Debug`) ended.
-    pub(crate) fn log_run_done(&mut self, phase: Phase, exit_code: i32, signal: Option<i32>, stderr: Option<&str>) {
-        if !self.log.enabled() {
-            return;
-        }
-        let stderr = stderr.unwrap_or("");
-        // A Python traceback names the place of the error; a native run does not.
-        let frame = (self.python_run && phase == Phase::Run)
-            .then(|| jade_build::python::traceback_frame(stderr, &self.workspace_root))
-            .flatten();
-        let root = self.workspace_root.clone();
-        let real_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-        let rel = |p: &Path| {
-            p.strip_prefix(&root)
-                .or_else(|_| p.strip_prefix(&real_root))
-                .unwrap_or(p)
-                .to_string_lossy()
-                .into_owned()
-        };
-        let outcome = RunOutcome {
-            phase,
-            ok: exit_code == 0 && signal.is_none(),
-            stopped: std::mem::take(&mut self.log.stop_requested),
-            signal,
-            headline: incident::headline_from_stderr(stderr, exit_code, signal),
-            file: frame.as_ref().map(|(file, _)| rel(file)),
-            line: frame.as_ref().map(|(_, line)| *line),
-            error_text: stderr.to_string(),
-            output_tail: self.log_output_tail(),
-            epoch: time::now_epoch(),
-        };
-        self.log_outcome(outcome);
-    }
-
-    /// Record one finished build or run: the day counters, then the incident
-    /// state machine.
-    pub fn log_outcome(&mut self, o: RunOutcome) {
-        let Some(outbox) = &self.log.outbox else { return };
-        if let Some(done) = self.log.day.record(o.epoch, o.phase, o.ok || o.stopped) {
-            let _ = outbox.upsert(&done.key(), &jade_log::day_page(&done));
-        }
-        let _ = outbox.upsert(&self.log.day.key(), &jade_log::day_page(&self.log.day));
-        outbox.set_meta_json(META_DAY, &self.log.day);
-
-        let step = incident::step(&mut self.log.incident, &o);
-        if let Some(closed) = step.closed {
-            self.log_close(closed, o.epoch);
-        }
-        if step.opened {
-            self.log_snapshot_open();
-        }
-        self.log.persist_incident();
-    }
-
     /// Run `work` off the UI thread and apply its event (in place under test).
     fn log_blocking(&mut self, work: impl FnOnce() -> LogEvent + Send + 'static) {
         if self.log.inline {
@@ -515,259 +334,30 @@ impl JadeApp {
         });
     }
 
-    /// Take the checkpoint that the fix diff will start from.
-    fn log_snapshot_open(&mut self) {
-        let Some(inc) = &self.log.incident else { return };
-        let root = self.workspace_root.clone();
-        let signature = inc.signature.clone();
-        let name = format!("{}-open", inc.opened_epoch);
-        let at = inc.file.clone().zip(inc.line);
-        self.log_blocking(move || {
-            let sha = snapshot::checkpoint(&root);
-            if let Some(sha) = &sha {
-                snapshot::pin(&root, &name, sha);
-            }
-            // No git history to diff later: keep the code at the error now.
-            let excerpt = match (&sha, at) {
-                (None, Some((file, line))) => snapshot::excerpt(&root.join(&file), line, 20),
-                _ => None,
-            };
-            LogEvent::Opened { signature, sha, excerpt }
-        });
-    }
-
-    /// An incident ended at `epoch`: collect the questions asked meanwhile,
-    /// then compute the fix diff.
-    fn log_close(&mut self, mut incident: Incident, epoch: i64) {
-        if let Some(reader) = &mut self.log.reader {
-            reader.poll();
-            incident.questions = reader.questions_between(incident.opened_epoch, epoch);
-        }
-        let root = self.workspace_root.clone();
-        self.log_blocking(move || {
-            let diff = incident.open_sha.clone().and_then(|from| {
-                let to = snapshot::checkpoint(&root)?;
-                snapshot::pin(&root, &format!("{}-fix", incident.opened_epoch), &to);
-                snapshot::diff(&root, &from, &to)
-            });
-            LogEvent::Closed {
-                incident,
-                closed_epoch: epoch,
-                diff,
-            }
-        });
-    }
-
-    // ── Background results ───────────────────────────────────────────────────
-
-    pub(crate) fn on_log_event(&mut self, event: LogEvent) {
-        match event {
-            LogEvent::Opened { signature, sha, excerpt } => {
-                if let Some(inc) = self.log.incident.as_mut().filter(|i| i.signature == signature) {
-                    inc.open_sha = sha;
-                    inc.excerpt = excerpt;
-                    self.log.persist_incident();
-                }
-            }
-            LogEvent::Closed {
-                incident,
-                closed_epoch,
-                diff,
-            } => {
-                let verdict = rules::judge(&incident, closed_epoch, diff.as_ref().map(|d| d.lines));
-                let subject = Subject::Incident {
-                    incident,
-                    closed_epoch,
-                    diff,
-                };
-                match verdict {
-                    Verdict::Discard => {}
-                    Verdict::Keep => self.log_decide(subject, true),
-                    Verdict::Ask => self.log_decide(subject, false),
-                }
-            }
-            LogEvent::NoteSaved { page, checkpoint } => {
-                if let (Some(sha), Some(outbox)) = (&checkpoint, &self.log.outbox) {
-                    outbox.set_meta(META_LAST_CHECKPOINT, sha);
-                    self.log.last_checkpoint = checkpoint;
-                }
-                let label = page.kind.label();
-                self.push_toast(ToastKind::Success, format!("Logged · {label}"));
-                self.log_emit(page);
-            }
-            LogEvent::Decision { job, reply } => self.on_log_decision(job, reply),
-            LogEvent::Synced(report) => self.on_log_synced(report),
-        }
-    }
-
-    // ── Decisions ────────────────────────────────────────────────────────────
-
-    /// Decide `subject`. `keep` is true when the rules already kept it and
-    /// the model is wanted for the summary only.
-    fn log_decide(&mut self, subject: Subject, keep: bool) {
-        if self.log.prefs.use_model {
-            self.log.next_job += 1;
-            self.log.jobs.push_back(Job {
-                id: self.log.next_job,
-                subject,
-                keep,
-            });
-            self.log_pump_jobs();
-        } else if keep {
-            self.log_emit(subject.page(None, Some(true)));
-        } else if matches!(subject, Subject::Chat { .. }) {
-            // A prompt for every session would be noise: review it in Notion.
-            self.log_emit(subject.page(None, None));
-        } else {
-            self.log_ask(subject, None);
-        }
-    }
-
-    /// Start the next decision when the lane is free.
-    fn log_pump_jobs(&mut self) {
-        if self.log.in_flight.is_some() {
-            return;
-        }
-        let Some(job) = self.log.jobs.pop_front() else { return };
-        let (system, user, schema) = match &job.subject {
-            Subject::Incident {
-                incident,
-                closed_epoch,
-                diff,
-            } => (
-                decide::INCIDENT_SYSTEM,
-                decide::incident_prompt(incident, *closed_epoch, diff.as_ref()),
-                decide::incident_schema(),
-            ),
-            Subject::Chat { session } => (decide::CHAT_SYSTEM, decide::chat_prompt(session), decide::chat_schema()),
-        };
-        let id = job.id;
-        self.log.in_flight = Some(job);
+    /// Send one request to the model. `done` wraps the reply into the event
+    /// that comes back. Under test nothing is sent.
+    fn log_ask_model(&mut self, user: String, done: impl FnOnce(Option<String>) -> LogEvent + Send + 'static) {
         if self.log.inline {
             return;
         }
-        let req = ChatRequest {
-            system: system.to_string(),
-            user,
-            max_tokens: 400,
-            effort: Effort::Low,
-            json_schema: Some(schema),
-            timeout: Duration::from_secs(90),
-        };
         let chat = self.chat.clone();
         let tx = self.app_tx.clone();
         self.runtime.spawn(async move {
-            let reply = ask_local(chat, req).await;
-            let _ = tx.send(AppEvent::Log(LogEvent::Decision { job: id, reply }));
+            let reply = match ask_claude(draft::SYSTEM, &user).await {
+                Some(reply) => Some(reply),
+                None => ask_local(chat, draft::SYSTEM, user).await,
+            };
+            let _ = tx.send(AppEvent::Log(done(reply)));
         });
     }
 
-    fn on_log_decision(&mut self, job: u64, reply: Option<String>) {
-        if self.log.in_flight.as_ref().map(|j| j.id) != Some(job) {
-            return; // from a workspace that is no longer open
+    pub(crate) fn on_log_event(&mut self, event: LogEvent) {
+        match event {
+            LogEvent::Context { job, ctx } => self.on_log_context(job, ctx),
+            LogEvent::Draft { job, reply } => self.on_log_draft(job, reply),
+            LogEvent::Composed { job, reply } => self.on_log_composed(job, reply),
+            LogEvent::Synced(report) => self.on_log_synced(report),
         }
-        let Some(job) = self.log.in_flight.take() else { return };
-        let decision = reply.as_deref().and_then(decide::parse);
-        let keep = if job.keep {
-            Keep::Yes
-        } else {
-            decision.as_ref().map_or(Keep::Unsure, |d| d.keep)
-        };
-        match keep {
-            Keep::Yes => self.log_emit(job.subject.page(decision.as_ref(), Some(true))),
-            Keep::No => self.log_emit(job.subject.page(decision.as_ref(), Some(false))),
-            Keep::Unsure => self.log_ask(job.subject, decision),
-        }
-        self.log_pump_jobs();
-    }
-
-    fn log_ask(&mut self, subject: Subject, decision: Option<Decision>) {
-        let title = decision
-            .as_ref()
-            .map(|d| d.title.clone())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| subject.fallback_title());
-        let kind = match subject {
-            Subject::Incident { .. } => Kind::Incident,
-            Subject::Chat { .. } => Kind::Chat,
-        };
-        self.log.asks.push_back(Ask {
-            title,
-            kind,
-            subject,
-            decision,
-            shown_at: None,
-        });
-        self.log.arm_ask();
-    }
-
-    /// Answer the prompt on screen: `Some(true)` keep, `Some(false)` skip,
-    /// `None` when it timed out.
-    pub fn log_answer(&mut self, keep: Option<bool>) {
-        let Some(ask) = self.log.asks.pop_front() else { return };
-        self.log_emit(ask.subject.page(ask.decision.as_ref(), keep));
-        self.log.arm_ask();
-    }
-
-    // ── The periodic tick ────────────────────────────────────────────────────
-
-    /// Expire the prompt and read the session files. Returns true when
-    /// something on screen changed.
-    pub fn log_tick(&mut self) -> bool {
-        self.log_tick_at(time::now_epoch(), Instant::now())
-    }
-
-    pub fn log_tick_at(&mut self, now_epoch: i64, now: Instant) -> bool {
-        if !self.log.enabled() {
-            return false;
-        }
-        let mut changed = false;
-        let expired = self
-            .log
-            .asks
-            .front()
-            .and_then(|a| a.shown_at)
-            .is_some_and(|t| now.duration_since(t) >= ASK_TIMEOUT);
-        if expired {
-            self.log_answer(None);
-            changed = true;
-        }
-        let due = self
-            .log
-            .last_poll
-            .is_none_or(|t| now.duration_since(t) >= TRANSCRIPT_POLL);
-        if due && self.log.reader.is_some() {
-            self.log.last_poll = Some(now);
-            changed |= self.log_poll_sessions(now_epoch);
-        }
-        changed
-    }
-
-    /// Read the session files and turn each quiet session into a page.
-    fn log_poll_sessions(&mut self, now_epoch: i64) -> bool {
-        let (Some(reader), Some(outbox)) = (&mut self.log.reader, &self.log.outbox) else {
-            return false;
-        };
-        for (file, offset) in reader.poll() {
-            outbox.set_offset(&file, offset);
-        }
-        // An open incident wants the questions of its time on its own page.
-        // They stay in the reader until it closes.
-        if self.log.incident.is_some() {
-            return false;
-        }
-        let flushed = reader.take_idle(now_epoch, SESSION_IDLE_S);
-        for f in &flushed {
-            outbox.set_offset(&f.file, f.offset);
-        }
-        let mut changed = false;
-        for f in flushed {
-            if f.session.turns.len() >= MIN_SESSION_TURNS {
-                self.log_decide(Subject::Chat { session: f.session }, false);
-                changed = true;
-            }
-        }
-        changed
     }
 
     // ── Notion ───────────────────────────────────────────────────────────────
@@ -1028,11 +618,10 @@ impl JadeApp {
             LogSwitch::Enabled => p.enabled = !p.enabled,
             LogSwitch::UseModel => p.use_model = !p.use_model,
             LogSwitch::Sessions => p.claude_transcripts = !p.claude_transcripts,
-            LogSwitch::Backfill => p.transcript_backfill = !p.transcript_backfill,
         }
         p.save_for_workspace(&self.workspace_root);
         // The outbox and the session reader follow these: open again. The
-        // model switch needs nothing; it is read at each decision.
+        // model switch needs nothing; it is read at each entry.
         if switch != LogSwitch::UseModel {
             let root = self.workspace_root.clone();
             self.log.open(&root, self.workspace_opened);
@@ -1040,25 +629,134 @@ impl JadeApp {
         }
     }
 
-    // ── The quick note ───────────────────────────────────────────────────────
+    // ── The entry field ──────────────────────────────────────────────────────
 
-    /// ⌘L: open the note field, or close it.
+    /// ⌘L: open the entry field and start the draft, or close the field.
     pub fn toggle_note(&mut self) {
         if self.log.note.is_some() {
             self.close_note();
-        } else if self.log.enabled() {
-            self.log.note = Some(NoteState::default());
+            return;
         }
+        if !self.log.enabled() {
+            return;
+        }
+        self.log.note = Some(NoteState::default());
+        self.log.send_when_ready = false;
+        self.log.context = None;
+        self.log.draft = DraftState::Collecting;
+        let job = self.log.job();
+        self.log.field_job = job;
+
+        // What the app knows now. Git adds the checkpoint and the diff.
+        let mut ctx = self.note_context();
+        ctx.output = self.log_output_tail();
+        if let (Some(reader), Some(outbox)) = (&mut self.log.reader, &self.log.outbox) {
+            for (file, offset) in reader.poll() {
+                outbox.set_offset(&file, offset);
+            }
+            ctx.turns = reader.turns();
+        }
+        let root = self.workspace_root.clone();
+        let last = self.log.last_checkpoint.clone();
+        self.log_blocking(move || {
+            ctx.checkpoint = snapshot::checkpoint(&root);
+            if let Some(sha) = &ctx.checkpoint {
+                // The first entry of a project shows the work that is not
+                // committed yet.
+                ctx.diff = last
+                    .or_else(|| snapshot::head(&root))
+                    .filter(|from| from != sha)
+                    .and_then(|from| snapshot::diff(&root, &from, sha))
+                    .filter(|d| !d.files.is_empty());
+            }
+            LogEvent::Context { job, ctx }
+        });
     }
 
+    /// Close the entry field. A draft that is on its way is dropped.
     pub fn close_note(&mut self) {
         self.log.note = None;
+        self.log.context = None;
+        self.log.send_when_ready = false;
+        self.log.draft = DraftState::Off;
+        // A result for the old field must not land in the next one.
+        self.log.field_job = self.log.job();
         // Give the keyboard back to the editor on the next frame.
         self.pending_editor_focus = true;
     }
 
-    /// One key that reached the note field. Returns true when the field used
-    /// it; text itself arrives through the input handler, not here.
+    /// The end of the output panel, without the color codes.
+    fn log_output_tail(&self) -> String {
+        let from = self.output.len().saturating_sub(OUTPUT_TAIL_LINES);
+        let tail = self.output[from..].join("\n");
+        crate::output::strip_ansi(&tail)
+    }
+
+    /// Where the caret is in the editor, and the selected code.
+    fn note_context(&self) -> jade_log::Context {
+        let Some(tab) = self.editor.active_tab() else {
+            return jade_log::Context::default();
+        };
+        let file = tab
+            .path
+            .strip_prefix(&self.workspace_root)
+            .unwrap_or(&tab.path)
+            .to_string_lossy()
+            .into_owned();
+        let sel = tab.buffer.selection();
+        let line = tab.buffer.offset_to_point(sel.start()).row as u32 + 1;
+        let selection = (!sel.is_empty()).then(|| {
+            let text = tab.buffer.to_string();
+            text.get(sel.range()).unwrap_or("").to_string()
+        });
+        jade_log::Context {
+            file: Some(file),
+            line: Some(line),
+            selection: selection.filter(|s| !s.trim().is_empty()),
+            ..jade_log::Context::default()
+        }
+    }
+
+    /// Git is done: ask the model for a draft, if there is something to
+    /// write it from.
+    fn on_log_context(&mut self, job: u64, ctx: jade_log::Context) {
+        if job != self.log.field_job || self.log.note.is_none() {
+            return;
+        }
+        let use_model = self.log.prefs.use_model;
+        if use_model && ctx.has_material() {
+            self.log.draft = DraftState::Writing;
+            let user = draft::draft_prompt(&ctx);
+            self.log_ask_model(user, move |reply| LogEvent::Draft { job, reply });
+        } else {
+            self.log.draft = if use_model { DraftState::Nothing } else { DraftState::Off };
+        }
+        self.log.context = Some(ctx);
+        if self.log.send_when_ready {
+            self.note_save();
+        }
+    }
+
+    fn on_log_draft(&mut self, job: u64, reply: Option<String>) {
+        if job != self.log.field_job || self.log.draft != DraftState::Writing {
+            return;
+        }
+        let Some(note) = self.log.note.as_mut() else { return };
+        self.log.draft = match reply.as_deref().and_then(draft::parse) {
+            Some(r) if r.useful => {
+                note.suggest_kind(r.entry.kind);
+                DraftState::Ready(r.entry)
+            }
+            Some(_) => DraftState::Nothing,
+            None => DraftState::Failed,
+        };
+        if self.log.send_when_ready {
+            self.note_save();
+        }
+    }
+
+    /// One key that reached the entry field. Returns true when the field
+    /// used it; text itself arrives through the input handler, not here.
     pub fn note_key(&mut self, key: &str, shift: bool, platform: bool, cx: &mut Context<Self>) -> bool {
         let Some(note) = self.log.note.as_mut() else {
             return false;
@@ -1077,61 +775,118 @@ impl JadeApp {
         true
     }
 
-    /// Where the caret is in the editor, for the note's page.
-    fn note_context(&self) -> NoteContext {
-        let Some(tab) = self.editor.active_tab() else {
-            return NoteContext::default();
-        };
-        let file = tab
-            .path
-            .strip_prefix(&self.workspace_root)
-            .unwrap_or(&tab.path)
-            .to_string_lossy()
-            .into_owned();
-        let sel = tab.buffer.selection();
-        let line = tab.buffer.offset_to_point(sel.start()).row as u32 + 1;
-        let selection = (!sel.is_empty()).then(|| {
-            let text = tab.buffer.to_string();
-            text.get(sel.range()).unwrap_or("").to_string()
-        });
-        NoteContext {
-            file: Some(file),
-            line: Some(line),
-            selection: selection.filter(|s| !s.trim().is_empty()),
-            checkpoint: None,
-        }
-    }
-
-    /// Save the open note: take a checkpoint, diff from the last one, and
-    /// queue the page.
+    /// Enter in the entry field.
+    ///
+    /// - With no words, the draft is the entry. If the draft is not there
+    ///   yet, the entry goes when it comes.
+    /// - With words, the model writes the entry from the words, the draft,
+    ///   and the context. The field closes at once; the entry follows.
+    /// - With words and the model off, the words are the entry.
     pub fn note_save(&mut self) {
-        let Some(note) = self.log.note.take() else { return };
-        self.pending_editor_focus = true;
-        let mut ctx = self.note_context();
-        let kind = note.kind();
-        let text = note.text;
+        let Some(note) = self.log.note.as_ref() else { return };
+        let words = note.text.trim().to_string();
+        let chosen = note.kind_chosen.then(|| note.kind());
+        let field_kind = note.kind();
+        // Git is not done: the diff belongs on the page, so wait for it.
+        if self.log.context.is_none() {
+            self.log.send_when_ready = true;
+            return;
+        }
+        let seen = match &self.log.draft {
+            DraftState::Ready(entry) => Some(entry.clone()),
+            _ => None,
+        };
+        if words.is_empty() {
+            match (seen, &self.log.draft) {
+                (Some(mut entry), _) => {
+                    if let Some(kind) = chosen {
+                        entry.kind = kind;
+                    }
+                    let ctx = self.log.context.take().unwrap_or_default();
+                    self.close_note();
+                    self.log_entry(entry, time::now_epoch(), ctx);
+                }
+                (None, DraftState::Writing) => self.log.send_when_ready = true,
+                // Nothing to send: the field stays open for the words.
+                (None, _) => self.log.send_when_ready = false,
+            }
+            return;
+        }
+        let ctx = self.log.context.take().unwrap_or_default();
         let epoch = time::now_epoch();
-        let root = self.workspace_root.clone();
-        let last = self.log.last_checkpoint.clone();
-        self.log_blocking(move || {
-            let checkpoint = snapshot::checkpoint(&root);
-            let mut diff = None;
-            if let Some(sha) = &checkpoint {
-                snapshot::pin(&root, &format!("{epoch}-note"), sha);
-                diff = last
-                    .filter(|from| from != sha)
-                    .and_then(|from| snapshot::diff(&root, &from, sha))
-                    .filter(|d| !d.files.is_empty());
-            }
-            ctx.checkpoint = checkpoint.clone();
-            LogEvent::NoteSaved {
-                page: jade_log::note_page(kind, &text, epoch, &ctx, diff.as_ref()),
-                checkpoint,
-            }
+        let use_model = self.log.prefs.use_model;
+        self.close_note();
+        let fallback = match &seen {
+            Some(d) => Entry {
+                kind: chosen.unwrap_or(d.kind),
+                title: d.title.clone(),
+                body: format!("{}\n\n{words}", d.body).trim().to_string(),
+                with_output: d.with_output,
+            },
+            None => Entry::from_words(field_kind, &words),
+        };
+        if !use_model {
+            self.log_entry(fallback, epoch, ctx);
+            return;
+        }
+        let job = self.log.job();
+        let user = draft::compose_prompt(&ctx, seen.as_ref(), &words, chosen);
+        self.log.saves.push(Save {
+            job,
+            ctx,
+            epoch,
+            kind: chosen,
+            fallback,
         });
+        self.log_ask_model(user, move |reply| LogEvent::Composed { job, reply });
     }
 
-    // ── The note field's side of `EntityInputHandler` ────────────────────────
+    /// The model wrote the final entry, or did not: then the fallback goes.
+    fn on_log_composed(&mut self, job: u64, reply: Option<String>) {
+        let Some(at) = self.log.saves.iter().position(|s| s.job == job) else {
+            return; // from a workspace that is no longer open
+        };
+        let save = self.log.saves.remove(at);
+        let mut entry = reply
+            .as_deref()
+            .and_then(draft::parse)
+            .map(|r| r.entry)
+            .filter(|e| !e.title.is_empty())
+            .unwrap_or(save.fallback);
+        if let Some(kind) = save.kind {
+            entry.kind = kind;
+        }
+        self.log_entry(entry, save.epoch, save.ctx);
+    }
+
+    /// Put one entry into the log: pin its checkpoint, mark the Claude Code
+    /// turns as used, and queue the page.
+    fn log_entry(&mut self, entry: Entry, epoch: i64, ctx: jade_log::Context) {
+        if let Some(sha) = &ctx.checkpoint {
+            if let Some(outbox) = &self.log.outbox {
+                outbox.set_meta(META_LAST_CHECKPOINT, sha);
+            }
+            self.log.last_checkpoint = Some(sha.clone());
+            let (root, sha) = (self.workspace_root.clone(), sha.clone());
+            let pin = move || {
+                snapshot::pin(&root, &format!("{epoch}-entry"), &sha);
+            };
+            if self.log.inline {
+                pin();
+            } else {
+                self.runtime.spawn_blocking(pin);
+            }
+        }
+        if let (Some(reader), Some(outbox)) = (&mut self.log.reader, &self.log.outbox) {
+            for (file, offset) in reader.mark_logged() {
+                outbox.set_offset(&file, offset);
+            }
+        }
+        self.push_toast(ToastKind::Success, format!("Logged · {}", jade_log::clip(&entry.title, 60)));
+        self.log_emit(jade_log::entry_page(&entry, epoch, &ctx));
+    }
+
+    // ── The entry field as an `EntityInputHandler` ───────────────────────────
     //
     // The app's impl hands every call here while the note is open. This is
     // the path that Dictation and an IME write through.
@@ -1183,21 +938,103 @@ impl JadeApp {
     }
 }
 
-/// One non-streaming request to the local chat model: the whole reply, or
-/// `None` when the model is not up within [`MODEL_WAIT`] or the request
-/// fails.
+/// The `claude` program of Claude Code, looked up one time.
 ///
-/// The server is not started from here. A log decision is background work,
-/// and starting the server also turns on ghost text; the user did not ask
-/// for that by failing a build. Without the model, the user gets the prompt.
-async fn ask_local(chat: std::sync::Arc<ChatBackend>, req: ChatRequest) -> Option<String> {
-    let deadline = Instant::now() + MODEL_WAIT;
-    while !matches!(chat.local_status(), LocalStatus::Ready { .. }) {
-        if Instant::now() >= deadline || chat.local_status() == LocalStatus::Off {
-            return None;
+/// A GUI app does not get the `PATH` of the shell, so the usual install
+/// directories are searched too. `JADE_CLAUDE` names the program directly.
+fn claude_binary() -> Option<&'static PathBuf> {
+    static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+    FOUND.get_or_init(find_claude).as_ref()
+}
+
+fn find_claude() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("JADE_CLAUDE").map(PathBuf::from) {
+        if explicit.is_file() {
+            return Some(explicit);
         }
-        tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    let mut dirs: Vec<PathBuf> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        dirs.extend([
+            home.join(".claude/local"),
+            home.join(".local/bin"),
+            home.join(".bun/bin"),
+            home.join(".volta/bin"),
+            home.join(".npm-global/bin"),
+        ]);
+        // nvm: one directory for each Node version. The newest comes first.
+        if let Ok(versions) = std::fs::read_dir(home.join(".nvm/versions/node")) {
+            let mut bins: Vec<PathBuf> = versions.flatten().map(|e| e.path().join("bin")).collect();
+            bins.sort();
+            bins.reverse();
+            dirs.extend(bins);
+        }
+    }
+    dirs.extend([PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/usr/local/bin")]);
+    dirs.into_iter().map(|d| d.join("claude")).find(|p| p.is_file())
+}
+
+/// One request to Claude in headless mode: the whole reply, or `None` when
+/// the program is not there, fails, or takes longer than [`MODEL_TIMEOUT`].
+///
+/// The call has no tools, no MCP servers, and no session file. It runs in
+/// the temporary directory, so the session reader of the workspace never
+/// sees it and no project instruction applies to it.
+async fn ask_claude(system: &str, user: &str) -> Option<String> {
+    use tokio::io::AsyncWriteExt;
+
+    let bin = claude_binary()?;
+    // The program can be a Node script: `node` is in the same directory.
+    let mut path = bin.parent()?.to_string_lossy().into_owned();
+    if let Ok(rest) = std::env::var("PATH") {
+        path.push(':');
+        path.push_str(&rest);
+    }
+    let mut child = tokio::process::Command::new(bin)
+        .args(["-p", "--model", CLAUDE_MODEL, "--output-format", "text"])
+        .args(["--no-session-persistence", "--strict-mcp-config", "--tools", ""])
+        .args(["--system-prompt", system])
+        .current_dir(std::env::temp_dir())
+        .env("PATH", path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    stdin.write_all(user.as_bytes()).await.ok()?;
+    drop(stdin);
+    let out = tokio::time::timeout(MODEL_TIMEOUT, child.wait_with_output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    (out.status.success() && !text.trim().is_empty()).then_some(text)
+}
+
+/// One non-streaming request to the local chat model: the whole reply, or
+/// `None` when the server is not on or the request fails.
+///
+/// The server is not started from here: that also turns on ghost text, and
+/// the user did not ask for that with a log entry.
+async fn ask_local(chat: std::sync::Arc<ChatBackend>, system: &str, user: String) -> Option<String> {
+    if !matches!(chat.local_status(), LocalStatus::Ready { .. }) {
+        return None;
+    }
+    let req = ChatRequest {
+        system: system.to_string(),
+        user,
+        max_tokens: 500,
+        effort: Effort::Low,
+        json_schema: Some(draft::schema()),
+        timeout: MODEL_TIMEOUT,
+    };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let generation = chat.start_local(Lane::Log, req, tx);
     let mut text = String::new();
@@ -1215,4 +1052,33 @@ async fn ask_local(chat: std::sync::Arc<ChatBackend>, req: ChatRequest) -> Optio
     }
     chat.finished(Lane::Log, generation);
     ok.then_some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The real `claude -p` call. It needs Claude Code and its login, so it
+    /// runs only on request: `cargo test -p jade claude_headless -- --ignored`.
+    #[test]
+    #[ignore = "calls Claude Code in headless mode"]
+    fn claude_headless_writes_a_draft() {
+        let ctx = jade_log::Context {
+            diff: Some(jade_log::Diff {
+                stat: " src/kv_cache.cpp | 3 ++-".into(),
+                text: "@@ -40,7 +40,8 @@ void KvCache::begin_prompt() {\n-    // offsets stay from the last prompt\n+    read_offset_ = 0;\n+    write_offset_ = 0;\n }".into(),
+                files: vec!["src/kv_cache.cpp".into()],
+                ..jade_log::Diff::default()
+            }),
+            output: "prompt 2: output repeats the tokens of prompt 1\n[jade] Exited with code 0 (812ms)".into(),
+            ..jade_log::Context::default()
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let reply = runtime
+            .block_on(ask_claude(draft::SYSTEM, &draft::draft_prompt(&ctx)))
+            .expect("claude answers");
+        let parsed = draft::parse(&reply).unwrap_or_else(|| panic!("not a draft: {reply}"));
+        assert!(parsed.useful, "{reply}");
+        println!("{reply}");
+    }
 }

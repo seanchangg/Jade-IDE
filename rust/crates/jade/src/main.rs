@@ -66,6 +66,7 @@ mod output;
 mod panels;
 mod panes;
 mod prefs;
+mod python_lsp;
 mod quick_open;
 mod registry;
 mod run_store;

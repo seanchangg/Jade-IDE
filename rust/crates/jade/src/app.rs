@@ -279,6 +279,14 @@ pub enum AppEvent {
         handle: Arc<LspHandle>,
         sync_kind: TextDocumentSyncKind,
     },
+    /// The Python language server finished its initialize handshake
+    /// (docs/python-mode.md).
+    PyLspReady {
+        handle: Arc<LspHandle>,
+        sync_kind: TextDocumentSyncKind,
+    },
+    /// An event of the Python language server.
+    PyLsp(LspEvent),
     /// A clangd event: `Ready` / `Diagnostics{path,…}` / `Exited` (E2).
     Lsp(LspEvent),
     /// A completion response arrived for request `generation`, anchored at the
@@ -524,7 +532,7 @@ pub struct JadeApp {
     /// Persistent run store (`<workspace>/.jade/runs.db`). `None` when SQLite
     /// couldn't open — the RUNS section hides and runs simply aren't recorded.
     pub run_store: Option<RunStore>,
-    /// The project log: incidents, notes and sessions on their way to
+    /// The project log: the entry field and the entries on their way to
     /// Notion (`project_log.rs`). Off when its outbox cannot open.
     pub log: project_log::LogState,
     /// Cached `list_runs` result for the RUNS section (refreshed after every
@@ -724,6 +732,12 @@ pub struct JadeApp {
     lsp_sync_kind: TextDocumentSyncKind,
     /// True once initialize has been kicked off (so we do it once per workspace).
     pub(crate) lsp_init_started: bool,
+    /// Live Python language server handle (pylsp or pyright), once a `.py`
+    /// file opened and the machine has a server (docs/python-mode.md).
+    py_lsp: Option<Arc<LspHandle>>,
+    py_lsp_sync_kind: TextDocumentSyncKind,
+    /// True once the Python server start ran (one time for each workspace).
+    py_lsp_init_started: bool,
     /// The jade include dir passed to clangd as a fallback `-I`, if it exists.
     lsp_include: Option<PathBuf>,
     /// Autocomplete popup (E2). `Some` when visible.
@@ -1172,21 +1186,6 @@ impl JadeApp {
         })
         .detach();
 
-        // Project log tick: expire the "Log this?" prompt and read the
-        // Claude Code session files. Repaints only when something changed.
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(project_log::TICK).await;
-            let alive = this.update(cx, |app, cx| {
-                if app.log_tick() {
-                    cx.notify();
-                }
-            });
-            if alive.is_err() {
-                break;
-            }
-        })
-        .detach();
-
         Self::assemble(deps)
     }
 
@@ -1400,6 +1399,9 @@ impl JadeApp {
 
             lsp: None,
             lsp_sync_kind: TextDocumentSyncKind::FULL,
+            py_lsp: None,
+            py_lsp_sync_kind: TextDocumentSyncKind::FULL,
+            py_lsp_init_started: false,
             lsp_init_started: false,
             lsp_include,
             completion: None,
@@ -1612,6 +1614,7 @@ impl JadeApp {
         app.refresh_embedded_project();
         if let Some(path) = app.editor.active_path() {
             app.ensure_lsp();
+            app.ensure_py_lsp(&path);
             app.lsp_did_open(&path);
         }
         app.refresh_stored_runs();
@@ -1724,6 +1727,8 @@ impl JadeApp {
             }
             AppEvent::LspReady { handle, sync_kind } => self.on_lsp_ready(handle, sync_kind),
             AppEvent::Lsp(ev) => self.on_lsp_event(ev),
+            AppEvent::PyLspReady { handle, sync_kind } => self.on_py_lsp_ready(handle, sync_kind),
+            AppEvent::PyLsp(ev) => self.on_py_lsp_event(ev),
             AppEvent::Completion {
                 generation,
                 items,
@@ -2167,8 +2172,6 @@ impl JadeApp {
                 );
             }
         }
-        // After the errors are in the output panel: the log keeps its tail.
-        self.log_build_done(&res);
         // An embedded build has its own follow-up: the size report, the
         // clangd index, and the Run chain (docs/embedded-mode.md §3.7).
         if let Some((root, driver)) = self.embedded_build_root.take() {
@@ -2295,12 +2298,6 @@ impl JadeApp {
         // studio). `training.current` still holds this run — the ghost-snapshot
         // clear happens at the *next* run's start.
         self.persist_finished_run(Some(ms as i64), Some(res.exit_code as i64));
-        self.log_run_done(
-            jade_log::Phase::Run,
-            res.exit_code,
-            res.signal,
-            res.sanitizer_output.as_deref(),
-        );
 
         // ── Runtime panel bookkeeping (§5.4) ──
         // vs-last delta is measured against the previous run (before we push).
@@ -2409,7 +2406,6 @@ impl JadeApp {
                     .as_ref()
                     .map(|p| (crate::run_store::now_epoch() - p.started_epoch).max(0) * 1000);
                 self.persist_finished_run(dur, Some(code as i64));
-                self.log_run_done(jade_log::Phase::Debug, code, None, None);
                 self.status_line(&format!("[jade] debug exited ({code})"));
             }
         }
@@ -2798,7 +2794,6 @@ impl JadeApp {
             return;
         }
         self.building = true;
-        self.log_started();
         self.output_visible = true;
         self.bottom_closing = false;
         self.bottom_view = BottomView::Output;
@@ -2861,7 +2856,6 @@ impl JadeApp {
             return false;
         }
         self.building = true;
-        self.log_started();
         self.mem.reset(); // resetMemoryTracking at build time (app.ts:1024)
         self.output_visible = true;
         self.bottom_closing = false; // cancel a mid-slide close
@@ -3002,7 +2996,6 @@ impl JadeApp {
     fn begin_run(&mut self, name: &str, shown: &str, cfg: RunConfig) {
         self.running = true;
         self.python_run = false;
-        self.log_started();
         self.run_started = Some(Instant::now()); // drive the live SPEED tick
         self.error_line = None; // clear any prior run's error line
         self.training.clear(); // fresh charts per run (compare via RUNS overlays)
@@ -3109,7 +3102,6 @@ impl JadeApp {
             });
         }
         self.building = true;
-        self.log_started();
         self.debugging = true;
         self.mem.reset();
         // Each debug session is its own run: reset the charts (the Run path
@@ -3196,8 +3188,6 @@ impl JadeApp {
     /// Stop everything (deliverable §3): kill the run, stop the debug session,
     /// reset lifecycle state.
     pub fn action_stop(&mut self) {
-        // The run that this kills is not a failure for the project log.
-        self.log_stop_requested();
         self.engine.stop();
         if let Some(driver) = self.driver.clone() {
             self.runtime.spawn(async move {
@@ -3372,7 +3362,7 @@ impl JadeApp {
             if let Some(i) = self.editor.preview_index() {
                 let tab = &self.editor.tabs[i];
                 if tab.lsp_opened {
-                    if let Some(lsp) = &self.lsp {
+                    if let Some(lsp) = self.lsp_for(&tab.path) {
                         let _ = lsp.did_close(&tab.path);
                     }
                 }
@@ -3397,6 +3387,7 @@ impl JadeApp {
         self.dismiss_popups();
         self.pending_editor_focus = true; // caret + keys live immediately
         self.ensure_lsp();
+        self.ensure_py_lsp(path);
         self.lsp_did_open(path);
     }
 
@@ -3482,6 +3473,8 @@ impl JadeApp {
         // re-initializes lazily on the first file open (clangd is per-workspace).
         self.lsp = None;
         self.lsp_init_started = false;
+        self.py_lsp = None;
+        self.py_lsp_init_started = false;
 
         self.workspace_root = dir.clone();
         self.workspace_opened = true;
@@ -3499,8 +3492,8 @@ impl JadeApp {
         self.run_overlays.clear();
         self.pending_run = None;
         self.refresh_stored_runs();
-        // The project log is per-workspace too: its outbox, its open
-        // incident, its Claude Code sessions.
+        // The project log is per-workspace too: its outbox and its Claude
+        // Code sessions.
         self.log.open(&dir, true);
         self.log_sync();
 
@@ -3717,7 +3710,7 @@ impl JadeApp {
         if let Some(tab) = self.editor.tabs.get(index) {
             let path = tab.path.clone();
             if tab.lsp_opened {
-                if let Some(lsp) = &self.lsp {
+                if let Some(lsp) = self.lsp_for(&path) {
                     let _ = lsp.did_close(&path);
                 }
             }
@@ -5045,13 +5038,18 @@ impl JadeApp {
                 self.after_edit(r, cx);
             }
             // Tab over a selection that spans rows indents the whole block. In
-            // every other case it inserts one hard tab.
+            // every other case it inserts one hard tab. Python is the
+            // exception: the step is four spaces (PEP 8), unless the file
+            // already indents with hard tabs.
             "tab" => {
+                let python = self.active_indent_lang() == jade_buffer::IndentLang::Python;
                 let r = self.with_edit(|b| {
-                    if b.selection_spans_rows() {
-                        b.indent_lines()
-                    } else {
-                        b.insert_tab()
+                    let soft = python && b.indents_with_spaces().unwrap_or(true);
+                    match (b.selection_spans_rows(), soft) {
+                        (true, true) => b.indent_lines_soft(),
+                        (true, false) => b.indent_lines(),
+                        (false, true) => b.insert_soft_tab(),
+                        (false, false) => b.insert_tab(),
                     }
                 });
                 self.after_edit(r, cx);
@@ -5875,7 +5873,7 @@ impl JadeApp {
         });
         if let Some((path, opened, version, text)) = payload {
             if opened {
-                if let Some(lsp) = &self.lsp {
+                if let Some(lsp) = self.lsp_for(&path) {
                     let _ = lsp.did_change(&path, DidChange::Full(text), version);
                 }
             }
@@ -6256,15 +6254,12 @@ impl JadeApp {
     /// Request completion at the caret, debounced 80ms, superseding older
     /// requests via the generation counter.
     fn schedule_completion(&mut self, _cx: &mut Context<Self>) {
-        let Some(lsp) = self.lsp.clone() else {
-            return;
-        };
         let Some(tab) = self.editor.active_tab() else {
             return;
         };
-        if !lsp_eligible(&tab.path) {
+        let Some(lsp) = self.lsp_for(&tab.path).cloned() else {
             return;
-        }
+        };
         let caret = tab.buffer.selection().caret();
         let pos = tab.buffer.offset_to_lsp(caret);
         let point = tab.caret_point();
@@ -6344,15 +6339,12 @@ impl JadeApp {
 
     pub fn schedule_signature_help(&mut self) {
         self.sig_help_requests += 1;
-        let Some(lsp) = self.lsp.clone() else {
-            return;
-        };
         let Some(tab) = self.editor.active_tab() else {
             return;
         };
-        if !lsp_eligible(&tab.path) {
+        let Some(lsp) = self.lsp_for(&tab.path).cloned() else {
             return;
-        }
+        };
         let caret = tab.buffer.selection().caret();
         let pos = tab.buffer.offset_to_lsp(caret);
         let point = tab.caret_point();
@@ -6792,10 +6784,7 @@ impl JadeApp {
         // Bump the generation even when no request goes out, so a late reply
         // for the previous cell cannot land on this one.
         self.hover_gen += 1;
-        if !lsp_eligible(&path) {
-            return;
-        }
-        let Some(lsp) = self.lsp.clone() else {
+        let Some(lsp) = self.lsp_for(&path).cloned() else {
             return;
         };
         let generation = self.hover_gen;
@@ -6848,15 +6837,12 @@ impl JadeApp {
             let Some(tab) = self.editor.active_tab() else {
                 return;
             };
-            if !lsp_eligible(&tab.path) {
-                return;
-            }
             let row = row.min(tab.line_count().saturating_sub(1));
             let col = editor_view::px_to_char_col(&tab.buffer.line(row), x - text_left, cw);
             let byte = tab.buffer.point_to_offset(Point::new(row, col));
             (tab.path.clone(), tab.buffer.offset_to_lsp(byte))
         };
-        let Some(lsp) = self.lsp.clone() else {
+        let Some(lsp) = self.lsp_for(&path).cloned() else {
             return;
         };
         let tx = self.app_tx.clone();
@@ -6920,6 +6906,99 @@ impl JadeApp {
         });
     }
 
+    /// The session that serves `path`: the Python server for a `.py`/`.pyi`
+    /// file, clangd for the C family, none for other files.
+    fn lsp_for(&self, path: &Path) -> Option<&Arc<LspHandle>> {
+        if crate::python_lsp::is_python(path) {
+            self.py_lsp.as_ref()
+        } else if lsp_eligible(path) {
+            self.lsp.as_ref()
+        } else {
+            None
+        }
+    }
+
+    /// Start the Python language server, one time for each workspace, when a
+    /// Python file opens. A machine with no server gets one line in the
+    /// output panel that says how to install one.
+    fn ensure_py_lsp(&mut self, path: &Path) {
+        if self.py_lsp_init_started || !crate::python_lsp::is_python(path) {
+            return;
+        }
+        self.py_lsp_init_started = true;
+        let root = self.workspace_root.clone();
+        let tx = self.app_tx.clone();
+        self.runtime.spawn(async move {
+            let Some(spec) = crate::python_lsp::server_spec(&root) else {
+                let _ = tx.send(AppEvent::BuildOutput(
+                    "[jade] No Python language server found: no diagnostics or completion. \
+                     Install one, for example: uv tool install basedpyright"
+                        .to_string(),
+                ));
+                return;
+            };
+            match LspClient::initialize_server(&root, &spec).await {
+                Ok(mut handle) => {
+                    let sync_kind = handle.sync_kind();
+                    if let Some(mut events) = handle.take_events() {
+                        let etx = tx.clone();
+                        tokio::spawn(async move {
+                            while let Some(ev) = events.recv().await {
+                                if etx.send(AppEvent::PyLsp(ev)).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                    let handle = Arc::new(handle);
+                    let _ = tx.send(AppEvent::PyLspReady { handle, sync_kind });
+                }
+                Err(e) => {
+                    let _ = tx.send(AppEvent::BuildOutput(format!(
+                        "[jade] {} unavailable: {e}",
+                        spec.name
+                    )));
+                }
+            }
+        });
+    }
+
+    fn on_py_lsp_ready(&mut self, handle: Arc<LspHandle>, sync_kind: TextDocumentSyncKind) {
+        self.py_lsp = Some(handle);
+        self.py_lsp_sync_kind = sync_kind;
+        // didOpen every Python tab that is open at this time.
+        let paths: Vec<PathBuf> = self
+            .editor
+            .tabs
+            .iter()
+            .filter(|t| crate::python_lsp::is_python(&t.path))
+            .map(|t| t.path.clone())
+            .collect();
+        for p in paths {
+            self.lsp_did_open(&p);
+        }
+    }
+
+    fn on_py_lsp_event(&mut self, ev: LspEvent) {
+        match ev {
+            LspEvent::Ready => {}
+            LspEvent::Diagnostics { path, diagnostics } => {
+                if let Some(tab) = self.any_tab_mut_for(&path) {
+                    tab.diagnostics = diagnostics;
+                }
+            }
+            LspEvent::Exited => {
+                self.py_lsp = None;
+                for tab in self.all_tabs_mut() {
+                    if crate::python_lsp::is_python(&tab.path) {
+                        tab.lsp_opened = false;
+                    }
+                }
+                self.status_line("[jade] The Python language server exited");
+            }
+        }
+    }
+
     fn on_lsp_ready(&mut self, handle: Arc<LspHandle>, sync_kind: TextDocumentSyncKind) {
         self.lsp = Some(handle);
         self.lsp_sync_kind = sync_kind;
@@ -6947,7 +7026,10 @@ impl JadeApp {
             LspEvent::Exited => {
                 self.lsp = None;
                 for tab in self.all_tabs_mut() {
-                    tab.lsp_opened = false;
+                    // A Python tab is open in the other server.
+                    if !crate::python_lsp::is_python(&tab.path) {
+                        tab.lsp_opened = false;
+                    }
                 }
                 self.status_line("[jade] clangd exited");
             }
@@ -6957,12 +7039,11 @@ impl JadeApp {
     /// Send `didClose` for every tab of `editor` that clangd has open (a
     /// pane close drops a whole tab set at once).
     pub(crate) fn lsp_close_tabs(&self, editor: &EditorState) {
-        let Some(lsp) = &self.lsp else {
-            return;
-        };
         for tab in &editor.tabs {
             if tab.lsp_opened {
-                let _ = lsp.did_close(&tab.path);
+                if let Some(lsp) = self.lsp_for(&tab.path) {
+                    let _ = lsp.did_close(&tab.path);
+                }
             }
         }
     }
@@ -6970,12 +7051,9 @@ impl JadeApp {
     /// Send `didOpen` for `path` if clangd is up, the file is eligible, and it
     /// hasn't been opened yet.
     fn lsp_did_open(&mut self, path: &Path) {
-        let Some(lsp) = self.lsp.clone() else {
+        let Some(lsp) = self.lsp_for(path).cloned() else {
             return;
         };
-        if !lsp_eligible(path) {
-            return;
-        }
         let Some(tab) = self.editor.tab_mut_for(path) else {
             return;
         };
@@ -6997,10 +7075,15 @@ impl JadeApp {
         full_text: String,
         version: i32,
     ) {
-        let Some(lsp) = &self.lsp else {
+        let Some(lsp) = self.lsp_for(path) else {
             return;
         };
-        let change = if self.lsp_sync_kind == TextDocumentSyncKind::INCREMENTAL {
+        let sync_kind = if crate::python_lsp::is_python(path) {
+            self.py_lsp_sync_kind
+        } else {
+            self.lsp_sync_kind
+        };
+        let change = if sync_kind == TextDocumentSyncKind::INCREMENTAL {
             DidChange::Incremental(edits)
         } else {
             DidChange::Full(full_text)
@@ -7009,7 +7092,7 @@ impl JadeApp {
     }
 
     fn lsp_did_save(&self, path: &Path) {
-        if let Some(lsp) = &self.lsp {
+        if let Some(lsp) = self.lsp_for(path) {
             let _ = lsp.did_save(path);
         }
     }
@@ -8675,7 +8758,21 @@ impl EntityInputHandler for JadeApp {
             cx.notify();
             return;
         }
+        // A bracket or a quote typed at the caret (no IME composition, no
+        // explicit range) goes through the pair rules: auto-close, type-over,
+        // and auto-surround.
+        let mut chars = text.chars();
+        let pair_char = match (chars.next(), chars.next()) {
+            (Some(c), None) if jade_buffer::PAIRS.iter().any(|(o, cl)| *o == c || *cl == c) => {
+                Some(c)
+            }
+            _ => None,
+        };
+        let lang = self.active_indent_lang();
         let record = self.editor.active_tab_mut().map(|tab| {
+            if let (Some(c), None, None) = (pair_char, &range_utf16, &tab.marked) {
+                return tab.buffer.type_char_in(c, lang);
+            }
             let range = range_utf16
                 .map(|r| {
                     editor_view::doc_utf16_to_byte(&tab.buffer, r.start)
@@ -8688,18 +8785,19 @@ impl EntityInputHandler for JadeApp {
             // joins the typing burst and undo takes back a word at a time.
             tab.buffer.edit_typed(range, text)
         });
-        if let Some(record) = record {
+        // A type-over moves the caret and changes no text.
+        if let Some(record) = record.filter(|r| !r.is_noop()) {
             self.after_edit(record, cx);
         }
         // Electric re-indent: a line that now holds only a closer (`}`, `end`,
-        // `endmodule` …) re-aligns to its matching opener. The check is cheap,
-        // so gate only on the character class.
+        // `endmodule` …) re-aligns to its matching opener, and a Python
+        // `else:` moves one step out. The check is cheap, so gate only on the
+        // character class.
         if text
             .chars()
             .last()
-            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '}')
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '}' | ')' | ']' | ':'))
         {
-            let lang = self.active_indent_lang();
             let r = self.with_edit(|b| b.auto_reindent_line(lang));
             if !r.is_noop() {
                 self.after_edit(r, cx);
@@ -9154,17 +9252,7 @@ impl Render for JadeApp {
                         app.toggle_quick_open();
                         cx.notify();
                     }
-                    // ⌘⇧K / ⌘⇧J answer the project log's "Log this?" prompt.
-                    // Bound only while it shows, and before ⌘L below.
-                    "k" if m.platform && m.shift && !app.log.asks.is_empty() => {
-                        app.log_answer(Some(true));
-                        cx.notify();
-                    }
-                    "j" if m.platform && m.shift && !app.log.asks.is_empty() => {
-                        app.log_answer(Some(false));
-                        cx.notify();
-                    }
-                    // ⌘L: the quick note for the project log.
+                    // ⌘L: a project log entry.
                     "l" if m.platform && !m.shift && app.workspace_opened => {
                         app.toggle_note();
                         cx.notify();
@@ -9497,9 +9585,6 @@ impl Render for JadeApp {
             root = root.child(crate::panels::log_popup::settings_menu(self, focus, cx));
         }
         // Project log "Log this?" prompt. It takes no focus.
-        if !self.log.asks.is_empty() {
-            root = root.child(crate::panels::log_popup::ask_prompt(self, cx));
-        }
 
         // Pre-run tracking panel: pick timers/buffers before Run/Debug launches.
         // Focused so Esc/Enter land on the overlay, not the editor.

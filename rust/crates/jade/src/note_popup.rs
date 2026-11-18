@@ -1,4 +1,4 @@
-//! The quick note field (⌘L): pure state, no window.
+//! The entry field of the project log (⌘L): pure state, no window.
 //!
 //! Unlike the other popups this is not a captured-keystroke buffer. Text
 //! arrives through the system input path (`EntityInputHandler` on the app),
@@ -11,10 +11,12 @@ use std::ops::Range;
 
 use jade_log::Kind;
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoteState {
-    /// Index into [`Kind::NOTE_KINDS`].
+    /// Index into [`Kind::ALL`].
     pub kind: usize,
+    /// The user selected the kind (Tab or a click): a draft does not change it.
+    pub kind_chosen: bool,
     pub text: String,
     /// Caret, a byte offset into `text`.
     pub cursor: usize,
@@ -33,9 +35,35 @@ pub enum NoteKey {
     Paste,
 }
 
+impl Default for NoteState {
+    /// An empty field. The kind is `Note` until the user or a draft says more.
+    fn default() -> Self {
+        NoteState {
+            kind: 1,
+            kind_chosen: false,
+            text: String::new(),
+            cursor: 0,
+            marked: None,
+        }
+    }
+}
+
 impl NoteState {
     pub fn kind(&self) -> Kind {
-        Kind::NOTE_KINDS[self.kind % Kind::NOTE_KINDS.len()]
+        Kind::ALL[self.kind % Kind::ALL.len()]
+    }
+
+    /// Take the kind of a draft, unless the user selected one.
+    pub fn suggest_kind(&mut self, kind: Kind) {
+        if !self.kind_chosen {
+            self.kind = Kind::ALL.iter().position(|k| *k == kind).unwrap_or(self.kind);
+        }
+    }
+
+    /// The user selected kind `idx`.
+    pub fn choose_kind(&mut self, idx: usize) {
+        self.kind = idx % Kind::ALL.len();
+        self.kind_chosen = true;
     }
 
     /// Apply one key that is not text input. `platform` is ⌘.
@@ -46,11 +74,11 @@ impl NoteState {
                 self.replace(None, "\n");
                 NoteKey::Handled
             }
-            "enter" if !self.text.trim().is_empty() => NoteKey::Save,
-            "enter" => NoteKey::Handled,
+            // With no text, Enter sends the draft: the app decides.
+            "enter" => NoteKey::Save,
             "tab" => {
-                let n = Kind::NOTE_KINDS.len();
-                self.kind = if shift { (self.kind + n - 1) % n } else { (self.kind + 1) % n };
+                let n = Kind::ALL.len();
+                self.choose_kind(if shift { self.kind + n - 1 } else { self.kind + 1 });
                 NoteKey::Handled
             }
             "backspace" if platform => {
@@ -195,11 +223,9 @@ mod tests {
     }
 
     #[test]
-    fn enter_saves_only_a_note_with_text() {
+    fn enter_sends_and_shift_enter_adds_a_line() {
         let mut n = NoteState::default();
-        assert_eq!(n.on_key("enter", false, false), NoteKey::Handled);
-        n.replace(None, "  ");
-        assert_eq!(n.on_key("enter", false, false), NoteKey::Handled);
+        assert_eq!(n.on_key("enter", false, false), NoteKey::Save, "no text: the draft goes");
         n.replace(None, "x");
         assert_eq!(n.on_key("enter", true, false), NoteKey::Handled);
         assert!(n.text.ends_with('\n'));
@@ -210,12 +236,16 @@ mod tests {
     #[test]
     fn tab_cycles_the_kind_both_ways() {
         let mut n = NoteState::default();
-        assert_eq!(n.kind(), Kind::Milestone);
-        n.on_key("tab", false, false);
         assert_eq!(n.kind(), Kind::Note);
+        n.suggest_kind(Kind::Solution);
+        assert_eq!(n.kind(), Kind::Solution, "a draft sets the kind");
+        n.on_key("tab", false, false);
+        assert_eq!(n.kind(), Kind::Milestone);
         n.on_key("tab", true, false);
         n.on_key("tab", true, false);
-        assert_eq!(n.kind(), Kind::Solution);
+        assert_eq!(n.kind(), Kind::Problem);
+        n.suggest_kind(Kind::Note);
+        assert_eq!(n.kind(), Kind::Problem, "the selection of the user stays");
     }
 
     #[test]

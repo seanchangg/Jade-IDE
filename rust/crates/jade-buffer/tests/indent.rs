@@ -95,7 +95,8 @@ fn newline_after_python_colon_adds_step() {
     let mut b = Buffer::from_text("def f(x):");
     b.set_caret(9);
     b.insert_newline_auto(IndentLang::Python);
-    assert_eq!(b.to_string(), "def f(x):\n\t");
+    // An empty Python file indents with spaces (PEP 8), not a hard tab.
+    assert_eq!(b.to_string(), "def f(x):\n    ");
 }
 
 #[test]
@@ -200,4 +201,63 @@ fn realign_undo_coalesces_with_typing() {
     // One undo removes the `}` and the indent shift together.
     assert!(b.undo());
     assert_eq!(b.to_string(), "if (x) {\n\t");
+}
+
+// ── Python ───────────────────────────────────────────────────────────────────
+
+fn py(text: &str) -> Buffer {
+    let mut b = Buffer::from_text(text);
+    b.set_caret(text.len());
+    b
+}
+
+#[test]
+fn python_block_opener_indents_with_spaces_in_an_empty_file() {
+    let mut b = py("def f():");
+    b.insert_newline_auto(IndentLang::Python);
+    assert_eq!(b.to_string(), "def f():\n    ");
+}
+
+#[test]
+fn python_open_bracket_indents_the_next_line() {
+    let mut b = py("    x = foo(a,");
+    b.insert_newline_auto(IndentLang::Python);
+    assert_eq!(b.to_string(), "    x = foo(a,\n        ");
+}
+
+#[test]
+fn python_enter_between_a_pair_puts_the_closer_on_its_own_line() {
+    let mut b = Buffer::from_text("    x = foo()");
+    b.set_caret(12);
+    b.insert_newline_auto(IndentLang::Python);
+    assert_eq!(b.to_string(), "    x = foo(\n        \n    )");
+    assert_eq!(b.selection().caret(), 21);
+}
+
+#[test]
+fn python_return_ends_the_block() {
+    let mut b = py("def f():\n    return 1");
+    b.insert_newline_auto(IndentLang::Python);
+    assert_eq!(b.to_string(), "def f():\n    return 1\n");
+    // An open bracket means the statement continues.
+    let mut b = py("    return foo(");
+    b.insert_newline_auto(IndentLang::Python);
+    assert_eq!(b.to_string(), "    return foo(\n        ");
+}
+
+#[test]
+fn python_else_moves_one_step_out() {
+    let mut b = py("if a:\n    x = 1\n    else:");
+    b.auto_reindent_line(IndentLang::Python);
+    assert_eq!(b.to_string(), "if a:\n    x = 1\nelse:");
+    // A second call does not move the line again.
+    b.auto_reindent_line(IndentLang::Python);
+    assert_eq!(b.to_string(), "if a:\n    x = 1\nelse:");
+}
+
+#[test]
+fn python_closer_aligns_to_its_opener() {
+    let mut b = py("    x = foo(\n        a,\n        )");
+    b.auto_reindent_line(IndentLang::Python);
+    assert_eq!(b.to_string(), "    x = foo(\n        a,\n    )");
 }

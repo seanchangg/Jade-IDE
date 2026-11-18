@@ -1,5 +1,5 @@
-//! What the project log shows: the quick note field (⌘L), the "Log this?"
-//! prompt, and the status bar item. The log itself is in Notion.
+//! What the project log shows: the entry field (⌘L) with its draft, the
+//! settings menu, and the status bar item. The log itself is in Notion.
 //!
 //! The note field is the one popup that is NOT a captured-keystroke buffer.
 //! It registers the app as the system input handler for its focus handle
@@ -15,10 +15,9 @@ use gpui::{
 };
 use jade_log::Kind;
 
+use crate::app::project_log::DraftState;
 use crate::app::JadeApp;
-use crate::kumo::{
-    scale, Button, ButtonVariant, Card, Size as KumoSize, Surface, Text as KumoText, TextTone,
-};
+use crate::kumo::{scale, Button, ButtonVariant, Size as KumoSize, Surface, Text as KumoText, TextTone};
 use crate::theme::Theme;
 
 /// One line of the note, wrapped at word ends, with the caret at byte
@@ -65,7 +64,7 @@ fn note_line(line: &str, caret: Option<usize>, theme: &Theme) -> gpui::Div {
     row
 }
 
-/// The quick note overlay. `focus` is the handle that owns the keyboard
+/// The entry field overlay. `focus` is the handle that owns the keyboard
 /// while it is open.
 pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
     let theme = app.theme.clone();
@@ -76,7 +75,7 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
 
     // Kind row: plain labels, the chosen one in full ink over a 2px rule.
     let mut kinds = div().flex().flex_row().gap(scale::SPACE_4).px(scale::SPACE_3).pt(scale::SPACE_2);
-    for (idx, kind) in Kind::NOTE_KINDS.iter().enumerate() {
+    for (idx, kind) in Kind::ALL.iter().enumerate() {
         let on = idx == note.kind;
         kinds = kinds.child(
             div()
@@ -89,13 +88,61 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 .cursor_pointer()
                 .on_click(cx.listener(move |a: &mut JadeApp, _e, _w, cx| {
                     if let Some(n) = a.log.note.as_mut() {
-                        n.kind = idx;
+                        n.choose_kind(idx);
                     }
                     cx.notify();
                 }))
                 .child(kind.label()),
         );
     }
+
+    // The draft: what the model suggests from the diff, the output, and the
+    // Claude Code session. One quiet line while there is none.
+    let quiet = |text: &str| {
+        div()
+            .px(scale::SPACE_3)
+            .py(scale::SPACE_2)
+            .text_size(scale::TEXT_XS)
+            .text_color(t.text_subtle)
+            .child(text.to_string())
+    };
+    let draft = match &app.log.draft {
+        DraftState::Off => None,
+        DraftState::Collecting | DraftState::Writing => Some(quiet("Claude reads the changes and writes a draft…")),
+        DraftState::Nothing => Some(quiet("Nothing to suggest. Describe the note.")),
+        DraftState::Failed => Some(quiet("No draft: Claude did not answer. Describe the entry.")),
+        DraftState::Ready(entry) => {
+            let mut block = div()
+                .flex()
+                .flex_col()
+                .gap(scale::SPACE_1)
+                .px(scale::SPACE_3)
+                .py(scale::SPACE_2)
+                .max_h(px(200.))
+                .overflow_hidden()
+                .debug_selector(|| "note-draft".to_string())
+                .child(
+                    div()
+                        .text_size(scale::TEXT_SM)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.text_default)
+                        .child(entry.title.clone()),
+                );
+            if !entry.body.is_empty() {
+                block = block.child(
+                    div()
+                        .text_size(scale::TEXT_XS)
+                        .text_color(t.text_subtle)
+                        .child(entry.body.clone()),
+                );
+            }
+            Some(block)
+        }
+    };
+    let placeholder = match &app.log.draft {
+        DraftState::Ready(_) => "Enter sends this draft. Or speak or type to change it.",
+        _ => "What happened? Type, or start Dictation and speak.",
+    };
 
     // The text. The caret is a byte offset into the whole note; find its line.
     let mut body = div().flex().flex_col().text_size(scale::TEXT_SM);
@@ -111,7 +158,7 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 .child(
                     div()
                         .text_color(t.text_placeholder)
-                        .child("What happened? Type, or start Dictation and speak."),
+                        .child(placeholder),
                 ),
         );
     } else {
@@ -167,7 +214,11 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
         .border_color(t.hairline)
         .child(KumoText::new(at).tone(TextTone::Secondary).size(KumoSize::Xs).render(t))
         .child(
-            KumoText::new("Enter save · ⇧Enter line · Tab kind · Esc cancel")
+            KumoText::new(if app.log.send_when_ready {
+                "Sends when the draft is ready · Esc cancel"
+            } else {
+                "Enter send · ⇧Enter line · Tab kind · Esc cancel"
+            })
                 .tone(TextTone::Secondary)
                 .size(KumoSize::Xs)
                 .render(t),
@@ -181,9 +232,12 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
         .occlude()
         .debug_selector(|| "note-popup".to_string())
         .child(kinds)
-        .child(div().h(px(1.)).bg(t.hairline))
-        .child(field)
-        .child(footer);
+        .child(div().h(px(1.)).bg(t.hairline));
+    let panel = match draft {
+        Some(draft) => panel.child(draft).child(div().h(px(1.)).bg(t.hairline)),
+        None => panel,
+    };
+    let panel = panel.child(field).child(footer);
 
     div()
         .absolute()
@@ -216,73 +270,6 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 })),
         )
         .child(panel)
-        .into_any_element()
-}
-
-/// The "Log this?" prompt: a small card in the top right corner. It takes
-/// no focus; a click or ⌘⇧K / ⌘⇧J answers it.
-pub fn ask_prompt(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
-    let theme = app.theme.clone();
-    let t = &theme.kumo;
-    let Some(ask) = app.log.asks.front() else {
-        return div().into_any_element();
-    };
-    let waiting = app.log.asks.len() - 1;
-    let mut label = format!("Log this {}?", ask.kind.label().to_lowercase());
-    if waiting > 0 {
-        label.push_str(&format!("  +{waiting}"));
-    }
-    let button = |id: &'static str, text: &'static str, variant: ButtonVariant| {
-        Button::new(id, text)
-            .variant(variant)
-            .size(KumoSize::Sm)
-            .render(t)
-            .debug_selector(move || id.to_string())
-    };
-    let card = Card::new(t)
-        .flex()
-        .flex_col()
-        .gap(scale::SPACE_2)
-        .p(scale::SPACE_3)
-        .w(px(300.))
-        .shadow(crate::kumo::shadow_md())
-        .occlude()
-        .debug_selector(|| "log-ask".to_string())
-        .child(KumoText::new(label).tone(TextTone::Secondary).size(KumoSize::Xs).render(t))
-        .child(
-            div()
-                .text_size(scale::TEXT_SM)
-                .text_color(t.text_default)
-                .child(ask.title.clone()),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(scale::SPACE_2)
-                .child(
-                    button("log-ask-keep", "Keep  ⌘⇧K", ButtonVariant::Secondary).on_click(cx.listener(
-                        |a: &mut JadeApp, _e, _w, cx| {
-                            a.log_answer(Some(true));
-                            cx.notify();
-                        },
-                    )),
-                )
-                .child(
-                    button("log-ask-skip", "Skip  ⌘⇧J", ButtonVariant::Ghost).on_click(cx.listener(
-                        |a: &mut JadeApp, _e, _w, cx| {
-                            a.log_answer(Some(false));
-                            cx.notify();
-                        },
-                    )),
-                ),
-        );
-    div()
-        .absolute()
-        .top(px(52.))
-        .right(px(16.))
-        .child(card)
         .into_any_element()
 }
 
@@ -459,10 +446,9 @@ pub fn settings_menu(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp
         ))
         .child(hint(token_state))
         .child(divider())
-        .child(switch(LogSwitch::Enabled, prefs.enabled, "Record this project", "log-set-enabled"))
-        .child(switch(LogSwitch::UseModel, prefs.use_model, "Local model decides unclear cases", "log-set-model"))
-        .child(switch(LogSwitch::Sessions, prefs.claude_transcripts, "Read Claude Code sessions", "log-set-sessions"))
-        .child(switch(LogSwitch::Backfill, prefs.transcript_backfill, "Include sessions from before", "log-set-backfill"))
+        .child(switch(LogSwitch::Enabled, prefs.enabled, "Log for this project (⌘L)", "log-set-enabled"))
+        .child(switch(LogSwitch::UseModel, prefs.use_model, "Claude writes the draft", "log-set-model"))
+        .child(switch(LogSwitch::Sessions, prefs.claude_transcripts, "Draft reads Claude Code sessions", "log-set-sessions"))
         .child(divider())
         .child(hint(status));
     if let Some(detail) = detail {

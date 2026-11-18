@@ -190,3 +190,30 @@ mod tests {
         assert!(!is_ready(Path::new("/nonexistent/venv")));
     }
 }
+
+/// Find the first of `names` that is an executable in `first_dirs`, in a PATH
+/// dir, in an extra install dir, or in `~/.local/bin` (where `uv tool` and
+/// `pipx` put their programs). The order of `names` wins over the order of the
+/// dirs: an earlier name in a later dir beats a later name in an earlier dir.
+pub fn find_program(names: &[&str], first_dirs: &[PathBuf]) -> Option<(PathBuf, String)> {
+    let path_dirs = std::env::var("PATH").unwrap_or_default();
+    let home_bin = std::env::var("HOME")
+        .ok()
+        .map(|h| Path::new(&h).join(".local/bin"));
+    let dirs: Vec<PathBuf> = first_dirs
+        .iter()
+        .cloned()
+        .chain(path_dirs.split(':').filter(|d| !d.is_empty()).map(PathBuf::from))
+        .chain(EXTRA_BIN_DIRS.iter().map(PathBuf::from))
+        .chain(home_bin)
+        .collect();
+    for name in names {
+        for dir in &dirs {
+            let candidate = dir.join(name);
+            if is_executable(&candidate) {
+                return Some((candidate, name.to_string()));
+            }
+        }
+    }
+    None
+}

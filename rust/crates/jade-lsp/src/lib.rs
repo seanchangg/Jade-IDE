@@ -45,7 +45,8 @@ pub mod framing;
 mod uri;
 
 pub use client::{
-    DidChange, LspClient, LspError, LspEvent, LspHandle, Result, Utf16RangeEdit, REQUEST_TIMEOUT,
+    DidChange, LspClient, LspError, LspEvent, LspHandle, Result, ServerSpec, Utf16RangeEdit,
+    REQUEST_TIMEOUT,
 };
 
 /// The file-path → clangd `languageId` mapping (`.h/.hpp/.hxx → cpp`, `.c → c`,

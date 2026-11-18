@@ -38,7 +38,7 @@ jade-term = { path = "../jade-term" }
 notify = "8"
 # `signal` is additive to the workspace features: ⌃C / SIGTERM must kill the
 # managed llama-server before we exit (see `spawn_signal_cleanup`).
-tokio = { workspace = true, features = ["signal"] }
+tokio = { workspace = true, features = ["signal", "process"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Read-only syntax highlighting (editor-core Step 1): the plain tree-sitter

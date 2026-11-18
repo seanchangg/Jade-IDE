@@ -51,6 +51,14 @@ pub fn checkpoint(root: &Path) -> Option<String> {
     (!head.is_empty()).then(|| head.to_string())
 }
 
+/// The commit that `HEAD` names. The base of the first diff of a project:
+/// with it, the first entry shows the work that is not committed yet.
+pub fn head(root: &Path) -> Option<String> {
+    let head = git(root, &["rev-parse", "HEAD"])?;
+    let head = head.trim();
+    (!head.is_empty()).then(|| head.to_string())
+}
+
 /// Keep `sha` alive as `refs/jade/checkpoints/<name>`.
 pub fn pin(root: &Path, name: &str, sha: &str) -> bool {
     let reference = format!("refs/jade/checkpoints/{name}");
