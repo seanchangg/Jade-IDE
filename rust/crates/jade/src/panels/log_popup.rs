@@ -449,6 +449,7 @@ pub fn settings_menu(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp
         .child(switch(LogSwitch::Enabled, prefs.enabled, "Log for this project (⌘L)", "log-set-enabled"))
         .child(switch(LogSwitch::UseModel, prefs.use_model, "Claude writes the draft", "log-set-model"))
         .child(switch(LogSwitch::Sessions, prefs.claude_transcripts, "Draft reads Claude Code sessions", "log-set-sessions"))
+        .child(switch(LogSwitch::Dictation, prefs.dictation, "Dictation starts with the field", "log-set-dictation"))
         .child(divider())
         .child(hint(status));
     if let Some(detail) = detail {

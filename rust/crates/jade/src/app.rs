@@ -9569,6 +9569,21 @@ impl Render for JadeApp {
             if !focus.is_focused(window) {
                 focus.focus(window, cx);
             }
+            // Dictation goes to the input handler of the field, and that
+            // handler is there only after this frame.
+            if std::mem::take(&mut self.log.dictate) {
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(150))
+                        .await;
+                    let _ = this.update(cx, |app, _| {
+                        if app.log.note.is_some() {
+                            project_log::start_dictation();
+                        }
+                    });
+                })
+                .detach();
+            }
             root = root.child(crate::panels::log_popup::overlay(self, focus, cx));
         }
         // Project log settings menu: focused, because its two fields are

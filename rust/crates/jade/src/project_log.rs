@@ -122,6 +122,7 @@ pub enum LogSwitch {
     Enabled,
     UseModel,
     Sessions,
+    Dictation,
 }
 
 /// The settings menu for the open project (`Some` on [`LogState`] == open).
@@ -155,6 +156,8 @@ pub struct LogState {
     field_job: u64,
     /// Enter came before the draft: send as soon as there is something.
     pub send_when_ready: bool,
+    /// The field opened and Dictation must start when the field has the focus.
+    pub dictate: bool,
     saves: Vec<Save>,
     next_job: u64,
     /// The settings menu (`Some` == open).
@@ -184,6 +187,7 @@ impl LogState {
             context: None,
             field_job: 0,
             send_when_ready: false,
+            dictate: false,
             saves: Vec::new(),
             next_job: 0,
             settings: None,
@@ -618,11 +622,12 @@ impl JadeApp {
             LogSwitch::Enabled => p.enabled = !p.enabled,
             LogSwitch::UseModel => p.use_model = !p.use_model,
             LogSwitch::Sessions => p.claude_transcripts = !p.claude_transcripts,
+            LogSwitch::Dictation => p.dictation = !p.dictation,
         }
         p.save_for_workspace(&self.workspace_root);
         // The outbox and the session reader follow these: open again. The
         // model switch needs nothing; it is read at each entry.
-        if switch != LogSwitch::UseModel {
+        if !matches!(switch, LogSwitch::UseModel | LogSwitch::Dictation) {
             let root = self.workspace_root.clone();
             self.log.open(&root, self.workspace_opened);
             self.log_sync();
@@ -642,6 +647,8 @@ impl JadeApp {
         }
         self.log.note = Some(NoteState::default());
         self.log.send_when_ready = false;
+        // Not under test: a test has no system text input.
+        self.log.dictate = self.log.prefs.dictation && !self.log.inline;
         self.log.context = None;
         self.log.draft = DraftState::Collecting;
         let job = self.log.job();
@@ -678,6 +685,7 @@ impl JadeApp {
         self.log.note = None;
         self.log.context = None;
         self.log.send_when_ready = false;
+        self.log.dictate = false;
         self.log.draft = DraftState::Off;
         // A result for the old field must not land in the next one.
         self.log.field_job = self.log.job();
@@ -935,6 +943,21 @@ impl JadeApp {
     /// Where the IME puts its candidate window: under the field.
     pub(crate) fn note_bounds(&self, element_bounds: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
         Some(element_bounds)
+    }
+}
+
+/// Start macOS Dictation for the text input that has the focus. This is the
+/// action of the "Start Dictation" item that AppKit puts in the Edit menu.
+/// It has no effect when Dictation is off in System Settings.
+///
+/// Call it on the main thread.
+pub fn start_dictation() {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, sel};
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let nil: *mut AnyObject = std::ptr::null_mut();
+        let _: bool = msg_send![app, sendAction: sel!(startDictation:), to: nil, from: nil];
     }
 }
 

@@ -8,6 +8,7 @@ goes to Notion only after you press ⌘L and Enter.
 ## An entry
 
 1. Press ⌘L from the editor or the terminal. The toolbar has a button for the same function.
+   macOS Dictation starts at the same time, if Dictation is on in System Settings.
 2. Jade collects the context, and Claude writes a draft from it. The field shows the draft in some seconds.
 3. Do one of these:
    - Press Enter to send the draft as it is.
@@ -127,6 +128,7 @@ The menu behind the book icon writes the settings of the open directory to `<wor
 | `notionUrl` | `""` | The database, or the page that gets a database |
 | `useModel` | `true` | Claude writes the draft and the final entry |
 | `claudeTranscripts` | `true` | The draft reads the Claude Code sessions |
+| `dictation` | `true` | macOS Dictation starts when the entry field opens |
 | `journal` | `false` | For a page URL: add the entries to the page as text, with no database |
 
 ### Settings for one project

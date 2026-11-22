@@ -34,6 +34,8 @@ pub struct LogPrefs {
     /// running journal. Off: the page gets a database below it, one row per
     /// entry, which can be sorted and filtered. No effect on a database URL.
     pub journal: bool,
+    /// Start macOS Dictation when the entry field opens.
+    pub dictation: bool,
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -46,6 +48,7 @@ impl Default for LogPrefs {
             use_model: true,
             claude_transcripts: true,
             journal: false,
+            dictation: true,
             path: None,
         }
     }
