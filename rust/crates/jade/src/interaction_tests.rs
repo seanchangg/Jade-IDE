@@ -3157,6 +3157,92 @@ async fn ask_sends_the_question_with_the_selection(cx: &mut TestAppContext) {
     });
 }
 
+/// ⌘K on a card with an answer opens the follow-up field in that card. The
+/// follow-up request holds the conversation, and the card shows it.
+#[gpui::test]
+async fn ask_follow_up_continues_the_conversation(cx: &mut TestAppContext) {
+    use crate::app::AppEvent;
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir);
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file);
+        stub_chat_credential(app);
+        select_bytes(app, 17..31);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    cx.simulate_input("can alpha be const?");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    // While the answer is on its way, ⌘K is a new question, not a follow-up.
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, cx| {
+        assert!(app.ask.as_ref().is_some_and(|a| !a.follow_up));
+        app.close_ask();
+        let generation = app.explain.as_ref().unwrap().generation;
+        app.apply_app_event(AppEvent::Explain {
+            generation,
+            delta: jade_ai::ChatDelta::Text("Yes.".into()),
+        });
+        app.apply_app_event(AppEvent::Explain {
+            generation,
+            delta: jade_ai::ChatDelta::Done {
+                stop_reason: jade_ai::StopReason::EndTurn,
+            },
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ask-follow-up").is_some(), "the field is in the card");
+    assert!(cx.debug_bounds("ask-popup").is_none(), "no second card");
+    cx.simulate_input("and beta?");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let ask = app.ask.as_ref().expect("the field is open");
+        assert!(ask.follow_up);
+        assert_eq!(ask.field.text, "and beta?");
+        assert_eq!(ask.sel_range, 17..31);
+    });
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ask-follow-up").is_none());
+    app.update_in(cx, |app, _w, cx| {
+        assert!(app.ask.is_none());
+        let c = app.explain.as_ref().unwrap();
+        assert_eq!(c.question.as_deref(), Some("and beta?"));
+        assert_eq!(c.history.len(), 1);
+        assert_eq!(c.history[0].question, "can alpha be const?");
+        assert_eq!(c.history[0].answer, "Yes.");
+        assert!(c.in_flight());
+
+        // A different selection starts a new conversation.
+        let generation = c.generation;
+        app.apply_app_event(AppEvent::Explain {
+            generation,
+            delta: jade_ai::ChatDelta::Text("Also yes.".into()),
+        });
+        app.apply_app_event(AppEvent::Explain {
+            generation,
+            delta: jade_ai::ChatDelta::Done {
+                stop_reason: jade_ai::StopReason::EndTurn,
+            },
+        });
+        select_bytes(app, 36..49);
+        app.ask_trigger(cx);
+        assert!(app.ask.as_ref().is_some_and(|a| !a.follow_up));
+    });
+}
+
 /// Esc closes the prompt with no request, Enter with no question does
 /// nothing, and the keyboard goes back to the editor.
 #[gpui::test]

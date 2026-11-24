@@ -1134,7 +1134,7 @@ mod tests {
             symbols: &[],
             skeleton: "",
         };
-        let req = ask_agent::request(&sel, "Which files in src/panels use this struct?", &root);
+        let req = ask_agent::request(&sel, "Which files in src/panels use this struct?", &[], &root);
         let events = std::sync::Mutex::new(Vec::new());
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(ask_agent::run(
@@ -1161,5 +1161,61 @@ mod tests {
         assert!(!steps.is_empty(), "the answer needs a search");
         assert!(answer.contains("log_popup.rs"), "{answer}");
         assert!(matches!(events.last(), Some(AgentEvent::Delta(ChatDelta::Done { .. }))));
+    }
+
+    /// A probe for the quality of an answer: a real file, real rows, a real
+    /// question. It prints the request and the answer.
+    /// `JADE_ASK_FILE=src/explain.rs JADE_ASK_ROWS=10-20 JADE_ASK_Q="why?" \
+    ///  cargo test -p jade real_ask_probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_ask_probe() {
+        use crate::ask_agent::{self, AgentEvent};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let path = root.join(std::env::var("JADE_ASK_FILE").expect("JADE_ASK_FILE"));
+        let rows = std::env::var("JADE_ASK_ROWS").expect("JADE_ASK_ROWS");
+        let (a, b) = rows.split_once('-').expect("rows as first-last, 1-based");
+        let (start_row, end_row) = (a.parse::<usize>().unwrap() - 1, b.parse::<usize>().unwrap() - 1);
+        let question = std::env::var("JADE_ASK_Q").expect("JADE_ASK_Q");
+        let source = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<String> = source.lines().map(str::to_string).collect();
+        let text = lines[start_row..=end_row].join("\n");
+        let line = |i: usize| lines.get(i).cloned();
+        let sel = crate::explain::Selected {
+            path: &path,
+            language: crate::explain::language_name(&path),
+            start_row,
+            end_row,
+            text: &text,
+            line: &line,
+            symbols: &[],
+            skeleton: "",
+        };
+        let req = ask_agent::request(&sel, &question, &[], &root);
+        if std::env::var_os("JADE_ASK_SHOW").is_some() {
+            println!("{}\n=====", req.user);
+        }
+        let events = std::sync::Mutex::new(Vec::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(ask_agent::run(
+            claude_command().expect("claude is installed"),
+            "sonnet",
+            root.clone(),
+            req,
+            |ev| events.lock().unwrap().push(ev),
+        ));
+        let mut answer = String::new();
+        for ev in events.into_inner().unwrap() {
+            match ev {
+                AgentEvent::Step(s) => {
+                    println!("[step] {s}  (dropped text: {answer:?})");
+                    answer.clear();
+                }
+                AgentEvent::Delta(ChatDelta::Text(t)) => answer.push_str(&t),
+                AgentEvent::Delta(ChatDelta::Failed(e)) => println!("[failed] {e:?}"),
+                _ => {}
+            }
+        }
+        println!("{answer}");
     }
 }

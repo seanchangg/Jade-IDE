@@ -680,10 +680,27 @@ The question is under \"--- question ---\". It is about the lines under \
 \"--- selection ---\". Everything else in the message exists to help you read \
 those lines: the declarations tell you what the names mean, the file outline \
 tells you where the fragment sits, and the surrounding lines give you the \
-immediate neighbourhood.
+immediate neighbourhood. When the developer asked earlier questions, they and \
+your answers are under \"--- conversation ---\", and the question can refer \
+to them.
 
-Answer the question, and only the question. Give the answer in the first \
-sentence. Then give the evidence from the code that supports it. Do not \
+Before you answer, find what the developer believes about the selected lines. \
+A question frequently holds an assumption, and the assumption is frequently \
+the real problem: the developer read an expression incorrectly, or expects \
+the code to do a different thing. Compare the assumption with what the \
+selected lines do.
+
+Start with the direct answer to what the developer wants to know. If the \
+assumption is wrong, say so first, and show the exact expression from the \
+selection that the developer read incorrectly, with what it evaluates to. Do \
+not answer a yes-or-no question literally when its assumption is wrong: \
+correct the assumption, then answer. If the developer is right, say that the \
+developer is right.
+
+Keep the answer on the selected lines. Use other lines, other files, and the \
+web only as evidence for the answer. Do not explain lines that the question \
+is not about. Do not add advice that the developer did not ask for. \
+Do not \
 explain the fragment as a whole unless the question asks for that. If the \
 message does not hold the answer, write that you cannot tell it from this \
 fragment, and name what you would need to see. Never invent a fact about code \
@@ -705,7 +722,7 @@ Write in ASD-STE100 Simplified Technical English:
 - Do not use slang, jargon, idioms, or humor.
 - Limit a paragraph to six sentences.
 
-Length: as short as a complete answer permits, and a maximum of 150 words of \
+Length: two to five sentences, and never more than 150 words of \
 prose.
 
 Formatting: put identifiers, types, and expressions in backticks. You may use \
@@ -713,16 +730,48 @@ Formatting: put identifiers, types, and expressions in backticks. You may use \
 one fenced code block, and keep it to the lines that change. Use a list only \
 for separate steps. Do not use headings or tables.";
 
+/// One earlier question of an Ask conversation, with its answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Turn {
+    pub question: String,
+    pub answer: String,
+}
+
+/// The most turns of a conversation that go into a follow-up request, and
+/// the most characters of each answer. The newest turns stay.
+pub const MAX_HISTORY_TURNS: usize = 6;
+pub const MAX_HISTORY_ANSWER_CHARS: usize = 1_500;
+
+/// Append the earlier turns of the conversation, then the question.
+///
+/// A follow-up is a new request with no memory, so the earlier questions and
+/// answers go in as text. The tool results of the earlier turns do not: the
+/// answers hold the facts, and the agent can look again.
+pub fn push_question(user: &mut String, question: &str, history: &[Turn]) {
+    if !history.is_empty() {
+        user.push_str("\n--- conversation ---\n");
+        let from = history.len().saturating_sub(MAX_HISTORY_TURNS);
+        for turn in &history[from..] {
+            user.push_str(&format!(
+                "question: {}\nanswer: {}\n\n",
+                elide_middle(turn.question.trim(), MAX_QUESTION_CHARS),
+                elide_middle(turn.answer.trim(), MAX_HISTORY_ANSWER_CHARS),
+            ));
+        }
+    }
+    user.push_str("\n--- question ---\n");
+    user.push_str(&elide_middle(question.trim(), MAX_QUESTION_CHARS));
+    user.push('\n');
+}
+
 /// Build the Ask request: the Explain context, then the question.
 ///
 /// The question goes LAST so that everything before it is byte-identical to
 /// an Explain message for the same selection, and because a small model
 /// answers best what it read most recently.
-pub fn ask_request(sel: &Selected<'_>, question: &str) -> ChatRequest {
+pub fn ask_request(sel: &Selected<'_>, question: &str, history: &[Turn]) -> ChatRequest {
     let mut user = build_user_message(sel);
-    user.push_str("\n--- question ---\n");
-    user.push_str(&elide_middle(question.trim(), MAX_QUESTION_CHARS));
-    user.push('\n');
+    push_question(&mut user, question, history);
     ChatRequest {
         system: ASK_SYSTEM.to_string(),
         user,
@@ -752,6 +801,9 @@ pub struct AskPrompt {
     /// Dictation and an IME write into it through the same input path. The
     /// kind of the note is not used here.
     pub field: crate::note_popup::NoteState,
+    /// The question continues the conversation of the open answer card. The
+    /// field is then in that card, not in a card of its own.
+    pub follow_up: bool,
 }
 
 impl AskPrompt {
@@ -763,6 +815,11 @@ impl AskPrompt {
 }
 
 // ── Explain: the card ────────────────────────────────────────────────────────
+
+/// Text before a tool call that is shorter than this is a note of the model
+/// about its next step, not a part of the answer. See
+/// [`ExplainCard::note_step`].
+pub const STEP_NOTE_MAX_CHARS: usize = 200;
 
 /// Where an Explain request has got to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -808,6 +865,10 @@ pub struct ExplainCard {
     /// The tool calls of the Ask agent, in order, as short labels. Empty for
     /// a request with no tools.
     pub steps: Vec<String>,
+    /// The earlier turns of an Ask conversation, oldest first. The card
+    /// shows them above the current question, and a follow-up request holds
+    /// them.
+    pub history: Vec<Turn>,
 }
 
 impl ExplainCard {
@@ -827,6 +888,7 @@ impl ExplainCard {
             first_text_ms: None,
             question: None,
             steps: Vec::new(),
+            history: Vec::new(),
         }
     }
 
@@ -837,10 +899,27 @@ impl ExplainCard {
         self
     }
 
-    /// Make this the card of an Ask request.
-    pub fn with_question(mut self, question: Option<String>) -> Self {
+    /// Make this the card of an Ask request, after the `history` of the
+    /// conversation.
+    pub fn with_question(mut self, question: Option<String>, history: Vec<Turn>) -> Self {
         self.question = question;
+        self.history = history;
         self
+    }
+
+    /// The conversation with the current turn in it: what a follow-up
+    /// request holds. `None` when there is no answer to follow up on.
+    pub fn conversation(&self) -> Option<Vec<Turn>> {
+        let question = self.question.clone()?;
+        if self.phase != ExplainPhase::Done || self.prose.trim().is_empty() {
+            return None;
+        }
+        let mut turns = self.history.clone();
+        turns.push(Turn {
+            question,
+            answer: self.prose.clone(),
+        });
+        Some(turns)
     }
 
     /// Milliseconds of prose animation elapsed, given the current clock.
@@ -899,16 +978,21 @@ impl ExplainCard {
 
     /// The Ask agent started a tool call.
     ///
-    /// Text that came before a tool call was not the answer: the model said
-    /// what it would look for. The card drops it and shows the step, so the
-    /// prose that stays is the answer alone.
+    /// A short text before a tool call is not the answer: the model said
+    /// what it would look for. The card drops it and shows the step. A long
+    /// text is a part of the answer that the model wrote early, so it stays:
+    /// to drop it would leave only the end of the answer on the card.
     pub fn note_step(&mut self, label: String) {
         if !self.in_flight() {
             return;
         }
         self.steps.push(label);
-        self.prose.clear();
-        self.first_text_ms = None;
+        if self.prose.trim().len() < STEP_NOTE_MAX_CHARS {
+            self.prose.clear();
+            self.first_text_ms = None;
+        } else if !self.prose.ends_with("\n\n") {
+            self.prose.push_str("\n\n");
+        }
         self.phase = ExplainPhase::Thinking;
     }
 
@@ -1172,7 +1256,7 @@ mod tests {
     fn ask_request_puts_the_question_after_the_explain_context() {
         let f = lines_fn(SRC);
         let s = sel(&f, "x");
-        let r = ask_request(&s, "  Can `sum` overflow?\n");
+        let r = ask_request(&s, "  Can `sum` overflow?\n", &[]);
         assert_eq!(r.system, ASK_SYSTEM);
         assert!(r.json_schema.is_none());
         let context = build_user_message(&s);
@@ -1186,14 +1270,14 @@ mod tests {
     fn an_oversized_question_is_elided() {
         let f = lines_fn(SRC);
         let q = "q".repeat(MAX_QUESTION_CHARS * 3);
-        let r = ask_request(&sel(&f, "x"), &q);
+        let r = ask_request(&sel(&f, "x"), &q, &[]);
         assert!(r.user.contains("elided"));
         assert!(r.user.len() < MAX_QUESTION_CHARS * 2);
     }
 
     #[test]
     fn a_card_with_a_question_reports_an_answer() {
-        let mut c = card().with_question(Some("why?".into()));
+        let mut c = card().with_question(Some("why?".into()), Vec::new());
         c.apply(ChatDelta::Text("a".into()));
         assert_eq!(c.status().0, "Answering…");
         c.apply(ChatDelta::Done {
@@ -1205,7 +1289,7 @@ mod tests {
     /// Text before a tool call is not the answer: the step replaces it.
     #[test]
     fn a_step_of_the_agent_drops_the_text_before_it() {
-        let mut c = card().with_question(Some("who calls this?".into()));
+        let mut c = card().with_question(Some("who calls this?".into()), Vec::new());
         c.apply_at(ChatDelta::Text("I will search.".into()), 5);
         c.note_step("Search for \"total\"".into());
         assert_eq!(c.prose, "");
@@ -1221,6 +1305,69 @@ mod tests {
         c.note_step("Read a.cpp".into());
         assert_eq!(c.prose, "`main` calls it.");
         assert_eq!(c.steps, vec!["Search for \"total\"".to_string()]);
+    }
+
+    /// A long text before a tool call is a part of the answer: it stays.
+    #[test]
+    fn a_step_keeps_a_long_text_before_it() {
+        let mut c = card().with_question(Some("why?".into()), Vec::new());
+        let early = "The answer starts here. ".repeat(12);
+        c.apply_at(ChatDelta::Text(early.clone()), 5);
+        c.note_step("Read a.cpp".into());
+        c.apply_at(ChatDelta::Text("The file confirms it.".into()), 9);
+        assert_eq!(c.prose, format!("{early}\n\nThe file confirms it."));
+        assert_eq!(c.first_text_ms, Some(5));
+    }
+
+    /// A follow-up holds the earlier turns before the new question, and
+    /// only the newest turns when the conversation is long.
+    #[test]
+    fn a_follow_up_request_holds_the_conversation() {
+        let f = lines_fn(SRC);
+        let turn = |i: usize| Turn {
+            question: format!("q{i}?"),
+            answer: format!("a{i}."),
+        };
+        let r = ask_request(&sel(&f, "x"), "and now?", &[turn(1), turn(2)]);
+        assert!(
+            r.user.ends_with(
+                "\n--- conversation ---\nquestion: q1?\nanswer: a1.\n\nquestion: q2?\nanswer: a2.\n\n\n--- question ---\nand now?\n"
+            ),
+            "{}",
+            r.user
+        );
+
+        let long: Vec<Turn> = (0..MAX_HISTORY_TURNS + 3).map(turn).collect();
+        let r = ask_request(&sel(&f, "x"), "and now?", &long);
+        assert!(!r.user.contains("question: q2?"), "the oldest turns go");
+        assert!(r.user.contains("question: q3?"));
+    }
+
+    /// Only an answer that is complete can take a follow-up.
+    #[test]
+    fn a_conversation_needs_a_complete_answer() {
+        let earlier = vec![Turn {
+            question: "first?".into(),
+            answer: "One.".into(),
+        }];
+        let mut c = card().with_question(Some("second?".into()), earlier.clone());
+        assert_eq!(c.conversation(), None, "no answer yet");
+        c.apply(ChatDelta::Text("Two.".into()));
+        assert_eq!(c.conversation(), None, "the answer is not complete");
+        c.apply(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
+        let turns = c.conversation().expect("the answer is complete");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0], earlier[0]);
+        assert_eq!((turns[1].question.as_str(), turns[1].answer.as_str()), ("second?", "Two."));
+        // An explanation is not a conversation.
+        let mut plain = card();
+        plain.apply(ChatDelta::Text("It adds.".into()));
+        plain.apply(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
+        assert_eq!(plain.conversation(), None);
     }
 
     // ---- card reducer ---------------------------------------------------

@@ -41,6 +41,9 @@ const FLIP_GAP: f32 = 6.0;
 
 /// The height assumed before the card has been measured once.
 const MIN_H: f32 = 140.0;
+/// An elapsed time past the end of every prose animation: an earlier turn of
+/// a conversation is drawn settled.
+const SETTLED_MS: u64 = 1 << 40;
 
 /// Where to draw the card, given how tall it actually is.
 ///
@@ -112,6 +115,7 @@ pub fn body(
     card: &ExplainCard,
     t: &BeautifulTokens,
     now_ms: u64,
+    scroll: &gpui::ScrollHandle,
     cx: Option<&mut Context<JadeApp>>,
 ) -> impl IntoElement {
     let mut col = Card::pad(t)
@@ -121,18 +125,26 @@ pub fn body(
         .w_full()
         .min_h(px(0.))
         .gap(px(8.))
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .track_scroll(scroll);
 
-    // The question the answer is for (⌘K), so that the card reads alone.
+    // The conversation (⌘K): the earlier turns, then the question the
+    // current answer is for, so that the card reads alone.
+    let question_line = |q: &str| {
+        div()
+            .w_full()
+            .text_size(text::BODY)
+            .text_color(t.ink_3)
+            .line_height(px(18.))
+            .child(q.to_string())
+    };
+    for turn in &card.history {
+        col = col
+            .child(question_line(&turn.question))
+            .child(stream::streaming_body(t, &turn.answer, SETTLED_MS, true));
+    }
     if let Some(question) = &card.question {
-        col = col.child(
-            div()
-                .w_full()
-                .text_size(text::BODY)
-                .text_color(t.ink_3)
-                .line_height(px(18.))
-                .child(question.clone()),
-        );
+        col = col.child(question_line(question));
     }
 
     match &card.phase {
@@ -218,6 +230,22 @@ pub fn body(
                         cx.notify();
                     },
                 )),
+            );
+        }
+        // An answer can take a follow-up question: say how, and do it on a
+        // click.
+        if card.conversation().is_some() {
+            bar = bar.child(div().flex_1()).child(
+                div()
+                    .id("explain-follow-up")
+                    .text_size(text::SM)
+                    .text_color(t.ink_3)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|app: &mut JadeApp, _e, _w, cx| {
+                        app.ask_trigger(cx);
+                        cx.notify();
+                    }))
+                    .child("⌘K follow up"),
             );
         }
         if done {
@@ -407,9 +435,13 @@ pub fn render(
             ),
         );
     } else {
-        el = el.child(body(card, &t, now, Some(cx)));
+        el = el.child(body(card, &t, now, &app.explain_scroll, Some(cx)));
     }
 
+    // The field of a follow-up question (⌘K), under the conversation.
+    if let (Some(ask), Some(focus)) = (app.ask.as_ref().filter(|a| a.follow_up), &app.ask_focus) {
+        el = el.child(super::ask_popup::follow_up_field(app, ask, focus, cx));
+    }
     Some(el.into_any_element())
 }
 

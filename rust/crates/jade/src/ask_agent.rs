@@ -22,7 +22,7 @@ use std::time::Duration;
 use jade_ai::{ChatDelta, ChatError, ChatModel, ChatProviderId, ChatRequest, Effort, StopReason};
 use serde_json::Value;
 
-use crate::explain::{build_user_message, elide_middle, Selected, MAX_QUESTION_CHARS};
+use crate::explain::{build_user_message, push_question, Selected, Turn};
 
 /// The tools the agent gets. Each one only reads.
 pub const TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
@@ -38,7 +38,9 @@ small card in their editor. You operate in the root directory of their project.
 
 The question is under \"--- question ---\". It is about the lines under \
 \"--- selection ---\". The message also holds the declarations that the \
-selection uses, an outline of the file, and the lines near the selection.
+selection uses, an outline of the file, and the lines near the selection. \
+When the developer asked earlier questions, they and your answers are under \
+\"--- conversation ---\", and the question can refer to them.
 
 You have tools. Use them when the message does not hold the answer:
 - Use Grep and Glob to find callers, definitions, and related files in the project.
@@ -48,8 +50,23 @@ Make only the lookups that the question needs. If the message already holds \
 the answer, use no tools. Do not write text before a tool call or between \
 tool calls. Write only the final answer.
 
-Answer the question, and only the question. Give the answer in the first \
-sentence. Then give the evidence that supports it. Refer to code in other \
+Before you answer, find what the developer believes about the selected lines. \
+A question frequently holds an assumption, and the assumption is frequently \
+the real problem: the developer read an expression incorrectly, or expects \
+the code to do a different thing. Compare the assumption with what the \
+selected lines do.
+
+Start with the direct answer to what the developer wants to know. If the \
+assumption is wrong, say so first, and show the exact expression from the \
+selection that the developer read incorrectly, with what it evaluates to. Do \
+not answer a yes-or-no question literally when its assumption is wrong: \
+correct the assumption, then answer. If the developer is right, say that the \
+developer is right.
+
+Keep the answer on the selected lines. Use other lines, other files, and the \
+web only as evidence for the answer. Do not explain lines that the question \
+is not about. Do not add advice that the developer did not ask for. \
+Refer to code in other \
 files as `path:line`. Give the URL of a web page that you used. If you cannot \
 find the answer, write that, and name what you looked for. Never invent a \
 fact about code that you did not read.
@@ -70,7 +87,9 @@ Write in ASD-STE100 Simplified Technical English:
 - Do not use slang, jargon, idioms, or humor.
 - Limit a paragraph to six sentences.
 
-Length: as short as a complete answer permits, and a maximum of 250 words of \
+Length: two to five sentences for a question about the selected lines. Use \
+more only when the answer needs facts from other files or the web, and never \
+more than 200 words of \
 prose.
 
 Formatting: put identifiers, types, paths, and expressions in backticks. You \
@@ -84,14 +103,12 @@ headings or tables.";
 ///
 /// `root` is the directory the agent runs in. The path of the file is given
 /// relative to it, so that the model can read the whole file.
-pub fn request(sel: &Selected<'_>, question: &str, root: &Path) -> ChatRequest {
+pub fn request(sel: &Selected<'_>, question: &str, history: &[Turn], root: &Path) -> ChatRequest {
     let mut user = build_user_message(sel);
     let path = sel.path.strip_prefix(root).unwrap_or(sel.path);
     user.push_str("\n--- project ---\n");
     user.push_str(&format!("path of the file: {}\n", path.display()));
-    user.push_str("\n--- question ---\n");
-    user.push_str(&elide_middle(question.trim(), MAX_QUESTION_CHARS));
-    user.push('\n');
+    push_question(&mut user, question, history);
     ChatRequest {
         system: SYSTEM.to_string(),
         user,
@@ -442,7 +459,7 @@ mod tests {
             symbols: &[],
             skeleton: "",
         };
-        let r = request(&s, " who reads x? ", Path::new("/w/proj"));
+        let r = request(&s, " who reads x? ", &[], Path::new("/w/proj"));
         assert_eq!(r.system, SYSTEM);
         assert!(
             r.user.ends_with("\n--- project ---\npath of the file: src/a.cpp\n\n--- question ---\nwho reads x?\n"),

@@ -14,9 +14,10 @@
 //!
 //! Drawn in one ink: text tones and hairlines, no fills of color.
 
-use gpui::{div, prelude::*, px, Context, KeyDownEvent, MouseButton};
+use gpui::{div, prelude::*, px, Context, FocusHandle, KeyDownEvent, MouseButton};
 
 use crate::app::JadeApp;
+use crate::explain::AskPrompt;
 use crate::kumo::{scale, Size as KumoSize, Surface, Text as KumoText, TextTone};
 
 use super::explain_card::{clamp_card, park_offscreen_anchor, CARD_W};
@@ -35,7 +36,8 @@ pub fn render(
 ) -> Option<gpui::AnyElement> {
     let theme = app.theme.clone();
     let t = &theme.kumo;
-    let ask = app.ask.as_ref()?;
+    // A follow-up has its field in the answer card.
+    let ask = app.ask.as_ref().filter(|a| !a.follow_up)?;
     let focus = app.ask_focus.clone()?;
 
     // What the question is about: the file and the selected lines.
@@ -134,8 +136,44 @@ pub fn render(
         .child(field)
         .child(footer);
 
-    // A click on the editor closes the prompt. The click still goes to the
-    // editor, so the caret moves as it does with no prompt.
+    Some(panel.into_any_element())
+}
+
+/// The field of a follow-up question: the bottom row of the answer card
+/// ([`super::explain_card::render`]), so that the conversation stays in view.
+pub fn follow_up_field(
+    app: &JadeApp,
+    ask: &AskPrompt,
+    focus: &FocusHandle,
+    cx: &mut Context<JadeApp>,
+) -> gpui::Div {
+    let theme = app.theme.clone();
+    let t = &theme.kumo;
+    super::log_popup::text_field(&ask.field, "Ask a follow-up question.", focus, &theme, cx)
+        .flex_none()
+        .w_full()
+        .px(scale::SPACE_3)
+        .py(scale::SPACE_2_5)
+        .max_h(px(120.))
+        .overflow_hidden()
+        .border_t_1()
+        .border_color(t.hairline)
+        .debug_selector(|| "ask-follow-up".to_string())
+        .track_focus(focus)
+        .on_key_down(cx.listener(|a: &mut JadeApp, ev: &KeyDownEvent, _w, cx| {
+            let ks = &ev.keystroke;
+            if a.ask_key(&ks.key, ks.modifiers.shift, ks.modifiers.platform, cx) {
+                cx.stop_propagation();
+                cx.notify();
+            }
+        }))
+}
+
+/// A click on the editor closes the prompt. The click still goes to the
+/// editor, so the caret moves as it does with no prompt. Painted under the
+/// cards, which keep their own clicks.
+pub fn backdrop(app: &JadeApp, cx: &mut Context<JadeApp>) -> Option<gpui::AnyElement> {
+    app.ask.as_ref()?;
     let entity = cx.entity();
     Some(
         div()
@@ -149,7 +187,6 @@ pub fn render(
                     cx.notify();
                 });
             })
-            .child(panel)
             .into_any_element(),
     )
 }

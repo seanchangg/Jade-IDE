@@ -281,6 +281,14 @@ with no tools (`explain::ask_request`, `Lane::Explain`). The prompt field is
 the field of the project log (`log_popup::text_field`), so Dictation and an
 IME can write into it. Esc or ⌘K closes the prompt with no request.
 
+Follow-up: ⌘K on a card that has an answer, with the same selection or no
+selection, opens a field at the bottom of that card (`ask_follow_up`,
+`ask_popup::follow_up_field`). The card keeps the earlier turns
+(`ExplainCard::history`) and shows them above the new question. A follow-up
+is a new request with no memory: the earlier questions and answers go in as
+text under `--- conversation ---` (`explain::push_question`), the newest 6
+turns. ⌘K on a different selection starts a new conversation.
+
 ### 4.15 Visualize (⌘⇧M) `[IDENTITY — Rust-era feature, no Electron ancestor]`
 Select code, press ⌘⇧M: the model writes a Manim Community scene as one
 schema-validated JSON response (`suitable`, `reason`, `title`, `script`,

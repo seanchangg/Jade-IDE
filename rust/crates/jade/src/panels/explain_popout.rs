@@ -37,7 +37,7 @@ impl Render for ExplainPopout {
             .filter(|c| c.generation == self.generation);
 
         let body = match card {
-            Some(c) => super::explain_card::body(c, &t, app.now_ms(), None).into_any_element(),
+            Some(c) => super::explain_card::body(c, &t, app.now_ms(), &app.explain_scroll, None).into_any_element(),
             None => div()
                 .flex()
                 .flex_col()

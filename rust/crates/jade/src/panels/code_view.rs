@@ -605,6 +605,10 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
     if let Some(popup) = signature_popup(app, flow_visible_now, scroll_top) {
         container = container.child(popup);
     }
+    // Under the cards: a click on the editor closes an open Ask prompt (⌘K).
+    if let Some(backdrop) = super::ask_popup::backdrop(app, cx) {
+        container = container.child(backdrop);
+    }
     // The Explain card (§4.14) paints above the other popups: it is the one
     // the user summoned deliberately, so it wins any overlap.
     if let Some(card) = super::explain_card::render(app, flow_visible_now, scroll_top, cx) {

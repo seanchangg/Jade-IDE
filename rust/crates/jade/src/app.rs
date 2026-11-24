@@ -874,6 +874,9 @@ pub struct JadeApp {
     /// `apply_app_event` is `Context`-free, so the follow-up runs from
     /// [`JadeApp::after_events`] once per drained batch.
     explain_resume_pending: bool,
+    /// Scroll position of the card body. A follow-up answer arrives under
+    /// the earlier turns, so the body follows its end.
+    pub explain_scroll: gpui::ScrollHandle,
     /// The open Ask prompt (⌘K), if any. Its answer goes to `explain`.
     pub ask: Option<AskPrompt>,
     /// The focus handle that owns the keyboard while the Ask prompt is open.
@@ -1433,6 +1436,7 @@ impl JadeApp {
             explain_popout: None,
             explain_card_h: Arc::new(AtomicU32::new(0)),
             explain_resume_pending: false,
+            explain_scroll: gpui::ScrollHandle::new(),
             ask: None,
             ask_focus: None,
             ask_task: None,
@@ -7695,18 +7699,19 @@ impl JadeApp {
             return;
         }
 
-        self.start_explain(path, text, range, start_row, end_row, None, cx);
+        self.start_explain(path, text, range, start_row, end_row, None, Vec::new(), cx);
     }
 
     /// Re-issue the current card's request, keeping its anchor.
     pub fn explain_retry(&mut self, cx: &mut Context<Self>) {
         let Some(c) = &self.explain else { return };
-        let (path, start_row, end_row, range, question) = (
+        let (path, start_row, end_row, range, question, history) = (
             c.path.clone(),
             c.start_row,
             c.end_row,
             c.sel_range.clone(),
             c.question.clone(),
+            c.history.clone(),
         );
         // Re-read the buffer rather than caching the text: the fragment may
         // have been edited since, and explaining the old bytes would be a lie.
@@ -7717,7 +7722,7 @@ impl JadeApp {
             return;
         };
         let text = tab.buffer.text_range(range.clone());
-        self.start_explain(path, text, range, start_row, end_row, question, cx);
+        self.start_explain(path, text, range, start_row, end_row, question, history, cx);
     }
 
     /// The open tab holding `path`, wherever it is in the strip. The Explain
@@ -7910,6 +7915,7 @@ impl JadeApp {
         start_row: usize,
         end_row: usize,
         question: Option<String>,
+        history: Vec<crate::explain::Turn>,
         cx: &mut Context<Self>,
     ) {
         // A new request supersedes the old one, whichever of the two paths
@@ -7969,7 +7975,7 @@ impl JadeApp {
             };
             ExplainCard::new(generation, &sel, range)
                 .started_at(self.now_ms())
-                .with_question(question.clone())
+                .with_question(question.clone(), history.clone())
         };
 
         // Nothing can serve yet: park the card with the reason rather than
@@ -8003,8 +8009,8 @@ impl JadeApp {
                 skeleton: &skeleton,
             };
             let req = match (&question, &agent_root) {
-                (Some(q), Some(root)) => crate::ask_agent::request(&sel, q, root),
-                (Some(q), None) => crate::explain::ask_request(&sel, q),
+                (Some(q), Some(root)) => crate::ask_agent::request(&sel, q, &history, root),
+                (Some(q), None) => crate::explain::ask_request(&sel, q, &history),
                 (None, _) => crate::explain::explain_request(&sel),
             };
             let _ = app_tx.send(AppEvent::ExplainReady { generation, req });
@@ -8134,6 +8140,10 @@ impl JadeApp {
         let terminal = matches!(delta, ChatDelta::Done { .. } | ChatDelta::Failed(_));
         let now = self.epoch.elapsed().as_millis() as u64;
         card.apply_at(delta, now);
+        // A follow-up answer arrives under the earlier turns: stay at its end.
+        if !card.history.is_empty() {
+            self.explain_scroll.scroll_to_bottom();
+        }
         if terminal {
             self.chat.finished(Lane::Explain, generation);
         }
@@ -8141,6 +8151,10 @@ impl JadeApp {
 
     /// Close the card and cancel everything it owns.
     pub fn close_explain(&mut self, cx: &mut Context<Self>) {
+        // A follow-up field is a part of the card: it goes with it.
+        if self.ask.as_ref().is_some_and(|a| a.follow_up) {
+            self.close_ask();
+        }
         // Bump first: any delta already queued on the pump is now stale.
         self.explain_gen += 1;
         self.chat.cancel(Lane::Explain);
@@ -8804,6 +8818,9 @@ impl JadeApp {
         if self.log.note.is_some() || self.log.settings.is_some() || self.quick_open.is_some() {
             return;
         }
+        if self.ask_follow_up(cx) {
+            return;
+        }
         let Some((text, sel_range, start_row, end_row)) = self.selection_context() else {
             self.push_toast(ToastKind::Error, "Select some code to ask about.");
             return;
@@ -8829,7 +8846,55 @@ impl JadeApp {
             start_row,
             end_row,
             field: Default::default(),
+            follow_up: false,
         });
+    }
+
+    /// Open the follow-up field in the answer card, when ⌘K means a
+    /// follow-up: the card has an answer, it is on screen, and the selection
+    /// is the one the card is about (or there is no selection). A different
+    /// selection starts a new conversation.
+    ///
+    /// Returns true when ⌘K is used, with or without a field.
+    pub fn ask_follow_up(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.explain_visible() {
+            return false;
+        }
+        let Some(c) = self.explain.as_ref().filter(|c| c.conversation().is_some()) else {
+            return false;
+        };
+        let same_selection = self
+            .selection_context()
+            .is_none_or(|(_, range, _, _)| range == c.sel_range);
+        if !same_selection {
+            return false;
+        }
+        let (path, sel_range, start_row, end_row) =
+            (c.path.clone(), c.sel_range.clone(), c.start_row, c.end_row);
+        // The code of the card, as it is now. An edit can make the range
+        // of the card wrong; then the user must select the code again.
+        let text = self
+            .tab_by_path(&path)
+            .filter(|t| sel_range.end <= t.buffer.len_bytes())
+            .map(|t| t.buffer.text_range(sel_range.clone()));
+        let Some(text) = text else {
+            self.push_toast(ToastKind::Error, "The code changed. Select it again to ask about it.");
+            return true;
+        };
+        self.dismiss_popups();
+        self.ask_focus.get_or_insert_with(|| cx.focus_handle());
+        self.ask = Some(AskPrompt {
+            path,
+            text,
+            sel_range,
+            start_row,
+            end_row,
+            field: Default::default(),
+            follow_up: true,
+        });
+        // The field is under the newest answer.
+        self.explain_scroll.scroll_to_bottom();
+        true
     }
 
     /// Close the Ask prompt without a request.
@@ -8883,6 +8948,13 @@ impl JadeApp {
         };
         let Some(ask) = self.ask.take() else { return };
         self.close_ask();
+        // A follow-up holds the conversation of the card it is in.
+        let history = ask
+            .follow_up
+            .then(|| self.explain.as_ref().and_then(|c| c.conversation()))
+            .flatten()
+            .unwrap_or_default();
+        let follows = !history.is_empty();
         self.start_explain(
             ask.path,
             ask.text,
@@ -8890,8 +8962,12 @@ impl JadeApp {
             ask.start_row,
             ask.end_row,
             Some(question),
+            history,
             cx,
         );
+        if follows {
+            self.explain_scroll.scroll_to_bottom();
+        }
     }
 
     /// The text field that owns the system text input, when one is open: the
