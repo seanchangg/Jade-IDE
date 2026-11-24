@@ -615,6 +615,10 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
     if let Some(card) = super::visualize_card::render(app, flow_visible_now, scroll_top, cx) {
         container = container.child(card);
     }
+    // The Ask prompt (⌘K) paints over everything: it owns the keyboard.
+    if let Some(card) = super::ask_popup::render(app, flow_visible_now, scroll_top, cx) {
+        container = container.child(card);
+    }
     container.into_any_element()
 }
 

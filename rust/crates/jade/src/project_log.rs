@@ -896,7 +896,8 @@ impl JadeApp {
 
     // ── The entry field as an `EntityInputHandler` ───────────────────────────
     //
-    // The app's impl hands every call here while the note is open. This is
+    // The app's impl hands every call here while the note is open, and while
+    // the Ask prompt is open (`JadeApp::input_field` selects the field). This is
     // the path that Dictation and an IME write through.
 
     pub(crate) fn note_text_for_range(
@@ -904,14 +905,14 @@ impl JadeApp {
         range_utf16: std::ops::Range<usize>,
         adjusted: &mut Option<std::ops::Range<usize>>,
     ) -> Option<String> {
-        let note = self.log.note.as_ref()?;
+        let note = self.input_field()?;
         let range = note.range_from_utf16(&range_utf16);
         *adjusted = Some(note.range_to_utf16(&range));
         note.text.get(range).map(str::to_string)
     }
 
     pub(crate) fn note_selected_range(&self) -> Option<UTF16Selection> {
-        let note = self.log.note.as_ref()?;
+        let note = self.input_field()?;
         let at = note.byte_to_utf16(note.cursor);
         Some(UTF16Selection {
             range: at..at,
@@ -920,18 +921,18 @@ impl JadeApp {
     }
 
     pub(crate) fn note_marked_range(&self) -> Option<std::ops::Range<usize>> {
-        let note = self.log.note.as_ref()?;
+        let note = self.input_field()?;
         note.marked.as_ref().map(|m| note.range_to_utf16(m))
     }
 
     pub(crate) fn note_unmark(&mut self) {
-        if let Some(note) = &mut self.log.note {
+        if let Some(note) = self.input_field_mut() {
             note.marked = None;
         }
     }
 
     pub(crate) fn note_replace(&mut self, range_utf16: Option<std::ops::Range<usize>>, text: &str, mark: bool) {
-        let Some(note) = &mut self.log.note else { return };
+        let Some(note) = self.input_field_mut() else { return };
         let range = range_utf16.map(|r| note.range_from_utf16(&r));
         if mark {
             note.replace_and_mark(range, text);
@@ -1002,6 +1003,21 @@ fn find_claude() -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join("claude")).find(|p| p.is_file())
 }
 
+/// The `claude` program as a command, or `None` when it is not installed.
+/// Ask (⌘K) runs it too (`crate::ask_agent`).
+pub(super) fn claude_command() -> Option<tokio::process::Command> {
+    let bin = claude_binary()?;
+    // The program can be a Node script: `node` is in the same directory.
+    let mut path = bin.parent()?.to_string_lossy().into_owned();
+    if let Ok(rest) = std::env::var("PATH") {
+        path.push(':');
+        path.push_str(&rest);
+    }
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.env("PATH", path);
+    Some(cmd)
+}
+
 /// One request to Claude in headless mode: the whole reply, or `None` when
 /// the program is not there, fails, or takes longer than [`MODEL_TIMEOUT`].
 ///
@@ -1011,19 +1027,11 @@ fn find_claude() -> Option<PathBuf> {
 async fn ask_claude(system: &str, user: &str) -> Option<String> {
     use tokio::io::AsyncWriteExt;
 
-    let bin = claude_binary()?;
-    // The program can be a Node script: `node` is in the same directory.
-    let mut path = bin.parent()?.to_string_lossy().into_owned();
-    if let Ok(rest) = std::env::var("PATH") {
-        path.push(':');
-        path.push_str(&rest);
-    }
-    let mut child = tokio::process::Command::new(bin)
+    let mut child = claude_command()?
         .args(["-p", "--model", CLAUDE_MODEL, "--output-format", "text"])
         .args(["--no-session-persistence", "--strict-mcp-config", "--tools", ""])
         .args(["--system-prompt", system])
         .current_dir(std::env::temp_dir())
-        .env("PATH", path)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1103,5 +1111,55 @@ mod tests {
         let parsed = draft::parse(&reply).unwrap_or_else(|| panic!("not a draft: {reply}"));
         assert!(parsed.useful, "{reply}");
         println!("{reply}");
+    }
+
+    /// The real Ask agent (`crate::ask_agent`): it must find a fact that is
+    /// in another file of this crate, and report the search as a step.
+    /// Needs Claude Code and its login, so it does not run by default:
+    /// `cargo test -p jade real_ask_agent -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_ask_agent_searches_the_project() {
+        use crate::ask_agent::{self, AgentEvent};
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let path = root.join("src/note_popup.rs");
+        let none = |_: usize| None;
+        let sel = crate::explain::Selected {
+            path: &path,
+            language: "rust",
+            start_row: 14,
+            end_row: 14,
+            text: "pub struct NoteState {",
+            line: &none,
+            symbols: &[],
+            skeleton: "",
+        };
+        let req = ask_agent::request(&sel, "Which files in src/panels use this struct?", &root);
+        let events = std::sync::Mutex::new(Vec::new());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(ask_agent::run(
+            claude_command().expect("claude is installed"),
+            "sonnet",
+            root.clone(),
+            req,
+            |ev| events.lock().unwrap().push(ev),
+        ));
+        let events = events.into_inner().unwrap();
+        let mut answer = String::new();
+        let mut steps = Vec::new();
+        for ev in &events {
+            match ev {
+                AgentEvent::Step(s) => {
+                    steps.push(s.clone());
+                    answer.clear();
+                }
+                AgentEvent::Delta(ChatDelta::Text(t)) => answer.push_str(t),
+                _ => {}
+            }
+        }
+        println!("steps: {steps:#?}\n{answer}");
+        assert!(!steps.is_empty(), "the answer needs a search");
+        assert!(answer.contains("log_popup.rs"), "{answer}");
+        assert!(matches!(events.last(), Some(AgentEvent::Delta(ChatDelta::Done { .. }))));
     }
 }

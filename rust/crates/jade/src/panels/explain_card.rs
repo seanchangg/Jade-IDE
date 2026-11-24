@@ -123,13 +123,26 @@ pub fn body(
         .gap(px(8.))
         .overflow_y_scroll();
 
+    // The question the answer is for (⌘K), so that the card reads alone.
+    if let Some(question) = &card.question {
+        col = col.child(
+            div()
+                .w_full()
+                .text_size(text::BODY)
+                .text_color(t.ink_3)
+                .line_height(px(18.))
+                .child(question.clone()),
+        );
+    }
+
     match &card.phase {
         // Nothing has arrived: the loader carries the wait.
         ExplainPhase::Requesting | ExplainPhase::Thinking if card.prose.is_empty() => {
-            let label = if card.phase == ExplainPhase::Thinking {
-                "Thinking"
-            } else {
-                "Reading the selection"
+            // The newest tool call of the Ask agent says more than "Thinking".
+            let label = match card.steps.last() {
+                Some(step) => step.clone(),
+                None if card.phase == ExplainPhase::Thinking => "Thinking".to_string(),
+                None => "Reading the selection".to_string(),
             };
             col = col.child(
                 div()
@@ -170,6 +183,18 @@ pub fn body(
             prose = prose.child(stream::stream_caret(t));
         }
         col = col.child(prose);
+    }
+
+    // How much the Ask agent looked up for this answer. One quiet line: the
+    // answer names the files and the pages itself.
+    if card.phase == ExplainPhase::Done && !card.steps.is_empty() {
+        let n = card.steps.len();
+        col = col.child(
+            div()
+                .text_size(text::SM)
+                .text_color(t.ink_3)
+                .child(format!("{n} {}", if n == 1 { "lookup" } else { "lookups" })),
+        );
     }
 
     // ── actions ──────────────────────────────────────────────────────────
@@ -270,7 +295,8 @@ fn header(
     // loader in the body already says so, and two live indicators compete.
     match &card.phase {
         ExplainPhase::Done => {
-            rail = rail.child(status_pill("Explained", t.green, t.green_tint));
+            // "Explained", or "Answered" for a card that Ask opened.
+            rail = rail.child(status_pill(card.status().0, t.green, t.green_tint));
         }
         ExplainPhase::Failed(jade_ai::ChatError::LocalStarting) => {
             rail = rail.child(status_pill("Starting", t.orange, t.orange_tint));

@@ -18,6 +18,7 @@ use jade_log::Kind;
 use crate::app::project_log::DraftState;
 use crate::app::JadeApp;
 use crate::kumo::{scale, Button, ButtonVariant, Size as KumoSize, Surface, Text as KumoText, TextTone};
+use crate::note_popup::NoteState;
 use crate::theme::Theme;
 
 /// One line of the note, wrapped at word ends, with the caret at byte
@@ -62,6 +63,65 @@ fn note_line(line: &str, caret: Option<usize>, theme: &Theme) -> gpui::Div {
         row = row.child(bar());
     }
     row
+}
+
+/// A text field over `note`: the lines with the caret, or `placeholder` when
+/// there is no text. Shared with the Ask prompt ([`super::ask_popup`]).
+///
+/// The text sits over a canvas that registers the input handler for this
+/// frame. Without the registration, Dictation has nowhere to write.
+pub(super) fn text_field(
+    note: &NoteState,
+    placeholder: &str,
+    focus: &FocusHandle,
+    theme: &Theme,
+    cx: &mut Context<JadeApp>,
+) -> gpui::Div {
+    let t = &theme.kumo;
+    // The caret is a byte offset into the whole note; find its line.
+    let mut body = div().flex().flex_col().text_size(scale::TEXT_SM);
+    if note.text.is_empty() {
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(1.))
+                .min_h(px(20.))
+                .child(div().flex_none().w(px(1.5)).h(px(15.)).bg(t.text_default))
+                .child(
+                    div()
+                        .text_color(t.text_placeholder)
+                        .child(placeholder.to_string()),
+                ),
+        );
+    } else {
+        let mut offset = 0;
+        for line in note.text.split('\n') {
+            let end = offset + line.len();
+            let caret = (note.cursor >= offset && note.cursor <= end).then(|| note.cursor - offset);
+            body = body.child(note_line(line, caret, theme));
+            offset = end + 1;
+        }
+    }
+
+    let entity = cx.entity();
+    let handle = focus.clone();
+    div()
+        .relative()
+        .child(
+            canvas(
+                move |_bounds, _window, _cx| {},
+                move |bounds, _, window, cx| {
+                    window.handle_input(&handle, ElementInputHandler::new(bounds, entity.clone()), cx);
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+        .child(body)
 }
 
 /// The entry field overlay. `focus` is the handle that owns the keyboard
@@ -144,57 +204,12 @@ pub fn overlay(app: &JadeApp, focus: FocusHandle, cx: &mut Context<JadeApp>) -> 
         _ => "What happened? Type, or start Dictation and speak.",
     };
 
-    // The text. The caret is a byte offset into the whole note; find its line.
-    let mut body = div().flex().flex_col().text_size(scale::TEXT_SM);
-    if note.text.is_empty() {
-        body = body.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(1.))
-                .min_h(px(20.))
-                .child(div().flex_none().w(px(1.5)).h(px(15.)).bg(t.text_default))
-                .child(
-                    div()
-                        .text_color(t.text_placeholder)
-                        .child(placeholder),
-                ),
-        );
-    } else {
-        let mut offset = 0;
-        for line in note.text.split('\n') {
-            let end = offset + line.len();
-            let caret = (note.cursor >= offset && note.cursor <= end).then(|| note.cursor - offset);
-            body = body.child(note_line(line, caret, &theme));
-            offset = end + 1;
-        }
-    }
-
-    // The field: the text over a canvas that registers the input handler for
-    // this frame. Without the registration, Dictation has nowhere to write.
-    let entity = cx.entity();
-    let handle = focus.clone();
-    let field = div()
-        .relative()
+    let field = text_field(note, placeholder, &focus, &theme, cx)
         .px(scale::SPACE_3)
         .py(scale::SPACE_2_5)
         .min_h(px(64.))
         .max_h(px(220.))
-        .overflow_hidden()
-        .child(
-            canvas(
-                move |_bounds, _window, _cx| {},
-                move |bounds, _, window, cx| {
-                    window.handle_input(&handle, ElementInputHandler::new(bounds, entity.clone()), cx);
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
-        .child(body);
+        .overflow_hidden();
 
     // Footer: where the note points, and the keys.
     let at = app

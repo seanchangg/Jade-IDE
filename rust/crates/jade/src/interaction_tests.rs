@@ -3073,6 +3073,143 @@ async fn explain_binding_does_not_shadow_the_existing_chords(cx: &mut TestAppCon
     });
 }
 
+// ── Ask (⌘K) ─────────────────────────────────────────────────────────────────
+
+/// ⌘K over a selection opens the prompt. The text goes into the prompt and
+/// not into the editor, and Enter starts a card that holds the question.
+#[gpui::test]
+async fn ask_sends_the_question_with_the_selection(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir);
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file);
+        stub_chat_credential(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let source = app.read_with(cx, |app, _| app.editor.active_tab().unwrap().buffer.to_string());
+
+    app.update_in(cx, |app, _w, cx| {
+        select_bytes(app, 17..31);
+        cx.notify();
+    });
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ask-popup").is_some(), "the prompt must paint");
+
+    cx.simulate_input("can alpha be const");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("?");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let ask = app.ask.as_ref().expect("the prompt is open");
+        assert_eq!(ask.field.text, "can alpha be const?");
+        assert_eq!((ask.start_row, ask.end_row), (1, 1));
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.buffer.to_string(), source, "the editor got none of it");
+        assert!(app.explain.is_none(), "no request before Enter");
+    });
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ask-popup").is_none());
+    assert!(cx.debug_bounds("explain-card").is_some(), "the answer uses the card");
+    app.update_in(cx, |app, _w, cx| {
+        assert!(app.ask.is_none());
+        let c = app.explain.as_ref().expect("a card was opened");
+        assert_eq!(c.question.as_deref(), Some("can alpha be const?"));
+        assert_eq!(c.start_row, 1);
+        assert_eq!(c.sel_range, 17..31);
+
+        // A retry asks the same question again.
+        app.apply_app_event(crate::app::AppEvent::Explain {
+            generation: c.generation,
+            delta: jade_ai::ChatDelta::Failed(jade_ai::ChatError::Overloaded),
+        });
+        app.explain_retry(cx);
+        let c = app.explain.as_ref().unwrap();
+        assert_eq!(c.question.as_deref(), Some("can alpha be const?"));
+        assert!(c.in_flight());
+
+        // A tool call of the agent shows on the card, and the text before
+        // it goes. A step of an old request does nothing.
+        let generation = app.explain.as_ref().unwrap().generation;
+        app.apply_app_event(crate::app::AppEvent::Explain {
+            generation,
+            delta: jade_ai::ChatDelta::Text("I will search.".into()),
+        });
+        app.apply_app_event(crate::app::AppEvent::ExplainStep {
+            generation: generation - 1,
+            label: "Read old.cpp".into(),
+        });
+        app.apply_app_event(crate::app::AppEvent::ExplainStep {
+            generation,
+            label: "Search for \"alpha\"".into(),
+        });
+        let c = app.explain.as_ref().unwrap();
+        assert_eq!(c.steps, vec!["Search for \"alpha\"".to_string()]);
+        assert_eq!(c.prose, "");
+
+        // ⌘⇧E on the same selection replaces the answer with an explanation.
+        app.explain_trigger(cx);
+        assert!(app.explain.as_ref().unwrap().question.is_none());
+    });
+}
+
+/// Esc closes the prompt with no request, Enter with no question does
+/// nothing, and the keyboard goes back to the editor.
+#[gpui::test]
+async fn ask_prompt_cancels_without_a_request(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir);
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file);
+        stub_chat_credential(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // With nothing selected there is nothing to ask about.
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, cx| {
+        assert!(app.ask.is_none(), "no selection → no prompt");
+        assert!(!app.toasts.is_empty(), "the user is told why");
+        select_bytes(app, 17..31);
+        cx.notify();
+    });
+
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    // A chord of the editor must not run under the prompt.
+    cx.simulate_keystrokes("cmd-shift-e");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.ask.is_some(), "Enter with no question does nothing");
+        assert!(app.explain.is_none());
+    });
+
+    cx.simulate_input("never mind");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ask-popup").is_none());
+    app.read_with(cx, |app, _| {
+        assert!(app.ask.is_none());
+        assert!(app.explain.is_none(), "Esc sends nothing");
+    });
+
+    // The editor has the keyboard again: the text replaces the selection.
+    cx.simulate_input("z");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let text = app.editor.active_tab().unwrap().buffer.to_string();
+        assert!(text.contains("    z\n"), "{text}");
+    });
+}
+
 /// An edit under the card marks it stale rather than silently letting it
 /// describe code that is no longer there.
 #[gpui::test]

@@ -68,7 +68,8 @@ pub mod project_log;
 use crate::ai_prefs::AiPrefs;
 use crate::clang_format::{self, FormatStyle};
 use crate::editor_view::{self, EditorState};
-use crate::explain::{ExplainCard, Selected};
+use crate::explain::{AskPrompt, ExplainCard, Selected};
+use crate::note_popup::{NoteKey, NoteState};
 use crate::highlight::TokenPalette;
 use crate::kumo::{
     self, scale, separator_v, BadgeVariant, Button, ButtonVariant, Card, Heading, HeadingLevel,
@@ -321,6 +322,8 @@ pub enum AppEvent {
     /// One streamed delta of an Explain response (§4.14). Stale generations
     /// are dropped — an aborted task can still have deltas queued behind it.
     Explain { generation: u64, delta: ChatDelta },
+    /// The agent behind Ask (⌘K) started a tool call (`crate::ask_agent`).
+    ExplainStep { generation: u64, label: String },
     /// The Visualize request is built (see `ExplainReady`).
     VisualizeReady {
         generation: u64,
@@ -871,6 +874,13 @@ pub struct JadeApp {
     /// `apply_app_event` is `Context`-free, so the follow-up runs from
     /// [`JadeApp::after_events`] once per drained batch.
     explain_resume_pending: bool,
+    /// The open Ask prompt (⌘K), if any. Its answer goes to `explain`.
+    pub ask: Option<AskPrompt>,
+    /// The focus handle that owns the keyboard while the Ask prompt is open.
+    pub ask_focus: Option<gpui::FocusHandle>,
+    /// The run of the Ask agent, while one is in flight. An abort stops the
+    /// `claude` child with it.
+    ask_task: Option<tokio::task::AbortHandle>,
 
     // ── Visualize card (§4.15) ───────────────────────────────────────────────
     /// The live Visualize card, if one is open. Independent of `explain`:
@@ -1423,6 +1433,9 @@ impl JadeApp {
             explain_popout: None,
             explain_card_h: Arc::new(AtomicU32::new(0)),
             explain_resume_pending: false,
+            ask: None,
+            ask_focus: None,
+            ask_task: None,
             visualize: None,
             visualize_gen: 0,
             visualize_popout: None,
@@ -1751,6 +1764,7 @@ impl JadeApp {
             }
             AppEvent::ExplainReady { generation, req } => self.on_explain_ready(generation, req),
             AppEvent::Explain { generation, delta } => self.on_explain(generation, delta),
+            AppEvent::ExplainStep { generation, label } => self.on_explain_step(generation, label),
             AppEvent::VisualizeReady { generation, req } => {
                 self.on_visualize_ready(generation, req)
             }
@@ -4913,6 +4927,8 @@ impl JadeApp {
                 // ⌘⇧E explains the selection (§4.14). ⌘E is the execution-flow
                 // toggle, so only the shifted chord is claimed here.
                 "e" if shift => self.explain_trigger(cx),
+                // ⌘K asks a question about the selection.
+                "k" if !shift => self.ask_trigger(cx),
                 // ⌘⇧M visualizes the selection (§4.15). ⌘⇧V is avoided on
                 // purpose: the paste arm below has no shift guard.
                 "m" if shift => self.visualize_trigger(cx),
@@ -7665,7 +7681,7 @@ impl JadeApp {
 
         // Same selection, same file, card already up: nothing to do.
         if let Some(c) = &self.explain {
-            if c.path == path && c.sel_range == range {
+            if c.question.is_none() && c.path == path && c.sel_range == range {
                 self.reveal_line(c.start_row);
                 return;
             }
@@ -7679,14 +7695,19 @@ impl JadeApp {
             return;
         }
 
-        self.start_explain(path, text, range, start_row, end_row, cx);
+        self.start_explain(path, text, range, start_row, end_row, None, cx);
     }
 
     /// Re-issue the current card's request, keeping its anchor.
     pub fn explain_retry(&mut self, cx: &mut Context<Self>) {
         let Some(c) = &self.explain else { return };
-        let (path, start_row, end_row, range) =
-            (c.path.clone(), c.start_row, c.end_row, c.sel_range.clone());
+        let (path, start_row, end_row, range, question) = (
+            c.path.clone(),
+            c.start_row,
+            c.end_row,
+            c.sel_range.clone(),
+            c.question.clone(),
+        );
         // Re-read the buffer rather than caching the text: the fragment may
         // have been edited since, and explaining the old bytes would be a lie.
         // From the tab that OWNS the card, not the active one — the card
@@ -7696,7 +7717,7 @@ impl JadeApp {
             return;
         };
         let text = tab.buffer.text_range(range.clone());
-        self.start_explain(path, text, range, start_row, end_row, cx);
+        self.start_explain(path, text, range, start_row, end_row, question, cx);
     }
 
     /// The open tab holding `path`, wherever it is in the strip. The Explain
@@ -7879,7 +7900,8 @@ impl JadeApp {
         }
     }
 
-    /// Issue an Explain request and install a fresh card for it.
+    /// Issue an Explain request and install a fresh card for it. With a
+    /// `question` the request is an Ask request (⌘K); the card is the same.
     fn start_explain(
         &mut self,
         path: PathBuf,
@@ -7887,8 +7909,18 @@ impl JadeApp {
         range: Range<usize>,
         start_row: usize,
         end_row: usize,
+        question: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        // A new request supersedes the old one, whichever of the two paths
+        // (a chat request, or the Ask agent) it took.
+        self.chat.cancel(Lane::Explain);
+        self.abort_ask_agent();
+        // Ask uses the agent when it can; see `ask_agent_model`.
+        let agent_root = question
+            .as_ref()
+            .and(self.ask_agent_model())
+            .map(|_| self.ask_agent_root(&path));
         self.explain_gen += 1;
         let generation = self.explain_gen;
         // Forget the last card's height: a new one starts short, and reusing
@@ -7935,12 +7967,19 @@ impl JadeApp {
                 symbols: &[],
                 skeleton: "",
             };
-            ExplainCard::new(generation, &sel, range).started_at(self.now_ms())
+            ExplainCard::new(generation, &sel, range)
+                .started_at(self.now_ms())
+                .with_question(question.clone())
         };
 
         // Nothing can serve yet: park the card with the reason rather than
-        // sending a request that is certain to fail.
-        if let Some(blocked) = self.ensure_chat_model() {
+        // sending a request that is certain to fail. The agent has its own
+        // login and needs no chat model.
+        let blocked = match agent_root {
+            Some(_) => None,
+            None => self.ensure_chat_model(),
+        };
+        if let Some(blocked) = blocked {
             let mut card = card;
             card.apply(ChatDelta::Failed(blocked));
             self.explain = Some(card);
@@ -7963,7 +8002,11 @@ impl JadeApp {
                 symbols: &symbols,
                 skeleton: &skeleton,
             };
-            let req = crate::explain::explain_request(&sel);
+            let req = match (&question, &agent_root) {
+                (Some(q), Some(root)) => crate::ask_agent::request(&sel, q, root),
+                (Some(q), None) => crate::explain::ask_request(&sel, q),
+                (None, _) => crate::explain::explain_request(&sel),
+            };
             let _ = app_tx.send(AppEvent::ExplainReady { generation, req });
         });
         cx.notify();
@@ -7979,6 +8022,16 @@ impl JadeApp {
         };
         if card.generation != generation || !card.in_flight() {
             return;
+        }
+        // Ask: hand the request to the agent, which can search the project
+        // and the web. Without the agent, the chat call below answers from
+        // the context alone.
+        if card.question.is_some() {
+            let path = card.path.clone();
+            if let Some(model) = self.ask_agent_model() {
+                self.start_ask_agent(generation, model, &path, req);
+                return;
+            }
         }
         // The model may have gone away while the lookups ran.
         if let Some(blocked) = self.ensure_chat_model() {
@@ -8006,6 +8059,67 @@ impl JadeApp {
         });
     }
 
+    /// The model alias for the Ask agent, or `None` when Ask must use a plain
+    /// chat request: Claude Code is not installed, or the local model is
+    /// selected (then no code goes to the network).
+    fn ask_agent_model(&self) -> Option<&'static str> {
+        let model = crate::ask_agent::model_alias(self.chat.model())?;
+        project_log::claude_command().map(|_| model)
+    }
+
+    /// The directory the Ask agent runs in: the project root when the file
+    /// is in the project, else the directory of the file.
+    fn ask_agent_root(&self, path: &Path) -> PathBuf {
+        if self.workspace_opened && path.starts_with(&self.workspace_root) {
+            return self.workspace_root.clone();
+        }
+        path.parent().unwrap_or(Path::new("/")).to_path_buf()
+    }
+
+    /// Run the Ask agent for the card of `generation`, and forward what it
+    /// does onto the unified pump.
+    fn start_ask_agent(
+        &mut self,
+        generation: u64,
+        model: &'static str,
+        path: &Path,
+        req: jade_ai::ChatRequest,
+    ) {
+        let Some(cmd) = project_log::claude_command() else {
+            return;
+        };
+        let root = self.ask_agent_root(path);
+        let app_tx = self.app_tx.clone();
+        let task = self.runtime.spawn(async move {
+            crate::ask_agent::run(cmd, model, root, req, |ev| {
+                let _ = app_tx.send(match ev {
+                    crate::ask_agent::AgentEvent::Delta(delta) => AppEvent::Explain { generation, delta },
+                    crate::ask_agent::AgentEvent::Step(label) => AppEvent::ExplainStep { generation, label },
+                });
+            })
+            .await;
+        });
+        self.ask_task = Some(task.abort_handle());
+    }
+
+    /// Stop the Ask agent, if one is in flight. Its child process dies with
+    /// the task.
+    fn abort_ask_agent(&mut self) {
+        if let Some(task) = self.ask_task.take() {
+            task.abort();
+        }
+    }
+
+    /// The Ask agent started a tool call: show it on the card.
+    fn on_explain_step(&mut self, generation: u64, label: String) {
+        if generation != self.explain_gen {
+            return;
+        }
+        if let Some(card) = self.explain.as_mut().filter(|c| c.generation == generation) {
+            card.note_step(label);
+        }
+    }
+
     /// Apply one streamed delta, dropping anything from a superseded request.
     fn on_explain(&mut self, generation: u64, delta: ChatDelta) {
         if generation != self.explain_gen {
@@ -8030,6 +8144,7 @@ impl JadeApp {
         // Bump first: any delta already queued on the pump is now stale.
         self.explain_gen += 1;
         self.chat.cancel(Lane::Explain);
+        self.abort_ask_agent();
         if let Some(h) = self.explain_popout.take() {
             let _ = h.update(cx, |_, window, _| window.remove_window());
         }
@@ -8674,6 +8789,128 @@ impl JadeApp {
     }
 }
 
+// ── Ask (⌘K): Explain with a question ────────────────────────────────────────
+impl JadeApp {
+    /// ⌘K. Open the Ask prompt for the current selection, or close it.
+    ///
+    /// The answer uses the Explain card and the Explain lane, so an answer
+    /// replaces an open explanation and the reverse.
+    pub fn ask_trigger(&mut self, cx: &mut Context<Self>) {
+        if self.ask.is_some() {
+            self.close_ask();
+            return;
+        }
+        // One overlay owns the keyboard at a time.
+        if self.log.note.is_some() || self.log.settings.is_some() || self.quick_open.is_some() {
+            return;
+        }
+        let Some((text, sel_range, start_row, end_row)) = self.selection_context() else {
+            self.push_toast(ToastKind::Error, "Select some code to ask about.");
+            return;
+        };
+        let Some(path) = self.editor.active_tab().map(|t| t.path.clone()) else {
+            return;
+        };
+        if text.len() > crate::explain::HARD_SELECTION_LIMIT {
+            self.push_toast(
+                ToastKind::Error,
+                "That selection is too large to ask about. Select a smaller fragment.",
+            );
+            return;
+        }
+        self.dismiss_popups();
+        // The card is drawn by `code_view`, which has no `Context` to make
+        // the handle with.
+        self.ask_focus.get_or_insert_with(|| cx.focus_handle());
+        self.ask = Some(AskPrompt {
+            path,
+            text,
+            sel_range,
+            start_row,
+            end_row,
+            field: Default::default(),
+        });
+    }
+
+    /// Close the Ask prompt without a request.
+    pub fn close_ask(&mut self) {
+        self.ask = None;
+        // Give the keyboard back on the next frame. The editor does not take
+        // it while the find bar is open, so the bar takes it then.
+        if self.find.is_some() {
+            self.pending_find_focus = true;
+        } else {
+            self.pending_editor_focus = true;
+        }
+    }
+
+    /// One key that reached the Ask prompt. Returns true when the prompt
+    /// used it; text itself arrives through the input handler, not here.
+    pub fn ask_key(&mut self, key: &str, shift: bool, platform: bool, cx: &mut Context<Self>) -> bool {
+        let Some(ask) = self.ask.as_mut() else {
+            return false;
+        };
+        match key {
+            // Tab selects the kind of a log entry; the prompt has no kind.
+            "tab" => return true,
+            "k" if platform => {
+                self.close_ask();
+                return true;
+            }
+            _ => {}
+        }
+        match ask.field.on_key(key, shift, platform) {
+            // The prompt is modal: a chord of the editor must not run under
+            // it. ⌘Q stays with the app.
+            NoteKey::Ignored => return platform && key != "q",
+            NoteKey::Handled => {}
+            NoteKey::Cancel => self.close_ask(),
+            NoteKey::Save => self.ask_submit(cx),
+            NoteKey::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                    ask.field.replace(None, &text);
+                }
+            }
+        }
+        true
+    }
+
+    /// Enter in the Ask prompt: send the question. With no question, Enter
+    /// does nothing; ⌘⇧E is the request without one.
+    fn ask_submit(&mut self, cx: &mut Context<Self>) {
+        let Some(question) = self.ask.as_ref().and_then(|a| a.question()) else {
+            return;
+        };
+        let Some(ask) = self.ask.take() else { return };
+        self.close_ask();
+        self.start_explain(
+            ask.path,
+            ask.text,
+            ask.sel_range,
+            ask.start_row,
+            ask.end_row,
+            Some(question),
+            cx,
+        );
+    }
+
+    /// The text field that owns the system text input, when one is open: the
+    /// Ask prompt, else the entry field of the project log.
+    pub(crate) fn input_field(&self) -> Option<&NoteState> {
+        match &self.ask {
+            Some(ask) => Some(&ask.field),
+            None => self.log.note.as_ref(),
+        }
+    }
+
+    pub(crate) fn input_field_mut(&mut self) -> Option<&mut NoteState> {
+        match &mut self.ask {
+            Some(ask) => Some(&mut ask.field),
+            None => self.log.note.as_mut(),
+        }
+    }
+}
+
 impl EntityInputHandler for JadeApp {
     fn text_for_range(
         &mut self,
@@ -8684,7 +8921,7 @@ impl EntityInputHandler for JadeApp {
     ) -> Option<String> {
         // The quick note owns text input while it is open: every method of
         // this impl hands over to the note first (`project_log.rs`).
-        if self.log.note.is_some() {
+        if self.input_field().is_some() {
             return self.note_text_for_range(range_utf16, adjusted);
         }
         let tab = self.editor.active_tab()?;
@@ -8705,7 +8942,7 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if self.log.note.is_some() {
+        if self.input_field().is_some() {
             return self.note_selected_range();
         }
         let tab = self.editor.active_tab()?;
@@ -8723,7 +8960,7 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        if self.log.note.is_some() {
+        if self.input_field().is_some() {
             return self.note_marked_range();
         }
         let tab = self.editor.active_tab()?;
@@ -8735,7 +8972,7 @@ impl EntityInputHandler for JadeApp {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.log.note.is_some() {
+        if self.input_field().is_some() {
             self.note_unmark();
             cx.notify();
             return;
@@ -8753,7 +8990,7 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.log.note.is_some() {
+        if self.input_field().is_some() {
             self.note_replace(range_utf16, text, false);
             cx.notify();
             return;
@@ -8819,7 +9056,7 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.log.note.is_some() {
+        if self.input_field().is_some() {
             self.note_replace(range_utf16, new_text, true);
             cx.notify();
             return;
@@ -8854,7 +9091,7 @@ impl EntityInputHandler for JadeApp {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        if self.log.note.is_some() {
+        if self.input_field().is_some() {
             return self.note_bounds(element_bounds);
         }
         let tab = self.editor.active_tab()?;
@@ -9098,6 +9335,7 @@ impl Render for JadeApp {
             if self.quick_open.is_none()
                 && self.find.is_none()
                 && self.log.note.is_none()
+                && self.ask.is_none()
                 && self.log.settings.is_none()
             {
                 if let Some(h) = &self.editor_focus {
@@ -9288,6 +9526,12 @@ impl Render for JadeApp {
                     // unfocused editor still bubbles the keystroke to the root.
                     "e" if m.platform && m.shift => {
                         app.explain_trigger(cx);
+                        cx.notify();
+                    }
+                    // ⌘K asks about the selection, bound in both paths for
+                    // the same reason.
+                    "k" if m.platform && !m.shift && app.workspace_opened => {
+                        app.ask_trigger(cx);
                         cx.notify();
                     }
                     // ⌘⇧M visualizes the selection (§4.15), bound in both
@@ -9560,7 +9804,7 @@ impl Render for JadeApp {
 
         // Project log quick note (⌘L): focused so that its keys, and the
         // system text input (Dictation), land on the field.
-        if self.log.note.is_some() {
+        if self.input_field().is_some() {
             let focus = self
                 .log
                 .note_focus
@@ -9585,6 +9829,18 @@ impl Render for JadeApp {
                 .detach();
             }
             root = root.child(crate::panels::log_popup::overlay(self, focus, cx));
+        }
+        // Ask prompt (⌘K): focused for the same reason the quick note is.
+        // The prompt itself is a card over the editor (`code_view`), so a
+        // change of tab closes it: its selection is not on screen.
+        if let Some(ask) = &self.ask {
+            if self.editor.active_tab().map(|t| &t.path) != Some(&ask.path) {
+                self.close_ask();
+            } else if let Some(focus) = &self.ask_focus {
+                if !focus.is_focused(window) {
+                    focus.focus(window, cx);
+                }
+            }
         }
         // Project log settings menu: focused, because its two fields are
         // captured-keystroke buffers.

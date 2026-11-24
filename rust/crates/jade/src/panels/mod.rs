@@ -3,6 +3,7 @@
 
 use gpui::{div, prelude::*, px, rgb, Div};
 
+pub mod ask_popup;
 pub mod asm_view;
 pub mod board_section;
 pub mod code_view;

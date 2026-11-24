@@ -661,6 +661,107 @@ pub fn explain_request(sel: &Selected<'_>) -> ChatRequest {
     }
 }
 
+// ── Ask: the prompt ──────────────────────────────────────────────────────────
+//
+// Ask is Explain with a question from the user (⌘K). The context, the lane,
+// and the card are the same; only the system prompt and the tail of the user
+// message change.
+
+/// Longest question sent. A question is a sentence or two; past this the text
+/// is a paste, and the selection is the place for code.
+pub const MAX_QUESTION_CHARS: usize = 2_000;
+
+/// Held byte-stable for the same reason [`EXPLAIN_SYSTEM`] is.
+pub const ASK_SYSTEM: &str = "\
+You answer a question from a developer about a fragment of source code, in a \
+small card in their editor.
+
+The question is under \"--- question ---\". It is about the lines under \
+\"--- selection ---\". Everything else in the message exists to help you read \
+those lines: the declarations tell you what the names mean, the file outline \
+tells you where the fragment sits, and the surrounding lines give you the \
+immediate neighbourhood.
+
+Answer the question, and only the question. Give the answer in the first \
+sentence. Then give the evidence from the code that supports it. Do not \
+explain the fragment as a whole unless the question asks for that. If the \
+message does not hold the answer, write that you cannot tell it from this \
+fragment, and name what you would need to see. Never invent a fact about code \
+that you cannot see.
+
+Write nothing else. Do not greet the reader. Do not repeat the question. Do \
+not offer to say more.
+
+Write in ASD-STE100 Simplified Technical English:
+- Use the simple word. Use one word for one meaning, and the same term each time.
+- Keep every sentence short. Use a maximum of 25 words in a sentence.
+- Give one idea in each sentence.
+- Use the active voice. Do not use the passive voice.
+- Use the simple tenses: past, present, and future.
+- Do not use the -ing form as a noun or as an adjective.
+- Keep the articles: a, an, the.
+- Do not use contractions. Write \\\"do not\\\", not \\\"don't\\\".
+- Do not use a noun cluster of more than three words.
+- Do not use slang, jargon, idioms, or humor.
+- Limit a paragraph to six sentences.
+
+Length: as short as a complete answer permits, and a maximum of 150 words of \
+prose.
+
+Formatting: put identifiers, types, and expressions in backticks. You may use \
+**bold** for a term you define. When the question asks for code, give it in \
+one fenced code block, and keep it to the lines that change. Use a list only \
+for separate steps. Do not use headings or tables.";
+
+/// Build the Ask request: the Explain context, then the question.
+///
+/// The question goes LAST so that everything before it is byte-identical to
+/// an Explain message for the same selection, and because a small model
+/// answers best what it read most recently.
+pub fn ask_request(sel: &Selected<'_>, question: &str) -> ChatRequest {
+    let mut user = build_user_message(sel);
+    user.push_str("\n--- question ---\n");
+    user.push_str(&elide_middle(question.trim(), MAX_QUESTION_CHARS));
+    user.push('\n');
+    ChatRequest {
+        system: ASK_SYSTEM.to_string(),
+        user,
+        max_tokens: EXPLAIN_MAX_TOKENS,
+        effort: Effort::Low,
+        json_schema: None,
+        timeout: std::time::Duration::from_secs(90),
+    }
+}
+
+// ── Ask: the prompt field ────────────────────────────────────────────────────
+
+/// The open Ask prompt (⌘K): the selection it was opened on, and the field
+/// the user types the question into.
+///
+/// The selection is captured when the prompt opens. The prompt is modal, so
+/// the buffer cannot change under it before the question goes.
+#[derive(Debug, Clone)]
+pub struct AskPrompt {
+    pub path: PathBuf,
+    pub text: String,
+    pub sel_range: Range<usize>,
+    /// 0-based, inclusive.
+    pub start_row: usize,
+    pub end_row: usize,
+    /// The same field state as the project log entry field, so that
+    /// Dictation and an IME write into it through the same input path. The
+    /// kind of the note is not used here.
+    pub field: crate::note_popup::NoteState,
+}
+
+impl AskPrompt {
+    /// The question as it goes to the model, or `None` when there is none.
+    pub fn question(&self) -> Option<String> {
+        let q = self.field.text.trim();
+        (!q.is_empty()).then(|| q.to_string())
+    }
+}
+
 // ── Explain: the card ────────────────────────────────────────────────────────
 
 /// Where an Explain request has got to.
@@ -701,6 +802,12 @@ pub struct ExplainCard {
     /// `now_ms()` of the first text delta, so the streaming animation measures
     /// from when prose began rather than from when the request went out.
     pub first_text_ms: Option<u64>,
+    /// The question of the user, for a card that Ask (⌘K) opened. `None` for
+    /// a plain explanation. A retry sends the same question again.
+    pub question: Option<String>,
+    /// The tool calls of the Ask agent, in order, as short labels. Empty for
+    /// a request with no tools.
+    pub steps: Vec<String>,
 }
 
 impl ExplainCard {
@@ -718,6 +825,8 @@ impl ExplainCard {
             popped_out: false,
             started_ms: 0,
             first_text_ms: None,
+            question: None,
+            steps: Vec::new(),
         }
     }
 
@@ -725,6 +834,12 @@ impl ExplainCard {
     /// reducer stays pure and the tests need no clock.
     pub fn started_at(mut self, now_ms: u64) -> Self {
         self.started_ms = now_ms;
+        self
+    }
+
+    /// Make this the card of an Ask request.
+    pub fn with_question(mut self, question: Option<String>) -> Self {
+        self.question = question;
         self
     }
 
@@ -782,6 +897,21 @@ impl ExplainCard {
         }
     }
 
+    /// The Ask agent started a tool call.
+    ///
+    /// Text that came before a tool call was not the answer: the model said
+    /// what it would look for. The card drops it and shows the step, so the
+    /// prose that stays is the answer alone.
+    pub fn note_step(&mut self, label: String) {
+        if !self.in_flight() {
+            return;
+        }
+        self.steps.push(label);
+        self.prose.clear();
+        self.first_text_ms = None;
+        self.phase = ExplainPhase::Thinking;
+    }
+
     /// Whether the response was cut short at the token cap.
     pub fn truncated(&self, stop: &StopReason) -> bool {
         matches!(stop, StopReason::MaxTokens)
@@ -792,7 +922,9 @@ impl ExplainCard {
         match &self.phase {
             ExplainPhase::Requesting => ("Asking…", false),
             ExplainPhase::Thinking => ("Thinking…", false),
+            ExplainPhase::Streaming if self.question.is_some() => ("Answering…", false),
             ExplainPhase::Streaming => ("Explaining…", false),
+            ExplainPhase::Done if self.question.is_some() => ("Answered", false),
             ExplainPhase::Done => ("Explained", false),
             ExplainPhase::Failed(_) => ("Failed", true),
         }
@@ -1032,6 +1164,63 @@ mod tests {
         assert!(r.json_schema.is_none());
         assert_eq!(r.effort, Effort::Low);
         assert_eq!(r.system, EXPLAIN_SYSTEM);
+    }
+
+    /// The question goes last, after a context that is the Explain message
+    /// byte for byte.
+    #[test]
+    fn ask_request_puts_the_question_after_the_explain_context() {
+        let f = lines_fn(SRC);
+        let s = sel(&f, "x");
+        let r = ask_request(&s, "  Can `sum` overflow?\n");
+        assert_eq!(r.system, ASK_SYSTEM);
+        assert!(r.json_schema.is_none());
+        let context = build_user_message(&s);
+        assert_eq!(
+            r.user,
+            format!("{context}\n--- question ---\nCan `sum` overflow?\n")
+        );
+    }
+
+    #[test]
+    fn an_oversized_question_is_elided() {
+        let f = lines_fn(SRC);
+        let q = "q".repeat(MAX_QUESTION_CHARS * 3);
+        let r = ask_request(&sel(&f, "x"), &q);
+        assert!(r.user.contains("elided"));
+        assert!(r.user.len() < MAX_QUESTION_CHARS * 2);
+    }
+
+    #[test]
+    fn a_card_with_a_question_reports_an_answer() {
+        let mut c = card().with_question(Some("why?".into()));
+        c.apply(ChatDelta::Text("a".into()));
+        assert_eq!(c.status().0, "Answering…");
+        c.apply(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
+        assert_eq!(c.status().0, "Answered");
+    }
+
+    /// Text before a tool call is not the answer: the step replaces it.
+    #[test]
+    fn a_step_of_the_agent_drops_the_text_before_it() {
+        let mut c = card().with_question(Some("who calls this?".into()));
+        c.apply_at(ChatDelta::Text("I will search.".into()), 5);
+        c.note_step("Search for \"total\"".into());
+        assert_eq!(c.prose, "");
+        assert_eq!(c.phase, ExplainPhase::Thinking);
+        assert_eq!(c.first_text_ms, None);
+        c.apply_at(ChatDelta::Text("`main` calls it.".into()), 9);
+        assert_eq!(c.prose, "`main` calls it.");
+        assert_eq!(c.first_text_ms, Some(9));
+        c.apply(ChatDelta::Done {
+            stop_reason: StopReason::EndTurn,
+        });
+        // A late step must not empty a card that is done.
+        c.note_step("Read a.cpp".into());
+        assert_eq!(c.prose, "`main` calls it.");
+        assert_eq!(c.steps, vec!["Search for \"total\"".to_string()]);
     }
 
     // ---- card reducer ---------------------------------------------------

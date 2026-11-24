@@ -37,6 +37,7 @@
 
 mod ai_prefs;
 mod app;
+mod ask_agent;
 mod asm;
 mod assets;
 mod beautiful;

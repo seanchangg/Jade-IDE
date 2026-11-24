@@ -102,6 +102,7 @@ Registered as Monaco commands (`app.ts:609-656`, `editor-manager.ts:106-131`):
 | ⌘S | Save active file |
 | ⌘W | Close active tab |
 | ⌘⇧E | Explain the selection (§4.14) |
+| ⌘K | Ask a question about the selection (§4.14) |
 | ⌘⇧M | Visualize the selection (§4.15) |
 | ⌥→/⌥← (+⇧) | Punctuation-aware word nav / select |
 
@@ -263,6 +264,22 @@ API, `Lane::Explain`) with fallback to the managed llama-server instruct
 preset. Card: `beautiful` design system, measured-height slide placement
 (`clamp_card`), stale marking on edits, pop-out window, Esc closes. The bind
 lives in BOTH `editor_key` and the root `on_key_down`.
+
+Ask (⌘K) is a question about the selection that an agent answers. Select
+code, press ⌘K: a prompt card opens under the selection (`panels/ask_popup.rs`). Type the question and
+press Enter. The agent is Claude Code in headless mode (`ask_agent.rs`,
+`claude -p` with the login of Claude Code), in the project root, with the
+tools `Read`, `Grep`, `Glob`, `WebSearch`, and `WebFetch`. It can search the
+project and the web; it cannot write a file or run a command. The request
+holds the Explain context, the path of the file, and the question
+(`ask_agent::request`, `ask_agent::SYSTEM`). The answer uses the Explain
+card: the card shows the question, each tool call while it runs
+(`AppEvent::ExplainStep`), and the number of lookups at the end. An answer
+replaces an open explanation, and a retry sends the question again. Without
+Claude Code, or with the local model selected, Ask sends one chat request
+with no tools (`explain::ask_request`, `Lane::Explain`). The prompt field is
+the field of the project log (`log_popup::text_field`), so Dictation and an
+IME can write into it. Esc or ⌘K closes the prompt with no request.
 
 ### 4.15 Visualize (⌘⇧M) `[IDENTITY — Rust-era feature, no Electron ancestor]`
 Select code, press ⌘⇧M: the model writes a Manim Community scene as one
