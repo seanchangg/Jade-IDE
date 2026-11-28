@@ -6158,7 +6158,20 @@ impl JadeApp {
         }
 
         let is_ident = last.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        let is_trigger = last.is_some_and(|c| matches!(c, '.' | ':' | '>' | '<' | '"' | '/'));
+        // Python has one trigger: `.` (member access). The others are C/C++
+        // forms (`::`, `->`, `#include <` / `"`, a path `/`); after a Python
+        // `:` the server answers with every builtin, `abs` first.
+        let python = self
+            .editor
+            .active_tab()
+            .is_some_and(|tab| crate::python_lsp::is_python(&tab.path));
+        let is_trigger = last.is_some_and(|c| {
+            if python {
+                c == '.'
+            } else {
+                matches!(c, '.' | ':' | '>' | '<' | '"' | '/')
+            }
+        });
         if !is_ident && !is_trigger {
             self.completion = None;
             return;
