@@ -21,7 +21,8 @@ use jade_buffer::Point;
 use crate::app::{CompletionState, HoverState, JadeApp, SignatureState};
 use crate::decorations::flow::GlyphKind;
 use crate::decorations::{self, RuntimeAlloc};
-use crate::editor_view::{self, CellStyle};
+use crate::editor_view::{self, CellStyle, DisplayRow};
+use crate::embed::{self, Content};
 use crate::kumo::scale;
 use crate::panes::{TabDrag, TabDragPreview};
 use crate::theme::Theme;
@@ -69,6 +70,47 @@ fn flow_tint(kind: GlyphKind) -> (f32, f32) {
     }
 }
 
+/// One row of an inline embed (see [`crate::embed`]). The list holds rows of
+/// one height and paints only the rows on screen, so a picture is a stack of
+/// strips: each row paints the whole picture, moved up by its own offset and
+/// clipped to the row. `lead` is the width of the columns left of the gutter.
+fn embed_row(e: &embed::Embed, slice: usize, lead: f32, char_w: f32, theme: &Theme) -> gpui::Div {
+    // The row's left border (2px) + gutter + fold column: the code's left edge.
+    let left = lead + 2.0 + GUTTER_W + FOLD_W;
+    let indent = editor_view::col_to_px(e.indent, char_w);
+    let body = match &e.content {
+        Content::Picture { image, w, h } => div()
+            .relative()
+            .flex_none()
+            .w(px(indent + w))
+            .h(px(LINE_H))
+            .overflow_hidden()
+            .child(
+                gpui::img(image.clone())
+                    .absolute()
+                    .left(px(indent))
+                    .top(px(embed::PAD_Y - slice as f32 * LINE_H))
+                    .w(px(*w))
+                    .h(px(*h))
+                    .object_fit(gpui::ObjectFit::Fill),
+            ),
+        Content::Note(msg) => div()
+            .flex_none()
+            .pl(px(indent))
+            .whitespace_nowrap()
+            .text_size(px(ANN_PX))
+            .text_color(rgba_a(theme.muted, 0.8))
+            .child(msg.clone()),
+    };
+    div()
+        .flex()
+        .flex_row()
+        .h(px(LINE_H))
+        .items_center()
+        .child(div().w(px(left)).flex_none())
+        .child(body)
+}
+
 /// Render the editable editor for the active tab, or a centered placeholder when
 /// none is open. The surface is focusable (keys → [`JadeApp::editor_key`], text →
 /// IME `replace_text_in_range`), mouse-selectable, and overlays the autocomplete
@@ -91,7 +133,7 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
             .into_any_element();
     };
 
-    let visible_count = tab.visible_rows().len();
+    let visible_count = tab.display_rows().len();
     let default_color = theme.text;
     let flow_visible_now = app.flow_visible;
 
@@ -159,10 +201,20 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
             let caret_point = tab.caret_point();
 
             // Display → buffer row map (folds hide interior rows).
-            let visible = tab.visible_rows();
+            let visible = tab.display_rows();
 
             for di in range {
-                let Some(&i) = visible.get(di) else { break };
+                let i = match visible.get(di) {
+                    Some(&DisplayRow::Line(i)) => i,
+                    Some(&DisplayRow::Embed { row, slice }) => {
+                        let lead = if flow_visible { GLYPH_W } else { 0.0 };
+                        if let Some(e) = tab.open_embed(row) {
+                            rows.push(embed_row(e, slice, lead, char_w, &theme));
+                        }
+                        continue;
+                    }
+                    None => break,
+                };
                 let line_no = i + 1;
                 let text = tab.line(i);
                 let line_bytes = text.len();
@@ -419,6 +471,36 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
                                 cx.notify();
                             }),
                         );
+                } else if tab.embeds.contains_key(&i) {
+                    // An embed anchor is a comment line, never a block start,
+                    // so the column is free: the same chevron closes and
+                    // opens the picture. ⌥-click does every embed in the file.
+                    let closed = tab.embed_closed(i);
+                    let chev = if closed {
+                        "chevron-right"
+                    } else {
+                        "chevron-down"
+                    };
+                    let ccol = if closed { theme.accent } else { theme.muted };
+                    fold_cell = fold_cell
+                        .cursor_pointer()
+                        .debug_selector(|| format!("embed-toggle-{i}"))
+                        .child(crate::assets::ui_icon(chev, 11., ccol))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app: &mut JadeApp, ev: &MouseDownEvent, _w, cx| {
+                                if let Some(tab) = app.editor.active_tab_mut() {
+                                    if ev.modifiers.alt {
+                                        tab.toggle_all_embeds();
+                                    } else {
+                                        tab.toggle_embed(i);
+                                    }
+                                }
+                                // The closed state is a part of the project state.
+                                app.schedule_ui_save(cx);
+                                cx.notify();
+                            }),
+                        );
                 }
                 row = row.child(fold_cell);
 
@@ -656,7 +738,7 @@ pub fn render_background(app: &JadeApp, idx: usize, cx: &mut Context<JadeApp>) -
             .into_any_element();
     };
 
-    let visible_count = tab.visible_rows().len();
+    let visible_count = tab.display_rows().len();
     let default_color = theme.text;
     let list = uniform_list(
         ("code-lines-bg", idx),
@@ -669,9 +751,18 @@ pub fn render_background(app: &JadeApp, idx: usize, cx: &mut Context<JadeApp>) -
                 return rows;
             };
             let code_w = tab.max_cols as f32 * char_w + 48.0;
-            let visible = tab.visible_rows();
+            let visible = tab.display_rows();
             for di in range {
-                let Some(&i) = visible.get(di) else { break };
+                let i = match visible.get(di) {
+                    Some(&DisplayRow::Line(i)) => i,
+                    Some(&DisplayRow::Embed { row, slice }) => {
+                        if let Some(e) = tab.open_embed(row) {
+                            rows.push(embed_row(e, slice, 0.0, char_w, &theme));
+                        }
+                        continue;
+                    }
+                    None => break,
+                };
                 let text = tab.line(i);
                 let syntax = tab.highlights.get(i).map(Vec::as_slice).unwrap_or(&[]);
                 let cells =

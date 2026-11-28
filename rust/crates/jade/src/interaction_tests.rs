@@ -7348,3 +7348,56 @@ async fn log_settings_are_saved_to_the_project_directory(cx: &mut TestAppContext
         assert_eq!(app.editor.active_tab().unwrap().buffer.to_string(), source);
     });
 }
+
+/// ⌘V with a picture on the clipboard saves the file in the project, puts
+/// the embed comment above the caret line, and the editor shows the picture
+/// in rows below the comment. The chevron on the comment row closes it.
+#[gpui::test]
+async fn a_pasted_picture_becomes_an_inline_embed(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _window, cx| {
+        app.open_file(file.clone());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let lines = app.read_with(cx, |app, _| app.editor.active_tab().unwrap().line_count());
+
+    let mut png = Vec::new();
+    image::RgbaImage::new(120, 60)
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let picture = gpui::Image::from_bytes(gpui::ImageFormat::Png, png.clone());
+    let cell = cx.debug_bounds("code-cell-0").expect("the first code row");
+    cx.simulate_click(cell.center(), Modifiers::default());
+    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&picture));
+    cx.simulate_keystrokes("cmd-v");
+    cx.run_until_parked();
+
+    let name = file.file_name().unwrap().to_string_lossy().replace('.', "-");
+    let saved = dir.join(format!("docs/img/{name}-1.png"));
+    assert_eq!(std::fs::read(&saved).unwrap(), png);
+    app.read_with(cx, |app, _| {
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.line(0), format!("// ![](docs/img/{name}-1.png)"));
+        // 60 px + padding → 4 rows of 20 px.
+        assert_eq!(tab.embeds[&0].rows, 4);
+        assert_eq!(tab.display_rows().len(), lines + 1 + 4);
+    });
+
+    let toggle = cx.debug_bounds("embed-toggle-0").expect("the embed chevron");
+    cx.simulate_click(toggle.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.display_rows().len(), lines + 1);
+        // The closed state is a part of the saved project state.
+        app.save_ui_state();
+    });
+    let ui = crate::workspace_state::load(&dir);
+    assert_eq!(
+        ui.closed_embeds.get(&file.display().to_string()),
+        Some(&vec![format!("docs/img/{name}-1.png")])
+    );
+}

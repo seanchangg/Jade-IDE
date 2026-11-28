@@ -70,7 +70,12 @@ futures-util = { version = "0.3", default-features = false, features = ["std", "
 # and drawn as one textured quad (the TS putImageData→drawImage architecture) —
 # painting one quad per cell per repaint was the training-view lag. Versions
 # must unify with gpui's own `image`/`smallvec` (RenderImage::new takes both).
-image = { version = "0.25", default-features = false }
+# The explicit decoders are for inline embeds (embed.rs): the editor reads a
+# picture's size from the file header before gpui decodes the pixels.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
+# Mermaid text to SVG for inline embeds (embed.rs). Zed's own crate at the
+# gpui rev, so its `gpui` types unify with ours. License: GPL-3.0-or-later.
+mermaid_render = { git = "https://github.com/zed-industries/zed", rev = "56ab1c48257094573707ab1548bdd3b8dec6d8d8" }
 smallvec = "1"
 # Persistent run store (run_store.rs): every telemetry run's scalar/timing/
 # memory series + metadata land in <workspace>/.jade/runs.db so the training

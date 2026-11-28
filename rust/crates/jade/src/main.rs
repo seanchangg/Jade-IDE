@@ -48,6 +48,7 @@ mod debug;
 mod decorations;
 mod edit_journal;
 mod editor_view;
+mod embed;
 mod explain;
 mod find;
 mod fonts;

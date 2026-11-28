@@ -23,7 +23,7 @@
 //! outline (800ms) run on per-tab [`Debounce`]s, driven by a wake task in `app.rs`
 //! and unit-tested here in isolation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,7 @@ use lsp_types::CompletionTextEdit;
 
 use crate::decorations::flow::{self, FlowAnalysis};
 use crate::decorations::size_annotations;
+use crate::embed;
 use crate::highlight::{self, Span, TokenPalette};
 use crate::structure::{self, Symbol};
 
@@ -108,6 +109,22 @@ pub struct OpenTab {
     /// replaces this tab. The first edit clears the flag and makes the tab
     /// permanent.
     pub preview: bool,
+    /// Inline embeds by anchor row: pictures and diagrams the code viewer
+    /// shows below a comment (see [`crate::embed`]). Recomputed on every edit
+    /// alongside the highlights.
+    pub embeds: BTreeMap<usize, embed::Embed>,
+    /// Loaded embed content, kept between edits.
+    embed_cache: embed::Cache,
+}
+
+/// One row of the code list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayRow {
+    /// Buffer row `0` (0-based).
+    Line(usize),
+    /// Strip `slice` (0-based, one line height each) of the embed anchored
+    /// on buffer row `row`.
+    Embed { row: usize, slice: usize },
 }
 
 /// The longest line's width in **display** columns — the horizontal-scroll
@@ -147,7 +164,7 @@ impl OpenTab {
             (HashMap::new(), FlowAnalysis::default())
         };
         let symbols = structure::parse_symbols_for(path, text);
-        OpenTab {
+        let mut tab = OpenTab {
             path: path.to_path_buf(),
             name: path
                 .file_name()
@@ -173,7 +190,11 @@ impl OpenTab {
             max_cols: max_line_cols(text),
             scroll_top: 0,
             preview: false,
-        }
+            embeds: BTreeMap::new(),
+            embed_cache: embed::Cache::default(),
+        };
+        tab.scan_embeds(text);
+        tab
     }
 
     /// The text of line `row` (trailing `\n` stripped), as an owned String.
@@ -224,6 +245,25 @@ impl OpenTab {
         };
         self.fold_map = fold_regions(&text);
         self.max_cols = max_line_cols(&text);
+        self.scan_embeds(&text);
+    }
+
+    /// Find the embed marks in `text` and load their content. A file that is
+    /// the same on disk comes from the cache, so the per-edit cost is one
+    /// `stat` for each mark.
+    fn scan_embeds(&mut self, text: &str) {
+        // The dark palette has a light default ink.
+        let v = self.palette.variable;
+        let dark = ((v >> 16) & 0xff) + ((v >> 8) & 0xff) + (v & 0xff) > 3 * 127;
+        self.embeds = self
+            .embed_cache
+            .resolve(embed::scan(text), &self.path, dark);
+    }
+
+    /// Load the embeds again: a picture file changed on disk.
+    pub fn refresh_embeds(&mut self) {
+        let text = self.buffer.to_string();
+        self.scan_embeds(&text);
     }
 
     /// Swap the token palette (theme toggle, §4.2): rebuild the cached
@@ -303,14 +343,86 @@ impl OpenTab {
         out
     }
 
-    /// Display index of `buffer_row` in [`visible_rows`](Self::visible_rows)
+    /// The rows of the code list, in order: each visible buffer row, then the
+    /// rows of the embed anchored on it. An embed whose anchor row is hidden
+    /// in a fold is hidden too, and a closed embed has no rows.
+    pub fn display_rows(&self) -> Vec<DisplayRow> {
+        let vis = self.visible_rows();
+        if self.embeds.is_empty() {
+            return vis.into_iter().map(DisplayRow::Line).collect();
+        }
+        let closed = embed::closed_in(&self.path);
+        let mut out = Vec::with_capacity(vis.len() + 16);
+        for row in vis {
+            out.push(DisplayRow::Line(row));
+            if let Some(e) = self.embeds.get(&row).filter(|e| !closed.contains(&e.id)) {
+                out.extend((0..e.rows).map(|slice| DisplayRow::Embed { row, slice }));
+            }
+        }
+        out
+    }
+
+    /// Display index of `buffer_row` in [`display_rows`](Self::display_rows)
     /// (the nearest visible row at/before it when hidden).
     pub fn display_row(&self, buffer_row: usize) -> usize {
         let vis = self.visible_rows();
-        match vis.binary_search(&buffer_row) {
+        let i = match vis.binary_search(&buffer_row) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
+        };
+        let Some(&at) = vis.get(i) else {
+            return i;
+        };
+        if self.embeds.is_empty() {
+            return i;
         }
+        // Embed rows above: each open embed on a visible anchor before this row.
+        let closed = embed::closed_in(&self.path);
+        let above: usize = self
+            .embeds
+            .range(..at)
+            .filter(|(anchor, e)| !closed.contains(&e.id) && vis.binary_search(anchor).is_ok())
+            .map(|(_, e)| e.rows)
+            .sum();
+        i + above
+    }
+
+    /// Whether the user closed the embed anchored on `row`.
+    pub fn embed_closed(&self, row: usize) -> bool {
+        self.embeds
+            .get(&row)
+            .is_some_and(|e| embed::closed_in(&self.path).contains(&e.id))
+    }
+
+    /// The embed anchored on `row`, when the user has not closed it.
+    pub fn open_embed(&self, row: usize) -> Option<&embed::Embed> {
+        self.embeds.get(&row).filter(|_| !self.embed_closed(row))
+    }
+
+    /// Close the embed anchored on `row`, or open it again. The state goes
+    /// to the process store ([`embed::set_closed`]), so each pane that shows
+    /// this file follows.
+    pub fn toggle_embed(&mut self, row: usize) {
+        let Some(id) = self.embeds.get(&row).map(|e| e.id.clone()) else {
+            return;
+        };
+        let mut closed = embed::closed_in(&self.path);
+        if !closed.remove(&id) {
+            closed.insert(id);
+        }
+        embed::set_closed(&self.path, closed);
+    }
+
+    /// Close every embed in the file, or open them all when all are closed.
+    pub fn toggle_all_embeds(&mut self) {
+        let closed = embed::closed_in(&self.path);
+        let all_closed = self.embeds.values().all(|e| closed.contains(&e.id));
+        let next = if all_closed {
+            Default::default()
+        } else {
+            self.embeds.values().map(|e| e.id.clone()).collect()
+        };
+        embed::set_closed(&self.path, next);
     }
 
     /// Unfold any folded region hiding `row` (caret auto-unfold: the caret must
@@ -1861,6 +1973,38 @@ mod fold_tests {
         let m = fold_regions("int a; // {\nchar c = '{';\n/* { */\nvoid f() {\nint b;\n}\n");
         assert_eq!(m.len(), 1);
         assert_eq!(m.get(&3), Some(&5));
+    }
+
+    #[test]
+    fn an_embed_adds_display_rows_until_the_user_closes_it() {
+        let src = "// ```mermaid\n// flowchart LR\n//   A --> B\n// ```\nint x;\n// ![a](gone.png)\nint y;\n";
+        let mut t = OpenTab::from_text(&PathBuf::from("/x/embed-rows.cpp"), src, TokenPalette::jade_dark());
+        let n = t.embeds[&3].rows;
+        assert!(n > 1, "the diagram takes more than one row");
+        // The missing file is one note row.
+        assert_eq!(t.embeds[&5].rows, 1);
+        let rows = t.display_rows();
+        assert_eq!(rows.len(), t.line_count() + n + 1);
+        assert_eq!(rows[3], DisplayRow::Line(3));
+        assert_eq!(rows[4], DisplayRow::Embed { row: 3, slice: 0 });
+        assert_eq!(rows[4 + n], DisplayRow::Line(4));
+        assert_eq!(t.display_row(3), 3);
+        assert_eq!(t.display_row(4), 4 + n);
+        assert_eq!(t.display_row(6), 6 + n + 1);
+
+        t.toggle_embed(3);
+        assert_eq!(t.display_rows().len(), t.line_count() + 1);
+        assert_eq!(t.display_row(4), 4);
+        // The closed state follows the block through an edit above it.
+        t.buffer.set_caret(0);
+        t.buffer.insert_text("int w;\n");
+        t.on_edited(0);
+        assert!(t.open_embed(4).is_none() && t.embeds.contains_key(&4));
+
+        t.toggle_all_embeds();
+        assert_eq!(t.display_rows().len(), t.line_count());
+        t.toggle_all_embeds();
+        assert_eq!(t.display_rows().len(), t.line_count() + n + 1);
     }
 
     #[test]

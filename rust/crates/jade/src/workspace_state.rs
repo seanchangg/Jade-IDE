@@ -100,6 +100,11 @@ pub struct WorkspaceUi {
     /// or detection did not run yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedded: Option<jade_build::EmbeddedSettings>,
+    /// The inline embeds the user closed: source file path → embed ids
+    /// ([`crate::embed::Embed::id`]). Always serialized, for the same reason
+    /// as `timer_groups`: an absent key would erase the saved state.
+    #[serde(default)]
+    pub closed_embeds: HashMap<String, Vec<String>>,
 }
 
 /// One split pane: its tab set, active tab, and Markdown view mode.
@@ -149,6 +154,7 @@ const OWNED_KEYS: &[&str] = &[
     "focusedPane",
     "formatStyle",
     "embedded",
+    "closedEmbeds",
 ];
 
 /// Load Jade's UI state for a workspace (`ui` key), or the default on any error.
@@ -234,6 +240,10 @@ mod tests {
         let path = tmp("rt");
         let ui = WorkspaceUi {
             counter_events: Vec::new(),
+            closed_embeds: HashMap::from([(
+                "/p/a.cpp".to_string(),
+                vec!["diagram:0".to_string(), "docs/img/a.png".to_string()],
+            )]),
             open_tabs: vec![
                 TabState {
                     path: "/p/a.cpp".into(),

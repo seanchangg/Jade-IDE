@@ -1233,6 +1233,7 @@ impl JadeApp {
         // benchmarks, ai toggle. Restored after a workspace opens. Saves
         // merge-preserve any stickyNotes the Electron app left in the file.
         let ui = crate::workspace_state::load(&deps.workspace_root);
+        crate::embed::load_closed(&ui.closed_embeds);
 
         let mut editor = EditorState::new(TokenPalette::jade_dark());
         // Preserve the --file/--project seeding as the initially open tab: open it
@@ -1722,6 +1723,13 @@ impl JadeApp {
                 // Clean tabs follow the disk, so a CSV a benchmark just
                 // rewrote shows its new rows without a reopen.
                 let reloaded = self.editor.reload_clean_from_disk();
+                // A picture file an embed shows can be the file that changed.
+                let parked = self.panes.iter_mut().filter_map(|p| p.editor.as_mut());
+                for editor in std::iter::once(&mut self.editor).chain(parked) {
+                    for tab in editor.tabs.iter_mut().filter(|t| !t.embeds.is_empty()) {
+                        tab.refresh_embeds();
+                    }
+                }
                 if !reloaded.is_empty() {
                     self.active_file = self.editor.active_path();
                     self.refresh_embedded_project();
@@ -3518,6 +3526,7 @@ impl JadeApp {
         // Restore this folder's persisted `ui` blob (§1.2), same fields startup
         // reads: breakpoints / benchmarks / ai toggle / terminal visibility.
         let ui = crate::workspace_state::load(&dir);
+        crate::embed::load_closed(&ui.closed_embeds);
         self.breakpoints = crate::debug::Breakpoints::from_map(ui.breakpoints.clone());
         self.benchmarks = ui.benchmarks.clone();
         if !ui.counter_events.is_empty() {
@@ -5970,12 +5979,63 @@ impl JadeApp {
     }
 
     fn editor_paste(&mut self, cx: &mut Context<Self>) {
-        let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        // A picture on the clipboard (a screenshot) becomes a file in the
+        // project and an embed comment on the line above the caret.
+        let picture = item.entries().iter().find_map(|e| match e {
+            gpui::ClipboardEntry::Image(image) => Some(image.clone()),
+            _ => None,
+        });
+        if let Some(image) = picture {
+            self.paste_picture(&image, cx);
+            return;
+        }
+        let Some(text) = item.text() else {
             return;
         };
         self.journal_action = Some(crate::edit_journal::Action::Paste);
         let r = self.with_edit(|b| b.insert_text(&text));
         self.after_edit(r, cx);
+    }
+
+    /// Save a clipboard picture as `docs/img/<file>-<n>.<ext>` in the project
+    /// and put the embed comment for it on a new line above the caret line,
+    /// at that line's indent. The editor then shows the picture below the
+    /// comment (see [`crate::embed`]).
+    fn paste_picture(&mut self, image: &gpui::Image, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor.active_tab() else {
+            return;
+        };
+        let root = self.workspace_root.clone();
+        let ext = crate::embed::extension_for(image.format);
+        let path = crate::embed::paste_path(&root, &tab.name, ext);
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| std::fs::write(&path, &image.bytes));
+        if let Err(e) = written {
+            self.status_line(&format!("[jade] Could not save the picture: {e}"));
+            return;
+        }
+        let Some(tab) = self.editor.active_tab() else {
+            return;
+        };
+        let target = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
+        let row = tab.caret_point().row;
+        let line = tab.line(row);
+        let indent = &line[..line.len() - line.trim_start().len()];
+        let leader = crate::embed::comment_leader(&tab.path);
+        let comment = format!("{indent}{leader} ![]({target})\n");
+        let line_start = tab.buffer.point_to_offset(jade_buffer::Point::new(row, 0));
+        self.journal_action = Some(crate::edit_journal::Action::Paste);
+        let r = self.with_edit(|b| {
+            b.set_caret(line_start);
+            b.insert_text(&comment)
+        });
+        self.after_edit(r, cx);
+        self.status_line(&format!("[jade] Saved the picture as {target}"));
     }
 
     // ── Mouse ─────────────────────────────────────────────────────────────────
@@ -7572,6 +7632,7 @@ impl JadeApp {
             breakpoints: self.breakpoints.to_map(),
             benchmarks: self.benchmarks.clone(),
             counter_events: self.counters.events.clone(),
+            closed_embeds: crate::embed::closed_below(&self.workspace_root),
             ai_completion_enabled: Some(self.ai_completion_enabled),
             timer_groups: self.timer_groups.defs().to_vec(),
             mode: Some(
