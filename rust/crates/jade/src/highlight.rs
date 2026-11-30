@@ -313,6 +313,65 @@ pub const PYTHON_HIGHLIGHT_QUERY: &str = r##"
 ] @delimiter
 "##;
 
+/// The Go highlight query (docs/go-mode.md). Same architecture as the C++
+/// one: captures map onto the existing [`TokenPalette`]. The grammar already
+/// tells a type name (`type_identifier`) from a value name, so no name
+/// convention is necessary.
+pub const GO_HIGHLIGHT_QUERY: &str = r##"
+; ── Comments / strings / numbers ──
+(comment) @comment
+(interpreted_string_literal) @string
+(raw_string_literal) @string
+(rune_literal) @string
+(int_literal) @number
+(float_literal) @number
+(imaginary_literal) @number
+
+; ── Constants ──
+(true) @constant
+(false) @constant
+(nil) @constant
+(iota) @constant
+(const_spec name: (identifier) @constant)
+
+; ── Functions ──
+(function_declaration name: (identifier) @function)
+(method_declaration name: (field_identifier) @function)
+(method_elem name: (field_identifier) @function)
+(call_expression function: (identifier) @function)
+(call_expression function: (selector_expression field: (field_identifier) @function))
+; A builtin name is a function only as the callee of a call. A variable or a
+; parameter with the same name (`max := 0`) has no color.
+(call_expression
+  function: (identifier) @function.builtin
+  (#any-of? @function.builtin
+    "append" "cap" "clear" "close" "complex" "copy" "delete" "imag" "len"
+    "make" "max" "min" "new" "panic" "print" "println" "real" "recover"))
+
+; ── Types ──
+(type_identifier) @type
+(package_clause (package_identifier) @type)
+
+; ── Keywords ──
+[
+  "break" "case" "chan" "const" "continue" "default" "defer" "else"
+  "fallthrough" "for" "func" "go" "goto" "if" "import" "interface" "map"
+  "package" "range" "return" "select" "struct" "switch" "type" "var"
+] @keyword
+
+; ── Operators / punctuation ──
+[
+  "+" "-" "*" "/" "%" "&" "|" "^" "<<" ">>" "&^"
+  "+=" "-=" "*=" "/=" "%=" "&=" "|=" "^=" "<<=" ">>=" "&^="
+  "&&" "||" "<-" "++" "--" "==" "<" ">" "=" "!" "~"
+  "!=" "<=" ">=" ":=" "..."
+] @operator
+
+[
+  "(" ")" "{" "}" "[" "]" "," "." ":" ";"
+] @delimiter
+"##;
+
 /// Which tree-sitter grammar highlights a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grammar {
@@ -322,6 +381,8 @@ pub enum Grammar {
     Verilog,
     /// Python 3.
     Python,
+    /// Go.
+    Go,
 }
 
 /// The grammar for a path, or `None` for plain text.
@@ -333,6 +394,7 @@ pub fn grammar_for(path: &Path) -> Option<Grammar> {
         ) => Some(Grammar::Cpp),
         Some("v" | "sv" | "svh" | "vh") => Some(Grammar::Verilog),
         Some("py" | "pyi") => Some(Grammar::Python),
+        Some("go") => Some(Grammar::Go),
         _ => None,
     }
 }
@@ -346,9 +408,10 @@ pub fn indent_lang_for(path: &Path) -> jade_buffer::IndentLang {
         Some(Grammar::Cpp) => IndentLang::CFamily,
         Some(Grammar::Verilog) => IndentLang::Verilog,
         Some(Grammar::Python) => IndentLang::Python,
+        Some(Grammar::Go) => IndentLang::CFamily,
         None => match ext_lower(path).as_deref() {
             Some(
-                "rs" | "js" | "jsx" | "ts" | "tsx" | "java" | "cs" | "go" | "json" | "swift" | "kt",
+                "rs" | "js" | "jsx" | "ts" | "tsx" | "java" | "cs" | "json" | "swift" | "kt",
             ) => IndentLang::CFamily,
             _ => IndentLang::None,
         },
@@ -409,6 +472,11 @@ impl Highlighter {
         )
     }
 
+    /// Build the Go highlighter.
+    pub fn new_go(palette: TokenPalette) -> Result<Self, tree_sitter::QueryError> {
+        Self::new(tree_sitter_go::LANGUAGE.into(), GO_HIGHLIGHT_QUERY, palette)
+    }
+
     /// Build the highlighter that matches `path`, or `None` for plain text or
     /// a query-compile failure.
     pub fn for_path(path: &Path, palette: TokenPalette) -> Option<Self> {
@@ -416,6 +484,7 @@ impl Highlighter {
             Grammar::Cpp => Self::new_cpp(palette).ok(),
             Grammar::Verilog => Self::new_verilog(palette).ok(),
             Grammar::Python => Self::new_python(palette).ok(),
+            Grammar::Go => Self::new_go(palette).ok(),
         }
     }
 
@@ -703,9 +772,61 @@ mod tests {
         assert_eq!(color_of(&spans, text, 3, "y"), None);
     }
 
+    /// The Go query must compile against its grammar.
+    #[test]
+    fn go_query_compiles() {
+        let h = Highlighter::new_go(TokenPalette::jade_dark());
+        assert!(h.is_ok(), "{:?}", h.err());
+    }
+
+    #[test]
+    fn go_keywords_types_and_literals() {
+        let text = "// Package geo\npackage geo\n\nconst Limit = 3\n\ntype Point struct {\n\tX float64\n}\n\nfunc (p *Point) Norm() float64 {\n\ts := fmt.Sprintf(\"%v\", len(`raw`))\n\tdefer close(nil)\n\treturn 0.5\n}\n";
+        let p = TokenPalette::jade_dark();
+        let h = Highlighter::new_go(p).unwrap();
+        let spans = h.highlight(text);
+        assert_eq!(color_of(&spans, text, 0, "// Package geo"), Some(p.comment));
+        assert_eq!(color_of(&spans, text, 1, "package"), Some(p.keyword));
+        assert_eq!(color_of(&spans, text, 3, "Limit"), Some(p.constant));
+        assert_eq!(color_of(&spans, text, 3, "3"), Some(p.number));
+        assert_eq!(color_of(&spans, text, 5, "type"), Some(p.keyword));
+        assert_eq!(color_of(&spans, text, 5, "Point"), Some(p.types));
+        assert_eq!(color_of(&spans, text, 5, "struct"), Some(p.keyword));
+        assert_eq!(color_of(&spans, text, 6, "float64"), Some(p.types));
+        assert_eq!(color_of(&spans, text, 9, "func"), Some(p.keyword));
+        assert_eq!(color_of(&spans, text, 9, "Norm"), Some(p.function));
+        assert_eq!(color_of(&spans, text, 10, "Sprintf"), Some(p.function));
+        assert_eq!(color_of(&spans, text, 10, "\"%v\""), Some(p.string));
+        assert_eq!(color_of(&spans, text, 10, "len"), Some(p.function));
+        assert_eq!(color_of(&spans, text, 10, "`raw`"), Some(p.string));
+        assert_eq!(color_of(&spans, text, 10, ":="), Some(p.operator));
+        assert_eq!(color_of(&spans, text, 11, "defer"), Some(p.keyword));
+        assert_eq!(color_of(&spans, text, 11, "nil"), Some(p.constant));
+        assert_eq!(color_of(&spans, text, 12, "0.5"), Some(p.number));
+        // A plain variable has no color.
+        assert_eq!(color_of(&spans, text, 10, "s"), None);
+    }
+
+    #[test]
+    fn go_builtin_names_color_only_as_callees() {
+        let text = "package p\n\nfunc f(len int) int {\n\tmax := 0\n\treturn max + len\n}\n\nfunc g(x []int) int {\n\treturn len(x)\n}\n";
+        let p = TokenPalette::jade_dark();
+        let h = Highlighter::new_go(p).unwrap();
+        let spans = h.highlight(text);
+        // A parameter and a variable with a builtin name have no color.
+        assert_eq!(color_of(&spans, text, 2, "len"), None);
+        assert_eq!(color_of(&spans, text, 3, "max"), None);
+        assert_eq!(color_of(&spans, text, 4, "max"), None);
+        assert_eq!(color_of(&spans, text, 4, "len"), None);
+        // A call of the builtin keeps the function color.
+        assert_eq!(color_of(&spans, text, 8, "len"), Some(p.function));
+    }
+
     #[test]
     fn grammar_dispatch_by_path() {
         assert_eq!(grammar_for(Path::new("train.py")), Some(Grammar::Python));
+        assert_eq!(grammar_for(Path::new("main.go")), Some(Grammar::Go));
+        assert_eq!(indent_lang_for(Path::new("main.go")), jade_buffer::IndentLang::CFamily);
         assert!(!is_cpp_family(Path::new("train.py")));
         assert_eq!(grammar_for(Path::new("a.cpp")), Some(Grammar::Cpp));
         assert_eq!(grammar_for(Path::new("a.metal")), Some(Grammar::Cpp));

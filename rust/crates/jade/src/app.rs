@@ -67,6 +67,7 @@ pub mod project_log;
 
 use crate::ai_prefs::AiPrefs;
 use crate::clang_format::{self, FormatStyle};
+use crate::side_lsp::{SideServer, SideSession};
 use crate::editor_view::{self, EditorState};
 use crate::explain::{AskPrompt, ExplainCard, Selected};
 use crate::note_popup::{NoteKey, NoteState};
@@ -246,6 +247,9 @@ pub enum AppEvent {
     BuildOutput(String),
     /// A build finished (success or failure).
     BuildDone(BuildResult),
+    /// A Go build finished (docs/go-mode.md). `id` is the build number, so a
+    /// build that Stop or a project switch cancelled has no effect.
+    GoBuildDone { id: u64, res: BuildResult },
     /// A wave-panel background result: testbench done, dump loaded.
     Wave(crate::wave::WaveEvent),
     /// An Instruments `.trace` export finished (or failed) for the popup
@@ -280,14 +284,15 @@ pub enum AppEvent {
         handle: Arc<LspHandle>,
         sync_kind: TextDocumentSyncKind,
     },
-    /// The Python language server finished its initialize handshake
-    /// (docs/python-mode.md).
-    PyLspReady {
+    /// A side language server (Python, Go) finished its initialize handshake
+    /// (docs/python-mode.md, docs/go-mode.md).
+    SideLspReady {
+        server: SideServer,
         handle: Arc<LspHandle>,
         sync_kind: TextDocumentSyncKind,
     },
-    /// An event of the Python language server.
-    PyLsp(LspEvent),
+    /// An event of a side language server.
+    SideLsp(SideServer, LspEvent),
     /// A clangd event: `Ready` / `Diagnostics{path,…}` / `Exited` (E2).
     Lsp(LspEvent),
     /// A completion response arrived for request `generation`, anchored at the
@@ -735,12 +740,11 @@ pub struct JadeApp {
     lsp_sync_kind: TextDocumentSyncKind,
     /// True once initialize has been kicked off (so we do it once per workspace).
     pub(crate) lsp_init_started: bool,
-    /// Live Python language server handle (pylsp or pyright), once a `.py`
-    /// file opened and the machine has a server (docs/python-mode.md).
-    py_lsp: Option<Arc<LspHandle>>,
-    py_lsp_sync_kind: TextDocumentSyncKind,
-    /// True once the Python server start ran (one time for each workspace).
-    py_lsp_init_started: bool,
+    /// The side language servers (Python, Go), one session for each
+    /// [`SideServer`] in table order. A session starts when the first file of
+    /// its language opens and the machine has a server
+    /// (docs/python-mode.md, docs/go-mode.md).
+    side_lsp: [SideSession; 2],
     /// The jade include dir passed to clangd as a fallback `-I`, if it exists.
     lsp_include: Option<PathBuf>,
     /// Autocomplete popup (E2). `Some` when visible.
@@ -804,6 +808,8 @@ pub struct JadeApp {
     /// Set after the first "no clang-format on this machine" notice, so a run
     /// of saves does not repeat it.
     clang_format_warned: bool,
+    /// True once the status line said that the machine has no gofmt.
+    gofmt_warned: bool,
 
     // ── Embedded mode (docs/embedded-mode.md §2.3) ───────────────────────────
     /// Board, port, and monitor settings for an embedded project. Per
@@ -990,6 +996,21 @@ pub struct JadeApp {
     /// The run in progress, or the last one, is a Python file
     /// (docs/python-mode.md): its stderr is a traceback, not sanitizer text.
     pub python_run: bool,
+    /// The run in progress, or the last one, is a Go program
+    /// (docs/go-mode.md): its stderr can have a panic trace.
+    pub go_run: bool,
+    /// The Go file that Run builds at this time. The executable starts when
+    /// the build is done.
+    go_run_pending: Option<PathBuf>,
+    /// The result of the last Go build. It is not in `last_build`, so that Run
+    /// on a C++ file never starts a Go program.
+    pub go_last_build: Option<BuildResult>,
+    /// The number of the newest Go build. Stop and a project switch add one,
+    /// so the result of an earlier build is ignored.
+    pub(crate) go_build_id: u64,
+    /// The line of the first test failure that the Go test run printed for
+    /// the active file (`sum_test.go:7: message`).
+    go_test_failure: Option<u32>,
     last_sanitize: bool,
     last_instrument: bool,
     pub last_run: Option<RunStatus>,
@@ -1413,9 +1434,7 @@ impl JadeApp {
 
             lsp: None,
             lsp_sync_kind: TextDocumentSyncKind::FULL,
-            py_lsp: None,
-            py_lsp_sync_kind: TextDocumentSyncKind::FULL,
-            py_lsp_init_started: false,
+            side_lsp: Default::default(),
             lsp_init_started: false,
             lsp_include,
             completion: None,
@@ -1461,6 +1480,7 @@ impl JadeApp {
                 .unwrap_or_default(),
             format_menu_open: false,
             clang_format_warned: false,
+            gofmt_warned: false,
             embedded: ui.embedded.clone(),
             embedded_project: None,
             embedded_driver: None,
@@ -1512,6 +1532,11 @@ impl JadeApp {
             debugging: false,
             last_build: None,
             python_run: false,
+            go_run: false,
+            go_run_pending: None,
+            go_last_build: None,
+            go_build_id: 0,
+            go_test_failure: None,
             last_sanitize: false,
             last_instrument: false,
             last_run: None,
@@ -1632,7 +1657,7 @@ impl JadeApp {
         app.refresh_embedded_project();
         if let Some(path) = app.editor.active_path() {
             app.ensure_lsp();
-            app.ensure_py_lsp(&path);
+            app.ensure_side_lsp(&path);
             app.lsp_did_open(&path);
         }
         app.refresh_stored_runs();
@@ -1661,6 +1686,7 @@ impl JadeApp {
             }
             AppEvent::BuildOutput(line) => push_output(&mut self.output, &line),
             AppEvent::BuildDone(res) => self.on_build_done(res),
+            AppEvent::GoBuildDone { id, res } => self.on_go_build_done(id, res),
             AppEvent::Log(ev) => self.on_log_event(ev),
             AppEvent::Run(ev) => self.on_run_event(ev),
             AppEvent::RunDone(res) => self.on_run_done(res),
@@ -1752,8 +1778,12 @@ impl JadeApp {
             }
             AppEvent::LspReady { handle, sync_kind } => self.on_lsp_ready(handle, sync_kind),
             AppEvent::Lsp(ev) => self.on_lsp_event(ev),
-            AppEvent::PyLspReady { handle, sync_kind } => self.on_py_lsp_ready(handle, sync_kind),
-            AppEvent::PyLsp(ev) => self.on_py_lsp_event(ev),
+            AppEvent::SideLspReady {
+                server,
+                handle,
+                sync_kind,
+            } => self.on_side_lsp_ready(server, handle, sync_kind),
+            AppEvent::SideLsp(server, ev) => self.on_side_lsp_event(server, ev),
             AppEvent::Completion {
                 generation,
                 items,
@@ -2165,6 +2195,34 @@ impl JadeApp {
 
     fn on_build_done(&mut self, res: BuildResult) {
         self.building = false;
+        self.report_build(&res);
+        // An embedded build has its own follow-up: the size report, the
+        // clangd index, and the Run chain (docs/embedded-mode.md §3.7).
+        if let Some((root, driver)) = self.embedded_build_root.take() {
+            self.on_embedded_build_done(root, driver, res);
+            return;
+        }
+        self.last_build = Some(res);
+    }
+
+    /// A Go build is done (docs/go-mode.md). The result stays apart from
+    /// `last_build`. When Run started the build, the program starts now.
+    fn on_go_build_done(&mut self, id: u64, res: BuildResult) {
+        if id != self.go_build_id {
+            return; // Stop or a project switch cancelled this build
+        }
+        self.building = false;
+        self.report_build(&res);
+        let run = self.go_run_pending.take();
+        self.go_last_build = Some(res);
+        if let Some(file) = run {
+            self.launch_go(file);
+        }
+    }
+
+    /// Show the result of a build: the status line, the toast, and one
+    /// output line for each error.
+    fn report_build(&mut self, res: &BuildResult) {
         let ms = res.duration.as_millis();
         if res.success {
             self.status_line(&format!("[jade] Build succeeded ({ms}ms)"));
@@ -2198,18 +2256,19 @@ impl JadeApp {
                 );
             }
         }
-        // An embedded build has its own follow-up: the size report, the
-        // clangd index, and the Run chain (docs/embedded-mode.md §3.7).
-        if let Some((root, driver)) = self.embedded_build_root.take() {
-            self.on_embedded_build_done(root, driver, res);
-            return;
-        }
-        self.last_build = Some(res);
     }
 
     fn on_run_event(&mut self, ev: RunEvent) {
         match ev {
-            RunEvent::Output(s) => push_output(&mut self.output, &s),
+            RunEvent::Output(s) => {
+                // A Go test prints a failure as `sum_test.go:7: message`.
+                if self.go_run && self.go_test_failure.is_none() {
+                    if let Some(file) = self.active_file.as_deref() {
+                        self.go_test_failure = jade_build::go::test_failure_line(&s, file);
+                    }
+                }
+                push_output(&mut self.output, &s)
+            }
             RunEvent::Memory(m) => {
                 if let Some(sample) = self.mem.apply(&m) {
                     // Keep the Memory chart moving (deliverable §6).
@@ -2360,10 +2419,20 @@ impl JadeApp {
                     jade_build::python::traceback_frame(san, &self.workspace_root)
                         .filter(|(file, _)| self.active_file.as_deref() == Some(file.as_path()))
                         .map(|(_, line)| line)
+                } else if self.go_run {
+                    // The panic frame in the active file, if there is one.
+                    self.active_file
+                        .as_deref()
+                        .and_then(|file| jade_build::go::panic_frame(san, file))
                 } else {
                     parse_error_line(san)
                 };
             }
+        }
+        // A failed Go test has no panic: its first failure line is the mark.
+        let test_failure = self.go_test_failure.take();
+        if self.go_run && res.exit_code != 0 && self.error_line.is_none() {
+            self.error_line = test_failure;
         }
         if res.exit_code == 0 {
             self.status_line(&format!("[jade] Exited with code 0 ({ms}ms)"));
@@ -2377,8 +2446,11 @@ impl JadeApp {
             self.status_line("[jade] Memory tracked via malloc interposer");
         }
         // Push the sanitizer summary lines to the output panel (deliverable §3).
-        // The stderr of a Python run is already there, line by line.
-        if let Some(san) = res.sanitizer_output.as_ref().filter(|_| !self.python_run) {
+        // The stderr of a Python or Go run is already there, line by line. A
+        // program that did not start has only this text (the start error).
+        let started = res.exit_code != -1 || res.signal.is_some();
+        let streamed = (self.python_run || self.go_run) && started;
+        if let Some(san) = res.sanitizer_output.as_ref().filter(|_| !streamed) {
             for line in san.lines().take(60) {
                 push_output(&mut self.output, line);
             }
@@ -2786,7 +2858,91 @@ impl JadeApp {
             self.start_python_check(file);
             return;
         }
+        if let Some(file) = self.go_file() {
+            self.start_go_build(file, false);
+            return;
+        }
         self.start_build(Vec::new(), false, false);
+    }
+
+    /// The active file, when Build and Run handle it as Go (docs/go-mode.md):
+    /// a `.go` file in software mode, outside an embedded project.
+    pub fn go_file(&self) -> Option<PathBuf> {
+        if self.mode == AppMode::Hardware || self.embedded_project.is_some() {
+            return None;
+        }
+        self.active_file.clone().filter(|f| jade_build::go::is_go(f))
+    }
+
+    /// Build for a Go file: `go build` on its package (`go test -c` for a
+    /// test file). The result comes back as a `BuildDone`, so the errors, the
+    /// toast, and the project log are the same as for a C++ build. With
+    /// `then_run`, the executable starts after a build that has no errors.
+    fn start_go_build(&mut self, file: PathBuf, then_run: bool) {
+        if self.building {
+            return;
+        }
+        self.building = true;
+        self.go_run_pending = then_run.then(|| file.clone());
+        self.go_build_id += 1;
+        let id = self.go_build_id;
+        self.output_visible = true;
+        self.bottom_closing = false;
+        self.bottom_view = BottomView::Output;
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.status_line(&format!("[jade] Building {name}..."));
+
+        let root = self.python_root(&file);
+        let tx = self.app_tx.clone();
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let ftx = tx.clone();
+        self.runtime.spawn(async move {
+            while let Some(line) = out_rx.recv().await {
+                let _ = ftx.send(AppEvent::BuildOutput(line));
+            }
+        });
+        self.runtime.spawn(async move {
+            let res = jade_build::go::build(&file, &root, &out_tx).await;
+            drop(out_tx);
+            let _ = tx.send(AppEvent::GoBuildDone { id, res });
+        });
+    }
+
+    /// Run for a Go file, after its build: start the executable of the last
+    /// build. A test file runs its tests with `-test.v`. A package that is
+    /// not `main` has no executable, and the status line says so.
+    fn launch_go(&mut self, file: PathBuf) {
+        let Some(build) = self.go_last_build.as_ref().filter(|b| b.success) else {
+            return; // the build errors are already in the output panel
+        };
+        let Some(exe) = build.executable.clone() else {
+            self.status_line("[jade] This package is not `main`: there is no program to run");
+            return;
+        };
+        if self.running || self.discovery_active {
+            return;
+        }
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let test = jade_build::go::is_test_file(&file);
+        let cfg = RunConfig {
+            executable: exe,
+            args: if test { vec!["-test.v".to_string()] } else { Vec::new() },
+            enable_sanitizers: false,
+            enable_instrumentation: false,
+            cwd: build.project_root.clone(),
+            // A Go program has its own allocator: the malloc interposer
+            // would report only the Go runtime.
+            plain: true,
+        };
+        let shown = if test { format!("go test {name}") } else { format!("go run {name}") };
+        self.begin_run(&name, &shown, cfg);
+        self.go_run = true;
     }
 
     /// The active file, when Build and Run handle it as Python
@@ -2801,7 +2957,7 @@ impl JadeApp {
             .filter(|f| jade_build::python::is_python(f))
     }
 
-    /// The directory that a Python file runs from: the workspace, or the
+    /// The directory that a Python or Go file runs from: the workspace, or the
     /// directory of a file that is outside the workspace.
     fn python_root(&self, file: &Path) -> PathBuf {
         if file.starts_with(&self.workspace_root) {
@@ -2958,6 +3114,14 @@ impl JadeApp {
             self.launch_python(file);
             return false;
         }
+        // A Go file builds first, then runs (docs/go-mode.md). The Go build
+        // cache makes a build with no changes fast.
+        if let Some(file) = self.go_file() {
+            if !(self.running || self.discovery_active) {
+                self.start_go_build(file, true);
+            }
+            return false;
+        }
         if self.last_build.is_none() {
             self.status_line("[jade] Build first");
             return false;
@@ -3022,6 +3186,8 @@ impl JadeApp {
     fn begin_run(&mut self, name: &str, shown: &str, cfg: RunConfig) {
         self.running = true;
         self.python_run = false;
+        self.go_run = false;
+        self.go_test_failure = None;
         self.run_started = Some(Instant::now()); // drive the live SPEED tick
         self.error_line = None; // clear any prior run's error line
         self.training.clear(); // fresh charts per run (compare via RUNS overlays)
@@ -3097,6 +3263,11 @@ impl JadeApp {
         if self.python_file().is_some() {
             // docs/python-mode.md: no debugger for Python in the first pass.
             self.status_line("[jade] Debug does not apply to a Python file");
+            return false;
+        }
+        if self.go_file().is_some() {
+            // docs/go-mode.md: no debugger for Go in the first pass.
+            self.status_line("[jade] Debug does not apply to a Go file");
             return false;
         }
         if self.active_file.is_none() {
@@ -3221,6 +3392,9 @@ impl JadeApp {
             });
         }
         self.building = false;
+        // A Go build that is in progress has no effect when it ends.
+        self.go_run_pending = None;
+        self.go_build_id += 1;
         self.running = false;
         self.debugging = false;
         self.debug.status = crate::debug::DebugStatus::Idle;
@@ -3413,7 +3587,7 @@ impl JadeApp {
         self.dismiss_popups();
         self.pending_editor_focus = true; // caret + keys live immediately
         self.ensure_lsp();
-        self.ensure_py_lsp(path);
+        self.ensure_side_lsp(path);
         self.lsp_did_open(path);
     }
 
@@ -3499,8 +3673,11 @@ impl JadeApp {
         // re-initializes lazily on the first file open (clangd is per-workspace).
         self.lsp = None;
         self.lsp_init_started = false;
-        self.py_lsp = None;
-        self.py_lsp_init_started = false;
+        self.side_lsp = Default::default();
+        // A Go build of the prior workspace has no effect when it ends.
+        self.go_run_pending = None;
+        self.go_last_build = None;
+        self.go_build_id += 1;
 
         self.workspace_root = dir.clone();
         self.workspace_opened = true;
@@ -4775,7 +4952,7 @@ pub(crate) fn lsp_eligible(path: &Path) -> bool {
 }
 
 /// Files that get AI ghost text (§4.11 `LANGUAGES`): cpp/c/metal/objective-c plus
-/// python/js/ts/shell. Broader than [`lsp_eligible`] (which is clangd-only).
+/// python/go/js/ts/shell. Broader than [`lsp_eligible`] (which is clangd-only).
 /// `JADE_GHOST_LOG=1`: trace every ghost-pipeline decision to stderr, so a
 /// "no ghost text" report can say exactly which stage killed the suggestion
 /// (gate, stale generation, empty model output, post-process suppression).
@@ -4807,6 +4984,7 @@ fn ghost_eligible(path: &Path) -> bool {
                 | "mm"
                 | "metal"
                 | "py"
+                | "go"
                 | "js"
                 | "jsx"
                 | "ts"
@@ -5767,7 +5945,7 @@ impl JadeApp {
 
     // ── Save / undo / redo / clipboard ────────────────────────────────────────
 
-    /// ⌘S: run clang-format when the file qualifies, write the buffer to disk,
+    /// ⌘S: run clang-format or gofmt when the file qualifies, write the buffer to disk,
     /// mark saved, notify clangd.
     pub fn editor_save(&mut self, cx: &mut Context<Self>) {
         let Some((path, mut text)) = self
@@ -5799,12 +5977,13 @@ impl JadeApp {
         }
     }
 
-    /// The clang-format half of ⌘S. Runs the active buffer through
-    /// clang-format ([`clang_format::format_text`]) and, when the text changes,
-    /// replaces the buffer in one undo step, keeps the caret on the same code,
-    /// and resyncs clangd with the full text. Returns the text to write, or
-    /// `None` when the buffer is unchanged (no config, no binary, no edits, or
-    /// a clang-format error, which the status line reports).
+    /// The format half of ⌘S. Runs the active buffer through the formatter of
+    /// its language (clang-format for the C family and Metal, gofmt for Go)
+    /// and, when the text changes, replaces the buffer in one undo step, keeps
+    /// the caret on the same code, and resyncs the language server with the
+    /// full text. Returns the text to write, or `None` when the buffer is
+    /// unchanged (no config, no binary, no edits, or a formatter error, which
+    /// the status line reports).
     fn format_before_save(
         &mut self,
         path: &Path,
@@ -5812,25 +5991,10 @@ impl JadeApp {
         cx: &mut Context<Self>,
     ) -> Option<String> {
         let caret = self.editor.active_tab()?.buffer.selection().caret();
-        let style = self.format_style;
-        let (formatted, cursor) = match clang_format::format_text(path, text, caret, style) {
-            clang_format::Outcome::Formatted { text, cursor } => (text, cursor),
-            clang_format::Outcome::NoBinary => {
-                if !self.clang_format_warned {
-                    self.clang_format_warned = true;
-                    self.status_line("[jade] no clang-format on this machine: saved as typed");
-                }
-                return None;
-            }
-            clang_format::Outcome::Failed(msg) => {
-                self.status_line(&format!("[jade] clang-format: {msg}"));
-                return None;
-            }
-            clang_format::Outcome::Off
-            | clang_format::Outcome::NotEligible
-            | clang_format::Outcome::NoConfig
-            | clang_format::Outcome::Unchanged => return None,
-            clang_format::Outcome::NoConfig | clang_format::Outcome::Unchanged => return None,
+        let (formatted, cursor) = if jade_build::go::is_go(path) {
+            self.gofmt_pass(text, caret)?
+        } else {
+            self.clang_format_pass(path, text, caret)?
         };
         let now = self.now_ms();
         let journal = &mut self.journal;
@@ -5862,6 +6026,56 @@ impl JadeApp {
         self.scroll_caret_into_view();
         self.ensure_decoration_wake(cx);
         Some(formatted)
+    }
+
+    /// The gofmt pass of [`Self::format_before_save`] (docs/go-mode.md): the
+    /// new text and the new caret, or `None` when there is no change to make.
+    fn gofmt_pass(&mut self, text: &str, caret: usize) -> Option<(String, usize)> {
+        match crate::go_format::format_text(text, caret) {
+            crate::go_format::Outcome::Formatted { text, cursor } => Some((text, cursor)),
+            crate::go_format::Outcome::NoBinary => {
+                if !self.gofmt_warned {
+                    self.gofmt_warned = true;
+                    self.status_line("[jade] no gofmt on this machine: saved as typed");
+                }
+                None
+            }
+            crate::go_format::Outcome::Failed(msg) => {
+                self.status_line(&format!("[jade] gofmt: {msg}"));
+                None
+            }
+            crate::go_format::Outcome::Unchanged => None,
+        }
+    }
+
+    /// The clang-format pass of [`Self::format_before_save`]
+    /// ([`clang_format::format_text`]): the new text and the new caret, or
+    /// `None` when there is no change to make.
+    fn clang_format_pass(
+        &mut self,
+        path: &Path,
+        text: &str,
+        caret: usize,
+    ) -> Option<(String, usize)> {
+        let style = self.format_style;
+        match clang_format::format_text(path, text, caret, style) {
+            clang_format::Outcome::Formatted { text, cursor } => Some((text, cursor)),
+            clang_format::Outcome::NoBinary => {
+                if !self.clang_format_warned {
+                    self.clang_format_warned = true;
+                    self.status_line("[jade] no clang-format on this machine: saved as typed");
+                }
+                None
+            }
+            clang_format::Outcome::Failed(msg) => {
+                self.status_line(&format!("[jade] clang-format: {msg}"));
+                None
+            }
+            clang_format::Outcome::Off
+            | clang_format::Outcome::NotEligible
+            | clang_format::Outcome::NoConfig
+            | clang_format::Outcome::Unchanged => None,
+        }
     }
 
     fn editor_undo(&mut self, cx: &mut Context<Self>) {
@@ -6158,19 +6372,15 @@ impl JadeApp {
         }
 
         let is_ident = last.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        // Python has one trigger: `.` (member access). The others are C/C++
-        // forms (`::`, `->`, `#include <` / `"`, a path `/`); after a Python
-        // `:` the server answers with every builtin, `abs` first.
-        let python = self
+        // A Python or Go file has its own trigger set
+        // ([`SideServer::is_trigger`]). The full set is the C/C++ forms.
+        let side = self
             .editor
             .active_tab()
-            .is_some_and(|tab| crate::python_lsp::is_python(&tab.path));
-        let is_trigger = last.is_some_and(|c| {
-            if python {
-                c == '.'
-            } else {
-                matches!(c, '.' | ':' | '>' | '<' | '"' | '/')
-            }
+            .and_then(|tab| SideServer::for_path(&tab.path));
+        let is_trigger = last.is_some_and(|c| match side {
+            Some(server) => server.is_trigger(c),
+            None => matches!(c, '.' | ':' | '>' | '<' | '"' | '/'),
         });
         if !is_ident && !is_trigger {
             self.completion = None;
@@ -7000,10 +7210,11 @@ impl JadeApp {
     }
 
     /// The session that serves `path`: the Python server for a `.py`/`.pyi`
-    /// file, clangd for the C family, none for other files.
+    /// file, gopls for a `.go` file, clangd for the C family, none for other
+    /// files.
     fn lsp_for(&self, path: &Path) -> Option<&Arc<LspHandle>> {
-        if crate::python_lsp::is_python(path) {
-            self.py_lsp.as_ref()
+        if let Some(server) = SideServer::for_path(path) {
+            self.side_lsp[server.index()].handle.as_ref()
         } else if lsp_eligible(path) {
             self.lsp.as_ref()
         } else {
@@ -7011,23 +7222,28 @@ impl JadeApp {
         }
     }
 
-    /// Start the Python language server, one time for each workspace, when a
-    /// Python file opens. A machine with no server gets one line in the
-    /// output panel that says how to install one.
-    fn ensure_py_lsp(&mut self, path: &Path) {
-        if self.py_lsp_init_started || !crate::python_lsp::is_python(path) {
+    /// Start the side language server for `path` (Python, Go), one time for
+    /// each workspace, when a file of that language opens. A machine with no
+    /// server gets one line in the output panel that says how to install one.
+    fn ensure_side_lsp(&mut self, path: &Path) {
+        let Some(server) = SideServer::for_path(path) else {
+            return;
+        };
+        let session = &mut self.side_lsp[server.index()];
+        if session.init_started {
             return;
         }
-        self.py_lsp_init_started = true;
+        session.init_started = true;
         let root = self.workspace_root.clone();
         let tx = self.app_tx.clone();
         self.runtime.spawn(async move {
-            let Some(spec) = crate::python_lsp::server_spec(&root) else {
-                let _ = tx.send(AppEvent::BuildOutput(
-                    "[jade] No Python language server found: no diagnostics or completion. \
-                     Install one, for example: uv tool install basedpyright"
-                        .to_string(),
-                ));
+            let Some(spec) = server.spec(&root) else {
+                let _ = tx.send(AppEvent::BuildOutput(format!(
+                    "[jade] No {} language server found: no diagnostics or completion. \
+                     Install one, for example: {}",
+                    server.label(),
+                    server.install_hint()
+                )));
                 return;
             };
             match LspClient::initialize_server(&root, &spec).await {
@@ -7037,14 +7253,18 @@ impl JadeApp {
                         let etx = tx.clone();
                         tokio::spawn(async move {
                             while let Some(ev) = events.recv().await {
-                                if etx.send(AppEvent::PyLsp(ev)).is_err() {
+                                if etx.send(AppEvent::SideLsp(server, ev)).is_err() {
                                     break;
                                 }
                             }
                         });
                     }
                     let handle = Arc::new(handle);
-                    let _ = tx.send(AppEvent::PyLspReady { handle, sync_kind });
+                    let _ = tx.send(AppEvent::SideLspReady {
+                        server,
+                        handle,
+                        sync_kind,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(AppEvent::BuildOutput(format!(
@@ -7056,15 +7276,21 @@ impl JadeApp {
         });
     }
 
-    fn on_py_lsp_ready(&mut self, handle: Arc<LspHandle>, sync_kind: TextDocumentSyncKind) {
-        self.py_lsp = Some(handle);
-        self.py_lsp_sync_kind = sync_kind;
-        // didOpen every Python tab that is open at this time.
+    fn on_side_lsp_ready(
+        &mut self,
+        server: SideServer,
+        handle: Arc<LspHandle>,
+        sync_kind: TextDocumentSyncKind,
+    ) {
+        let session = &mut self.side_lsp[server.index()];
+        session.handle = Some(handle);
+        session.sync_kind = sync_kind;
+        // didOpen every tab of this language that is open at this time.
         let paths: Vec<PathBuf> = self
             .editor
             .tabs
             .iter()
-            .filter(|t| crate::python_lsp::is_python(&t.path))
+            .filter(|t| SideServer::for_path(&t.path) == Some(server))
             .map(|t| t.path.clone())
             .collect();
         for p in paths {
@@ -7072,7 +7298,7 @@ impl JadeApp {
         }
     }
 
-    fn on_py_lsp_event(&mut self, ev: LspEvent) {
+    fn on_side_lsp_event(&mut self, server: SideServer, ev: LspEvent) {
         match ev {
             LspEvent::Ready => {}
             LspEvent::Diagnostics { path, diagnostics } => {
@@ -7081,13 +7307,16 @@ impl JadeApp {
                 }
             }
             LspEvent::Exited => {
-                self.py_lsp = None;
+                self.side_lsp[server.index()].handle = None;
                 for tab in self.all_tabs_mut() {
-                    if crate::python_lsp::is_python(&tab.path) {
+                    if SideServer::for_path(&tab.path) == Some(server) {
                         tab.lsp_opened = false;
                     }
                 }
-                self.status_line("[jade] The Python language server exited");
+                self.status_line(&format!(
+                    "[jade] The {} language server exited",
+                    server.label()
+                ));
             }
         }
     }
@@ -7119,8 +7348,8 @@ impl JadeApp {
             LspEvent::Exited => {
                 self.lsp = None;
                 for tab in self.all_tabs_mut() {
-                    // A Python tab is open in the other server.
-                    if !crate::python_lsp::is_python(&tab.path) {
+                    // A Python or Go tab is open in its own server.
+                    if SideServer::for_path(&tab.path).is_none() {
                         tab.lsp_opened = false;
                     }
                 }
@@ -7171,10 +7400,9 @@ impl JadeApp {
         let Some(lsp) = self.lsp_for(path) else {
             return;
         };
-        let sync_kind = if crate::python_lsp::is_python(path) {
-            self.py_lsp_sync_kind
-        } else {
-            self.lsp_sync_kind
+        let sync_kind = match SideServer::for_path(path) {
+            Some(server) => self.side_lsp[server.index()].sync_kind,
+            None => self.lsp_sync_kind,
         };
         let change = if sync_kind == TextDocumentSyncKind::INCREMENTAL {
             DidChange::Incremental(edits)
@@ -10475,7 +10703,10 @@ fn software_action_bar(
 ) -> gpui::AnyElement {
     // An embedded Run builds first (docs/embedded-mode.md §3.7), so it needs
     // no earlier build.
-    let can_run = app.can_run() || app.embedded_project.is_some() || app.python_file().is_some();
+    let can_run = app.can_run()
+        || app.embedded_project.is_some()
+        || app.python_file().is_some()
+        || app.go_file().is_some();
     let build_label = if app.building { "Building…" } else { "Build" }.to_string();
     let run_label = if app.running { "Running…" } else { "Run" }.to_string();
     let ai_active = matches!(app.ai_status.state, AiState::Ready);

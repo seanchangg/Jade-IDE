@@ -1,4 +1,4 @@
-//! Tree-sitter symbol outline for C++ and Python (feature inventory §5.5).
+//! Tree-sitter symbol outline for C++, Python, and Go (feature inventory §5.5).
 //!
 //! Replaces the Electron regex parser (`panels/structure-panel.ts`) with a real
 //! parse: the same `tree-sitter-cpp` grammar already used by [`crate::highlight`]
@@ -158,6 +158,8 @@ enum RawKind {
     Struct,
     Enum,
     Func,
+    /// A Go method: a top-level declaration with a receiver.
+    Method,
     Member,
 }
 
@@ -185,11 +187,31 @@ pub const PYTHON_STRUCTURE_QUERY: &str = r#"
       (assignment left: (identifier) @name) @def.member)))
 "#;
 
+/// The Go outline query (docs/go-mode.md). A `type_spec` is captured as a
+/// class; [`parse_with`] makes it a struct when its type is a struct. A method
+/// is a top-level declaration in Go, so it stays at the top level with its
+/// receiver in the name (`Point.Norm`). A member is captured at its name, so
+/// `X, Y float64` gives two rows. The pattern matches the fields of all struct
+/// types. [`parse_with`] keeps only the fields of a named type
+/// ([`go_named_field`]), and puts the fields of a nested anonymous struct below
+/// their parent field ([`go_field_struct`]).
+pub const GO_STRUCTURE_QUERY: &str = r#"
+(function_declaration name: (identifier) @name) @def.func
+(method_declaration name: (field_identifier) @name) @def.method
+(type_spec name: (type_identifier) @name) @def.class
+(type_alias name: (type_identifier) @name) @def.class
+(struct_type
+  (field_declaration_list
+    (field_declaration name: (field_identifier) @name @def.member)))
+(interface_type (method_elem name: (field_identifier) @name) @def.func)
+"#;
+
 /// Which outline query (and grammar) a parse uses.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Lang {
     Cpp,
     Python,
+    Go,
 }
 
 impl Lang {
@@ -197,6 +219,7 @@ impl Lang {
         match self {
             Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
             Lang::Python => tree_sitter_python::LANGUAGE.into(),
+            Lang::Go => tree_sitter_go::LANGUAGE.into(),
         }
     }
 }
@@ -209,9 +232,11 @@ impl Lang {
 fn structure_query(lang: Lang) -> Option<&'static Query> {
     static CPP: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
     static PYTHON: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
+    static GO: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
     let (cell, text) = match lang {
         Lang::Cpp => (&CPP, STRUCTURE_QUERY),
         Lang::Python => (&PYTHON, PYTHON_STRUCTURE_QUERY),
+        Lang::Go => (&GO, GO_STRUCTURE_QUERY),
     };
     cell.get_or_init(|| Query::new(&lang.language(), text).ok())
         .as_ref()
@@ -230,6 +255,12 @@ pub fn parse_python_symbols(source: &str) -> Vec<Symbol> {
     parse_with(Lang::Python, source)
 }
 
+/// Parse Go source into an outline: types (with struct fields and interface
+/// methods below them), functions, and methods. `access` is always `None`.
+pub fn parse_go_symbols(source: &str) -> Vec<Symbol> {
+    parse_with(Lang::Go, source)
+}
+
 /// The outline for a file, by its grammar ([`crate::highlight::grammar_for`]).
 /// Empty for a language without an outline query (Verilog, plain text).
 pub fn parse_symbols_for(path: &std::path::Path, source: &str) -> Vec<Symbol> {
@@ -237,6 +268,7 @@ pub fn parse_symbols_for(path: &std::path::Path, source: &str) -> Vec<Symbol> {
     match crate::highlight::grammar_for(path) {
         Some(Grammar::Cpp) => parse_symbols(source),
         Some(Grammar::Python) => parse_python_symbols(source),
+        Some(Grammar::Go) => parse_go_symbols(source),
         Some(Grammar::Verilog) | None => Vec::new(),
     }
 }
@@ -254,6 +286,51 @@ fn is_python_enum(class: Node, src: &[u8]) -> bool {
         matches!(last, "Enum" | "IntEnum" | "StrEnum" | "Flag" | "IntFlag")
     });
     found
+}
+
+/// The receiver type name of a Go `method_declaration` (`Point` for
+/// `func (p *Point) Norm()`), without the pointer and the type arguments.
+fn go_receiver(method: Node, src: &[u8]) -> Option<String> {
+    fn first_type_name<'a>(node: Node<'a>) -> Option<Node<'a>> {
+        if node.kind() == "type_identifier" {
+            return Some(node);
+        }
+        let mut cursor = node.walk();
+        let found = node.children(&mut cursor).find_map(first_type_name);
+        found
+    }
+    let receiver = method.child_by_field_name("receiver")?;
+    let name = first_type_name(receiver)?.utf8_text(src).ok()?;
+    Some(name.to_string())
+}
+
+/// True if a Go `field_declaration` is a field of a named type. Its struct is
+/// the type of a `type_spec`, or the type of a field of a named type. A field
+/// of an anonymous struct in a function body or in a `var` declaration is not.
+fn go_named_field(field: Node) -> bool {
+    let mut field = field;
+    loop {
+        // field_declaration → field_declaration_list → struct_type → owner.
+        let owner = field
+            .parent()
+            .and_then(|list| list.parent())
+            .and_then(|strukt| strukt.parent());
+        match owner {
+            Some(o) if matches!(o.kind(), "type_spec" | "type_alias") => return true,
+            Some(o) if o.kind() == "field_declaration" => field = o,
+            _ => return false,
+        }
+    }
+}
+
+/// The anonymous struct type of the Go field `field` (`DB struct { Host
+/// string }`), if `name` is the first name of the field. The fields of that
+/// struct go below this name. A field with two names (`A, B struct {...}`)
+/// puts them below the first name only.
+fn go_field_struct<'a>(name: Node<'a>, field: Node<'a>) -> Option<Node<'a>> {
+    let first = field.child_by_field_name("name")?;
+    let ty = field.child_by_field_name("type")?;
+    (first.id() == name.id() && ty.kind() == "struct_type").then_some(ty)
 }
 
 fn parse_with(lang: Lang, source: &str) -> Vec<Symbol> {
@@ -293,6 +370,7 @@ fn parse_with(lang: Lang, source: &str) -> Vec<Symbol> {
                     "struct" => RawKind::Struct,
                     "enum" => RawKind::Enum,
                     "member" => RawKind::Member,
+                    "method" => RawKind::Method,
                     _ => RawKind::Func,
                 });
             }
@@ -303,19 +381,55 @@ fn parse_with(lang: Lang, source: &str) -> Vec<Symbol> {
         if lang == Lang::Python && kind == RawKind::Class && is_python_enum(node, src) {
             kind = RawKind::Enum;
         }
+        if lang == Lang::Go && kind == RawKind::Class {
+            let spec_type = node.child_by_field_name("type");
+            if spec_type.is_some_and(|t| t.kind() == "struct_type") {
+                kind = RawKind::Struct;
+            }
+        }
+        // A Go field gives a row only in a named type. When the field has an
+        // anonymous struct type, the struct node also points to this row, so
+        // `resolve_parents` puts the inner fields below the field. The name
+        // node stays the container, so `X, Y float64` gives two rows.
+        // A Go interface method gives a row only in a named interface type
+        // (method_elem → interface_type → type_spec).
+        if lang == Lang::Go && node.kind() == "method_elem" {
+            let owner = node.parent().and_then(|interface| interface.parent());
+            if !owner.is_some_and(|o| matches!(o.kind(), "type_spec" | "type_alias")) {
+                continue;
+            }
+        }
+        let mut body: Option<Node> = None;
+        if lang == Lang::Go && kind == RawKind::Member {
+            let Some(field) = node.parent() else {
+                continue;
+            };
+            if !go_named_field(field) {
+                continue;
+            }
+            body = go_field_struct(node, field);
+        }
         if id_to_idx.contains_key(&node.id()) {
             continue;
         }
-        let name = name_node.utf8_text(src).unwrap_or("").to_string();
+        let mut name = name_node.utf8_text(src).unwrap_or("").to_string();
         if name.is_empty() {
             continue;
         }
+        if lang == Lang::Go && kind == RawKind::Method {
+            if let Some(receiver) = go_receiver(node, src) {
+                name = format!("{receiver}.{name}");
+            }
+        }
         id_to_idx.insert(node.id(), raws.len());
+        if let Some(body) = body {
+            id_to_idx.insert(body.id(), raws.len());
+        }
         raws.push(Raw {
             name,
             raw_kind: kind,
             line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
+            end_line: body.unwrap_or(node).end_position().row + 1,
             parent: None,
             children: Vec::new(),
         });
@@ -400,6 +514,7 @@ fn build(idx: usize, raws: &[Raw], source: &str, lang: Lang) -> Symbol {
                 SymbolKind::Function
             }
         }
+        RawKind::Method => SymbolKind::Method,
     };
 
     // Access only meaningful for members/methods of a C++ class/struct.
@@ -672,6 +787,138 @@ def main():
         assert_eq!(count(&syms), 11);
     }
 
+    const GO_FIXTURE: &str = r#"
+package geo
+
+const Limit = 3
+
+type Point struct {
+	X, Y float64
+	name string
+}
+
+type Shape interface {
+	Area() float64
+}
+
+type Celsius float64
+
+func (p *Point) Norm() float64 {
+	return p.X
+}
+
+func (c Celsius) String() string { return "" }
+
+func main() {
+	f := func() {}
+	f()
+}
+"#;
+
+    #[test]
+    fn go_query_compiles() {
+        let language = tree_sitter_go::LANGUAGE;
+        assert!(Query::new(&language.into(), GO_STRUCTURE_QUERY).is_ok());
+    }
+
+    #[test]
+    fn go_types_functions_methods_and_members() {
+        let syms = parse_go_symbols(GO_FIXTURE);
+        let top: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            top,
+            vec!["Point", "Shape", "Celsius", "Point.Norm", "Celsius.String", "main"]
+        );
+
+        let point = &syms[0];
+        assert_eq!(point.kind, SymbolKind::Struct);
+        let fields: Vec<&str> = point.children.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(fields, vec!["X", "Y", "name"]);
+        assert!(point.children.iter().all(|s| s.kind == SymbolKind::Member));
+
+        let shape = &syms[1];
+        assert_eq!(shape.kind, SymbolKind::Class);
+        assert_eq!(find(&shape.children, "Area").unwrap().kind, SymbolKind::Method);
+
+        assert_eq!(syms[2].kind, SymbolKind::Class);
+        assert_eq!(syms[3].kind, SymbolKind::Method);
+        assert!(GO_FIXTURE.lines().nth(syms[3].line - 1).unwrap().starts_with("func (p *Point)"));
+        assert_eq!(syms[4].kind, SymbolKind::Method);
+        assert_eq!(syms[5].kind, SymbolKind::Function);
+        assert_eq!(count(&syms), 10);
+        assert!(parse_go_symbols("").is_empty());
+    }
+
+    const GO_FIELDS_FIXTURE: &str = r#"
+package conf
+
+type Config struct {
+	Name string
+	DB   struct {
+		Host string
+		Port int
+	}
+	X, Y float64
+}
+
+var cfg struct {
+	Debug bool
+}
+
+func TestAdd(t *testing.T) {
+	tests := []struct {
+		name string
+		want int
+	}{
+		{"one", 1},
+	}
+	_ = tests
+}
+"#;
+
+    #[test]
+    fn go_members_come_only_from_named_types() {
+        // An anonymous interface gives no rows.
+        assert!(parse_go_symbols("package p\n\nvar x interface {\n\tM()\n}\n").is_empty());
+        let syms = parse_go_symbols(GO_FIELDS_FIXTURE);
+        // `var cfg struct {...}` gives no rows.
+        let top: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(top, vec!["Config", "TestAdd"]);
+
+        let config = &syms[0];
+        assert_eq!(config.kind, SymbolKind::Struct);
+        let fields: Vec<&str> = config.children.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(fields, vec!["Name", "DB", "X", "Y"]);
+        assert!(config.children.iter().all(|s| s.kind == SymbolKind::Member));
+
+        // The fields of the anonymous struct go below `DB`, not next to it.
+        let db = &config.children[1];
+        let inner: Vec<&str> = db.children.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(inner, vec!["Host", "Port"]);
+        assert!(db.children.iter().all(|s| s.kind == SymbolKind::Member));
+        assert!(db.end_line > db.line);
+        // `X, Y float64` gives two rows, and each row has no children.
+        assert!(config.children[2].children.is_empty());
+        assert!(config.children[3].children.is_empty());
+
+        // The table of a table-driven test gives no rows below the function.
+        let test = &syms[1];
+        assert_eq!(test.kind, SymbolKind::Function);
+        assert!(test.children.is_empty());
+        assert_eq!(count(&syms), 8);
+    }
+
+    #[test]
+    fn go_two_names_with_one_struct_type_nest_below_the_first_name() {
+        let src = "package p\n\ntype T struct {\n\tA, B struct {\n\t\tC int\n\t}\n}\n";
+        let syms = parse_go_symbols(src);
+        assert_eq!(syms.len(), 1);
+        let fields: Vec<&str> = syms[0].children.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(fields, vec!["A", "B"]);
+        assert_eq!(find(&syms[0].children[0].children, "C").unwrap().kind, SymbolKind::Member);
+        assert!(syms[0].children[1].children.is_empty());
+    }
+
     #[test]
     fn parse_symbols_for_picks_the_grammar_by_path() {
         use std::path::Path;
@@ -679,6 +926,8 @@ def main():
         assert_eq!(py.len(), 1);
         let cpp = parse_symbols_for(Path::new("a.cpp"), "int f() {\n  return 1;\n}\n");
         assert_eq!(cpp.len(), 1);
+        let go = parse_symbols_for(Path::new("main.go"), "package main\n\nfunc main() {\n}\n");
+        assert_eq!(go.len(), 1);
         assert!(parse_symbols_for(Path::new("blink.v"), "module m; endmodule\n").is_empty());
         assert!(parse_python_symbols("").is_empty());
     }

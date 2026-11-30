@@ -53,6 +53,8 @@ tree-sitter-cpp = "0.23"
 tree-sitter-verilog = "1.0.3"
 # Python grammar: syntax colors for `.py` files (docs/python-mode.md).
 tree-sitter-python = "0.25"
+# Go grammar: syntax colors and the outline for `.go` files (docs/go-mode.md).
+tree-sitter-go = "0.25"
 # Hardware mode (FPGA board simulation): Verilator compile + persistent sim
 # child + the DK-DEV-10M50-A board model.
 jade-hw = { path = "../jade-hw" }

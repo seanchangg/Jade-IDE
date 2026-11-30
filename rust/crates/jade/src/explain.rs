@@ -85,6 +85,7 @@ pub fn language_name(path: &Path) -> &'static str {
         Some("metal") => "metal",
         Some("cu" | "cuh") => "cuda",
         Some("py") => "python",
+        Some("go") => "go",
         Some("rs") => "rust",
         Some("ts" | "tsx") => "typescript",
         Some("js" | "jsx") => "javascript",

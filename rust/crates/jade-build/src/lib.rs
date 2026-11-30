@@ -26,6 +26,8 @@ pub mod manim;
 mod parse;
 // Python files (docs/python-mode.md): interpreter, syntax check, tracebacks.
 pub mod python;
+// Go files (docs/go-mode.md): toolchain, build, compiler errors, panic traces.
+pub mod go;
 mod run;
 mod symbolicate;
 mod types;

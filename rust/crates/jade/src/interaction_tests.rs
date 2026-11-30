@@ -7291,6 +7291,98 @@ fn python_file_runs_without_a_build_and_its_traceback_marks_the_line() {
     assert_eq!(app.error_line, Some(2));
     assert!(app.log.pending_pages().is_empty(), "a failed run is not logged");
 }
+
+/// Run for a Go file is build, then run, and Debug does not apply. A panic
+/// trace marks the error line in the active file.
+#[test]
+fn go_file_builds_then_runs_and_its_panic_marks_the_line() {
+    let (dir, cpp) = test_workspace();
+    let go = dir.join("main.go");
+    std::fs::write(&go, "package main\n\nfunc main() {\n\tpanic(\"bad\")\n}\n").unwrap();
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+
+    app.open_file(cpp);
+    assert!(app.go_file().is_none());
+    app.open_file(go.clone());
+    assert_eq!(app.go_file(), Some(go.clone()));
+    assert!(app.python_file().is_none());
+
+    app.action_debug_direct();
+    assert!(!app.debugging && !app.building);
+
+    // Run starts the build. The program starts when the build is done.
+    app.action_run();
+    assert!(app.building && !app.running, "Run builds first");
+    let done = |id: u64, executable: Option<std::path::PathBuf>| crate::app::AppEvent::GoBuildDone {
+        id,
+        res: jade_build::BuildResult {
+            success: true,
+            executable,
+            errors: Vec::new(),
+            duration: std::time::Duration::from_millis(5),
+            project_root: Some(dir.clone()),
+        },
+    };
+    app.apply_app_event(done(app.go_build_id, Some(dir.join("main"))));
+    assert!(!app.building);
+    assert!(app.running && app.go_run, "the program starts after the build");
+    // The Go program is not the build that Run on a C++ file starts.
+    assert!(app.last_build.is_none() && app.go_last_build.is_some());
+
+    let run_done = |exit_code: i32, stderr: Option<String>| {
+        crate::app::AppEvent::RunDone(jade_build::RunResult {
+            exit_code,
+            duration: std::time::Duration::from_millis(5),
+            executed_lines: std::collections::HashMap::new(),
+            sanitizer_output: stderr,
+            interpose_active: false,
+            signal: None,
+            instrumentation_summary: None,
+        })
+    };
+    let trace = format!(
+        "panic: bad\n\ngoroutine 1 [running]:\npanic({{0x1, 0x2}})\n\t/opt/go/src/runtime/panic.go:770 +0x124\nmain.main()\n\t{}:4 +0x2c\nexit status 2\n",
+        go.display()
+    );
+    app.apply_app_event(run_done(2, Some(trace)));
+    assert!(!app.running);
+    assert_eq!(app.error_line, Some(4));
+
+    // Build by itself does not start the program. Neither does a Run whose
+    // build has no executable (a package that is not `main`).
+    app.action_build();
+    app.apply_app_event(done(app.go_build_id, Some(dir.join("main"))));
+    assert!(!app.running);
+    app.action_run();
+    app.apply_app_event(done(app.go_build_id, None));
+    assert!(!app.running && !app.building);
+
+    // Stop cancels the Run that waits for a build: the result of that build
+    // has no effect, also after the next Run starts.
+    app.action_run();
+    let stopped = app.go_build_id;
+    app.action_stop();
+    app.action_run();
+    app.apply_app_event(done(stopped, Some(dir.join("main"))));
+    assert!(app.building && !app.running, "the build that Stop cancelled is ignored");
+    app.apply_app_event(done(app.go_build_id, Some(dir.join("main"))));
+    assert!(app.running);
+    app.apply_app_event(run_done(0, None));
+
+    // A failed test has no panic. Its first failure line marks the test file.
+    let test = dir.join("main_test.go");
+    std::fs::write(&test, "package main\n").unwrap();
+    app.open_file(test);
+    app.action_run();
+    app.apply_app_event(done(app.go_build_id, Some(dir.join("main.test"))));
+    assert!(app.running);
+    for line in ["--- FAIL: TestMain (0.00s)\n", "    main_test.go:7: bad\n", "    main_test.go:9: worse\n"] {
+        app.apply_app_event(crate::app::AppEvent::Run(jade_build::RunEvent::Output(line.to_string())));
+    }
+    app.apply_app_event(run_done(1, None));
+    assert_eq!(app.error_line, Some(7));
+}
 /// The settings menu belongs to the open directory: a pasted URL and a
 /// switch land in `<workspace>/.jade/log.json`. The token never does.
 #[gpui::test]
