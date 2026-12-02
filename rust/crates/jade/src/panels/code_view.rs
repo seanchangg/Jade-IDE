@@ -2236,10 +2236,16 @@ fn tab_chip(
                 cx.notify();
             }),
         )
-        // Left-click switches to this tab.
-        .on_click(cx.listener(move |app, _ev, _win, cx| {
+        // Left-click switches to this tab. A double-click also makes a
+        // preview tab permanent.
+        .on_click(cx.listener(move |app, ev: &gpui::ClickEvent, _win, cx| {
             app.focus_pane(pane);
             app.switch_tab(index);
+            if ev.click_count() >= 2 {
+                if let Some(tab) = app.editor.tabs.get_mut(index) {
+                    tab.preview = false;
+                }
+            }
             app.schedule_ui_save(cx);
             cx.notify();
         }))
