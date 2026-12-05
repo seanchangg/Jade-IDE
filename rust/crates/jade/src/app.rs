@@ -8441,9 +8441,12 @@ impl JadeApp {
         }
         let terminal = matches!(delta, ChatDelta::Done { .. } | ChatDelta::Failed(_));
         let now = self.epoch.elapsed().as_millis() as u64;
+        // A reader who scrolled up stays there while the answer arrives.
+        let at_end =
+            self.explain_scroll.offset().y <= -self.explain_scroll.max_offset().y + gpui::px(1.);
         card.apply_at(delta, now);
         // A follow-up answer arrives under the earlier turns: stay at its end.
-        if !card.history.is_empty() {
+        if !card.history.is_empty() && at_end {
             self.explain_scroll.scroll_to_bottom();
         }
         if terminal {

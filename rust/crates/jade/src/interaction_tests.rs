@@ -2970,6 +2970,50 @@ async fn explain_streams_prose_into_the_card(cx: &mut TestAppContext) {
     });
 }
 
+/// An answer longer than the editor scrolls in the card: the card stays in the
+/// editor, and the wheel moves its body.
+#[gpui::test]
+async fn a_long_answer_scrolls_in_the_card(cx: &mut TestAppContext) {
+    use crate::app::AppEvent;
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir);
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file);
+        stub_chat_credential(app);
+        select_bytes(app, 17..31);
+        app.explain_trigger(cx);
+    });
+    cx.run_until_parked();
+
+    let prose = "It declares alpha.\n\n".repeat(200);
+    app.update_in(cx, |app, _w, cx| {
+        app.apply_app_event(AppEvent::Explain {
+            generation: 1,
+            delta: jade_ai::ChatDelta::Text(prose),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let card = cx.debug_bounds("explain-card").expect("the card is painted");
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.explain_scroll.max_offset().y > px(0.), "the body has more to show");
+        assert_eq!(app.explain_scroll.offset().y, px(0.));
+    });
+
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: card.center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-120.))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.explain_scroll.offset().y, px(-120.));
+    });
+}
+
 /// A superseded request's deltas must never land in the new card. Aborting the
 /// task is not enough — deltas can already be queued on the pump.
 #[gpui::test]

@@ -70,6 +70,7 @@ impl Render for ExplainPopout {
             .font_family(crate::fonts::mono_family())
             .font_features(crate::fonts::code_features())
             .text_sm()
-            .child(div().flex_1().min_h(px(0.)).child(body))
+            // A column, so that the body shrinks to the window and scrolls.
+            .child(div().flex().flex_col().flex_1().min_h(px(0.)).child(body))
     }
 }

@@ -308,6 +308,7 @@ fn header(
     };
 
     let mut rail = Card::bar(t)
+        .flex_none()
         .w_full()
         .gap(px(8.))
         .child(chip(t, card.language))
@@ -416,6 +417,10 @@ pub fn render(
         .top(px(top))
         .w(px(CARD_W))
         .max_h(px(max_h))
+        // A column, so that the body shrinks to `max_h` and scrolls. In a
+        // block the body keeps its full height and the card only clips it.
+        .flex()
+        .flex_col()
         // Clicks belong to the card, not to the buffer underneath it.
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
