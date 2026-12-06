@@ -6215,14 +6215,14 @@ impl JadeApp {
     }
 
     /// Save a clipboard picture as `docs/img/<file>-<n>.<ext>` in the project
-    /// and put the embed comment for it on a new line above the caret line,
+    /// (or in the file's repository, see [`crate::embed::paste_base`]) and put the embed comment for it on a new line above the caret line,
     /// at that line's indent. The editor then shows the picture below the
     /// comment (see [`crate::embed`]).
     fn paste_picture(&mut self, image: &gpui::Image, cx: &mut Context<Self>) {
         let Some(tab) = self.editor.active_tab() else {
             return;
         };
-        let root = self.workspace_root.clone();
+        let root = crate::embed::paste_base(&self.workspace_root, &tab.path);
         let ext = crate::embed::extension_for(image.format);
         let path = crate::embed::paste_path(&root, &tab.name, ext);
         let written = path

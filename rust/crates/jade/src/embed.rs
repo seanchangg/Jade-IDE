@@ -551,6 +551,22 @@ pub fn closed_below(root: &Path) -> HashMap<String, Vec<String>> {
         .collect()
 }
 
+/// The folder that a pasted picture's path is relative to: the first folder
+/// above `source_file` that is the project root or a repository root. This
+/// is the same walk as [`locate`], so `locate` always finds the picture. A
+/// repository below the project root gets the picture, not the project root.
+pub fn paste_base(root: &Path, source_file: &Path) -> PathBuf {
+    let Some(parent) = source_file.parent() else {
+        return root.to_path_buf();
+    };
+    parent
+        .ancestors()
+        .take(MAX_ANCESTORS)
+        .find(|dir| *dir == root || dir.join(".git").exists())
+        .unwrap_or(parent)
+        .to_path_buf()
+}
+
 /// Where a pasted picture goes: `<root>/docs/img/<stem>-<n>.<ext>`, with the
 /// first `n` that is free. `stem` is the name of the source file.
 pub fn paste_path(root: &Path, stem: &str, ext: &str) -> PathBuf {
@@ -718,6 +734,31 @@ mod tests {
         let bad = "// ```mermaid\n// flowchart LR\n//   A --> \n// ```\n";
         let embeds = cache.resolve(scan(bad), file, true);
         assert_eq!(embeds[&3].rows, rows, "the last good picture stays");
+    }
+
+    /// A picture pasted in a repository below the project root must go where
+    /// `locate` looks: `locate` stops at the repository root.
+    #[test]
+    fn paste_base_is_a_folder_that_locate_reaches() {
+        let root = std::env::temp_dir().join(format!("jade-base-{}", std::process::id()));
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("examples")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+
+        let in_repo = repo.join("examples").join("a.py");
+        assert_eq!(paste_base(&root, &in_repo), repo);
+        let saved = paste_path(&repo, "a.py", "png");
+        std::fs::create_dir_all(saved.parent().unwrap()).unwrap();
+        std::fs::write(&saved, b"x").unwrap();
+        assert_eq!(locate("docs/img/a-py-1.png", &in_repo), Some(saved));
+
+        // No repository: the project root.
+        assert_eq!(paste_base(&root, &root.join("notes").join("b.py")), root);
+        // Not in the project and not in a repository: the file's folder.
+        let lone = std::env::temp_dir().join("jade-lone").join("c.py");
+        assert_eq!(paste_base(&root, &lone), lone.parent().unwrap());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
