@@ -30,7 +30,7 @@ schema-validated JSON response.
 | Chat provider layer | `crates/jade-ai/src/chat/` | Anthropic + local, SSE framing, per-lane single-flight |
 | **`Lane::Visualize`** | `chat/mod.rs` | Already defined. Its slot is separate from Explain's, so ⌘⇧M cannot cancel an in-flight ⌘⇧E |
 | Structured output | `chat/anthropic.rs` | `ChatRequest::json_schema` → `output_config.format`. Tested |
-| Model server | `crates/jade-ai/src/presets.rs` | ONE `llama-server` in router mode serving `jade-fim` + `jade-chat` |
+| Model server | `crates/jade-ai/src/presets.rs` | ONE `llama-server` in router mode serving `jade-fim` + `jade-chat` (the Auto tier serves `jade-fim-pixie` and `jade-fim-sprite` in place of `jade-fim`) |
 | Prompt context | `crates/jade/src/explain.rs` | `Selected`, `build_user_message`, symbol lookup, file skeleton — all reusable verbatim |
 | Card shell + placement | `crates/jade/src/panels/explain_card.rs` | `clamp_card`, anchoring, the measured-height slide |
 | Design system | `crates/jade/src/beautiful/` | Beautiful UI port: tokens, card bands, chips, status pills, loader, markdown |

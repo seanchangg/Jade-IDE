@@ -785,7 +785,7 @@ pub struct JadeApp {
     pub ai_completion_enabled: bool,
     /// Multiline ghost mode (`aiMultiline`, §4.11): 6-line vs single-line.
     pub ai_multiline: bool,
-    /// Managed-model tier the AI menu selects (`aiModel`): Fast/Balanced/Best.
+    /// Managed-model tier the AI menu selects (`aiModel`): Auto/pixie/sprite.
     /// Applied via [`jade_ai::InlineCompletionBackend::set_model`] and persisted
     /// globally in [`ai_prefs`](Self::ai_prefs).
     pub ai_model: AiModelId,
@@ -6850,7 +6850,15 @@ impl JadeApp {
     /// persists it globally (`~/.config/jade/ai.json`), and applies it to the
     /// backend, which restarts the managed server if one is running
     /// (`jade_ai::set_model`; a no-op when the tier is unchanged).
+    ///
+    /// The ghost cache is cleared, as for a multiline toggle: its entries came
+    /// from the old tier's model, and a cache hit would show that model's
+    /// text under the new tier.
     pub fn set_ai_model(&mut self, id: AiModelId) {
+        if id != self.ai_model {
+            self.ghost_cache.clear();
+            self.ghost = None;
+        }
         self.ai_model = id;
         self.ai_prefs.model = id;
         self.ai_prefs.save();
@@ -11366,11 +11374,9 @@ fn ai_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::Any
     // Model tier rows (radio-style; disabled/greyed when an external server owns
     // the model choice).
     let model_opts = [
+        (AiModelId::Auto, "Auto — by file type"),
+        (AiModelId::Pixie, "pixie-100m"),
         (AiModelId::Sprite, "sprite-100m"),
-        (AiModelId::Fastest, "Fastest — Qwen2.5-Coder 0.5B"),
-        (AiModelId::Fast, "Fast — Qwen2.5-Coder 1.5B"),
-        (AiModelId::Balanced, "Balanced — 3B (~3.3 GB)"),
-        (AiModelId::Best, "Best — 7B (~8 GB)"),
     ];
     let mut model_list = div().flex().flex_col().gap(px(2.));
     for (i, (id, label)) in model_opts.into_iter().enumerate() {
@@ -11379,14 +11385,20 @@ fn ai_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::Any
             .id(("ai-model", i))
             .flex()
             .flex_row()
-            .items_center()
+            .items_start()
             .gap_2()
             .px_1()
             .py(px(4.))
-            .child(radio(sel))
+            // The dot sits on the FIRST line of the label: (19.5 - 12) / 2.
+            // Each label is one line now, but a longer one wraps safely.
+            .child(radio(sel).mt(px(3.75)))
             .child(
                 div()
                     .flex_1()
+                    // Without it the flex item cannot shrink below its text,
+                    // and a long label runs past the edge of the menu instead
+                    // of wrapping (the column is 222px wide).
+                    .min_w(px(0.))
                     .text_color(rgb(if external {
                         theme.muted
                     } else if sel {

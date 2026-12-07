@@ -1284,17 +1284,31 @@ fn ai_menu_toggle_and_model_selection() {
     app.toggle_ai_menu();
     assert!(app.ai_menu_open, "sparkle opens the menu");
 
-    app.set_ai_model(AiModelId::Balanced);
+    app.set_ai_model(AiModelId::Sprite);
     assert_eq!(
         app.ai_model,
-        AiModelId::Balanced,
+        AiModelId::Sprite,
         "selecting a tier updates it"
     );
     // …and the choice was persisted to the redirected prefs file.
     assert_eq!(
         crate::ai_prefs::AiPrefs::load_from(&prefs_path).model,
-        AiModelId::Balanced,
+        AiModelId::Sprite,
         "tier persists across a reload"
+    );
+
+    // A ghost on screen came from the old tier's model; a new tier drops it.
+    app.ghost = Some(crate::app::GhostState {
+        text: "old model".into(),
+        anchor: (0, 0),
+    });
+    app.set_ai_model(AiModelId::Auto);
+    assert_eq!(app.ai_model, AiModelId::Auto);
+    assert!(app.ghost.is_none(), "a tier change clears the ghost");
+    assert_eq!(
+        crate::ai_prefs::AiPrefs::load_from(&prefs_path).model,
+        AiModelId::Auto,
+        "Auto persists like any tier"
     );
 
     app.close_ai_menu();

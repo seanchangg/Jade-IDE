@@ -8,7 +8,7 @@
 //!   1. `JADE_FIM_ENDPOINT` env var (user-managed server, any host)
 //!   2. `http://127.0.0.1:8012` (llama.vscode convention — adopt if running)
 //!   3. `http://127.0.0.1:8630` (our managed port — adopts a crashed run's orphan)
-//!   4. spawn our own `llama-server` with a small FIM model (downloads on first run)
+//!   4. spawn our own `llama-server` over the tier's local FIM GGUF (or GGUFs)
 //!
 //! See `docs/jade-feature-inventory.md` §8.7 for the preserved contract. This is
 //! a "thin client" identity feature: any server honoring `/health` +
@@ -30,42 +30,60 @@ pub use chat::{
 pub use presets::ChatTier;
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Managed-model tiers — all FIM-tuned Qwen2.5-Coder GGUFs served by llama.cpp.
-/// Mirrors `AI_MODELS` / `AiModelId` (TS :19-23, shared/types.ts :281).
+/// Managed-model tiers: the two from-scratch 100M models trained in `ml/`,
+/// and `Auto`, which picks one of them for each request by the file type.
+/// Both models are GGUFs that llama.cpp serves off disk, so a tier works only
+/// on a machine that has its file.
+///
+/// These replace the Qwen2.5-Coder tiers of the old `AI_MODELS` (TS :19-23,
+/// shared/types.ts :281). A saved `~/.config/jade/ai.json` that names one of
+/// those tiers loads as `Auto` (see the aliases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AiModelId {
-    /// Qwen2.5-Coder 0.5B — the JetBrains-FLCC-style tier: the smallest
-    /// multi-language FIM model llama.cpp serves well. Measured ~260ms warm
-    /// single-line time-to-show vs ~1.4s for the 3B on an Apple-Silicon M-class.
-    Fastest,
-    /// Qwen2.5-Coder 1.5B — the default tier (`private modelId = 'fast'`, TS :20, :38).
+    /// The default. The model for each request comes from the file name:
+    /// pixie-100m for Python, sprite-100m for every other file. See
+    /// [`AiModelId::route`] for the rules.
+    ///
+    /// One server serves both, as router presets (see [`presets`]). The
+    /// router loads a preset when a request first asks for it, so a session
+    /// that opens only Python files never loads sprite-100m.
+    ///
+    /// The aliases are the names of the removed Qwen2.5-Coder tiers. An
+    /// `ai.json` with one of them must load, and not drop every saved AI
+    /// setting to the defaults with a parse error.
     #[default]
-    Fast,
-    /// Qwen2.5-Coder 3B (TS :21).
-    Balanced,
-    /// Qwen2.5-Coder 7B (TS :22).
-    Best,
-    /// sprite-100m — the from-scratch 100M model trained in `ml/`. Not a
-    /// download: it serves a GGUF off disk, so the tier only works on a
-    /// machine that has one. See [`sprite_model_path`].
+    #[serde(alias = "fastest", alias = "fast", alias = "balanced", alias = "best")]
+    Auto,
+    /// sprite-100m — the from-scratch 100M model trained in `ml/` on C++ and
+    /// Metal. `Auto` gives it every file that is not Python. See
+    /// [`sprite_model_path`].
     ///
     /// The alias keeps a saved `~/.config/jade/ai.json` that still says
     /// `"ghost"` working; the model carried that name until 2026-08-09.
     #[serde(alias = "ghost")]
     Sprite,
+    /// pixie-100m — the Python sibling of sprite-100m: the same architecture,
+    /// trained on Python with an AI/ML focus. See [`pixie_model_path`].
+    Pixie,
 }
 
-/// Where `llama-server` gets the weights.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ModelSource {
-    /// A HuggingFace repo, downloaded on first use (`-hf`).
-    Hf(&'static str),
-    /// A GGUF already on disk (`-m`).
-    Local(PathBuf),
-}
+/// The FIM preset of each model `Auto` can serve, in preset-file order.
+///
+/// [`AiModelId::fim_presets`] (what the preset file holds) and
+/// [`AiModelId::route`] (what a request asks for) both read this table, and
+/// `route` only picks from what `fim_presets` returns. Thus a request can
+/// only name a section that the file holds.
+const AUTO_PRESETS: [(&str, AiModelId); 2] = [
+    (presets::FIM_PIXIE_MODEL, AiModelId::Pixie),
+    (presets::FIM_SPRITE_MODEL, AiModelId::Sprite),
+];
+
+/// The file extensions `Auto` gives to pixie-100m (lowercase, no dot). Every
+/// other file goes to sprite-100m.
+const PYTHON_EXTENSIONS: [&str; 3] = ["py", "pyi", "pyw"];
 
 /// The GGUF the `Sprite` tier serves. `$JADE_SPRITE_MODEL` overrides it, so a
 /// fresh export can be tried without rebuilding the app.
@@ -86,16 +104,92 @@ pub fn sprite_model_path() -> PathBuf {
     }
 }
 
+/// The GGUF the `Pixie` tier serves. `$JADE_PIXIE_MODEL` overrides it, as
+/// `$JADE_SPRITE_MODEL` does for sprite.
+///
+/// `pixie-100m-mw0.02` (trained 2026-12-07): the base run plus an anneal with
+/// a middle-loss weight of 0.02. 38.1% Perfect Lines on held-out Python on
+/// the training box. On this laptop, through llama-server at `-b 1706`, it
+/// gets 34.1% at 158-243 ms for each request, against 35.2% at 341-362 ms for
+/// Qwen2.5-Coder 0.5B on the same cases: equal inside the noise, and 1.5 to
+/// 2.2 times faster. See `ml/PIXIE.md`.
+pub fn pixie_model_path() -> PathBuf {
+    match std::env::var("JADE_PIXIE_MODEL") {
+        Ok(p) if !p.is_empty() => PathBuf::from(p),
+        _ => PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join("models/pixie-100m/pixie-100m-mw0.02-q8_0.gguf"),
+    }
+}
+
 impl AiModelId {
-    /// Where the weights come from (TS :20-22 knew only `-hf`).
-    pub fn source(self) -> ModelSource {
+    /// The GGUF this tier serves. `Auto` has no one model; it answers with
+    /// sprite-100m's file, its model for every file that is not Python, for
+    /// a caller that needs one. The preset file and the routing never ask
+    /// `Auto` for a path: they use [`fim_presets`](Self::fim_presets).
+    pub fn model_path(self) -> PathBuf {
         match self {
-            AiModelId::Fastest => ModelSource::Hf("ggml-org/Qwen2.5-Coder-0.5B-Q8_0-GGUF"),
-            AiModelId::Fast => ModelSource::Hf("ggml-org/Qwen2.5-Coder-1.5B-Q8_0-GGUF"),
-            AiModelId::Balanced => ModelSource::Hf("ggml-org/Qwen2.5-Coder-3B-Q8_0-GGUF"),
-            AiModelId::Best => ModelSource::Hf("ggml-org/Qwen2.5-Coder-7B-Q8_0-GGUF"),
-            AiModelId::Sprite => ModelSource::Local(sprite_model_path()),
+            AiModelId::Sprite | AiModelId::Auto => sprite_model_path(),
+            AiModelId::Pixie => pixie_model_path(),
         }
+    }
+
+    /// The FIM sections the preset file holds for this tier, as
+    /// (preset id, model tier) pairs, in file order.
+    ///
+    /// A tier the user chose by name has one section, [`presets::FIM_MODEL`],
+    /// whether or not its GGUF exists (the backend refuses to start without
+    /// it). `Auto` has a section for each model whose GGUF is on disk:
+    /// [`presets::FIM_PIXIE_MODEL`], then [`presets::FIM_SPRITE_MODEL`]. It is
+    /// empty when neither file exists, and the backend then refuses to start.
+    pub fn fim_presets(self) -> Vec<(&'static str, AiModelId)> {
+        if self != AiModelId::Auto {
+            return vec![(presets::FIM_MODEL, self)];
+        }
+        AUTO_PRESETS
+            .into_iter()
+            .filter(|(_, tier)| tier.model_path().exists())
+            .collect()
+    }
+
+    /// The preset that a request for `filename` names in its `model` field.
+    ///
+    /// A tier the user chose by name always names [`presets::FIM_MODEL`].
+    /// `Auto` reads the extension of `filename` (case-insensitive):
+    ///
+    /// | file | wanted model | preset |
+    /// |---|---|---|
+    /// | `.py`, `.pyi`, `.pyw` | pixie-100m | [`presets::FIM_PIXIE_MODEL`] |
+    /// | any other file, or no file name | sprite-100m | [`presets::FIM_SPRITE_MODEL`] |
+    ///
+    /// `Auto` picks only from [`fim_presets`](Self::fim_presets): when the
+    /// wanted model's GGUF does not exist, the request goes to the model that
+    /// does exist. When neither exists, it names [`presets::FIM_MODEL`], the
+    /// one section of a preset file from a Jade before `Auto`, which is the
+    /// only server `Auto` can then be connected to.
+    ///
+    /// The check runs for each request (a `stat` for each GGUF), so a GGUF
+    /// that appears after the server started can produce a request for a
+    /// section that the running server does not have. The backend then
+    /// retries on [`presets::FIM_MODEL`], and a restart of the server adds
+    /// the section.
+    pub fn route(self, filename: Option<&str>) -> &'static str {
+        let sections = self.fim_presets();
+        let python = filename
+            .and_then(|f| Path::new(f).extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| PYTHON_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+        let wanted = if python {
+            AiModelId::Pixie
+        } else {
+            AiModelId::Sprite
+        };
+        // A named tier holds one section, `FIM_MODEL`, so it falls through
+        // to `first()` for every file whose model it is not.
+        sections
+            .iter()
+            .find(|(_, tier)| *tier == wanted)
+            .or(sections.first())
+            .map_or(presets::FIM_MODEL, |&(id, _)| id)
     }
 
     /// `-b` / `-ub` for this model. llama-server derives how much prefix
@@ -108,21 +202,30 @@ impl AiModelId {
     /// at 1792. CAUTION — that curve is NOT monotonic (1408 scores below
     /// 1024, and 1920 collapses to ~9%), so 1792 is the best measured point,
     /// not an understood optimum. See `ml/HANDOFF.md`.
+    ///
+    /// pixie-100m trains with the same clamp (prefix 1280 + suffix 448
+    /// tokens), and 1706 is that clamp. Its curve is almost flat: 37.05%
+    /// Perfect Lines at `-b 1024`, 38.30% at 1706, 37.65% at 1792, and 36.25%
+    /// at 1920 (`ml/PIXIE.md`). 1706 is the peak. `-b 1024` would cost 1.25
+    /// points and make a request faster: a p50 of about 100 ms against
+    /// 158-243 ms on this laptop.
+    ///
+    /// `Auto` answers with sprite-100m's value, as for
+    /// [`model_path`](Self::model_path). The preset file gives each of its
+    /// sections the batch size of that section's own model.
     pub fn batch(self) -> u32 {
         match self {
-            AiModelId::Sprite => 1792,
-            _ => 1024,
+            AiModelId::Sprite | AiModelId::Auto => 1792,
+            AiModelId::Pixie => 1706,
         }
     }
 
     /// Human-readable label used in status detail strings (TS :20-22).
     pub fn label(self) -> &'static str {
         match self {
-            AiModelId::Fastest => "Qwen2.5-Coder 0.5B",
-            AiModelId::Fast => "Qwen2.5-Coder 1.5B",
-            AiModelId::Balanced => "Qwen2.5-Coder 3B",
-            AiModelId::Best => "Qwen2.5-Coder 7B",
+            AiModelId::Auto => "Auto",
             AiModelId::Sprite => "sprite-100m",
+            AiModelId::Pixie => "pixie-100m",
         }
     }
 }

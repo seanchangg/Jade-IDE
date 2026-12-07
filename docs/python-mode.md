@@ -10,6 +10,7 @@ Jade has no separate Python mode. When the active tab is a `.py` file, Build and
 | Indent | Refer to "Indent" below |
 | Brackets and quotes | `(`, `[`, `{`, `"`, and `'` insert their closer. This applies to all languages |
 | Diagnostics, completion, hover | A Python language server supplies them. Refer to "The language server" below |
+| Ghost text | The model tier in the AI menu supplies it. Refer to "Ghost text" below |
 | Structure tab | An outline of the classes, the functions, the methods, and the class attributes. Click a row to go to its line |
 | Build | A syntax check of the file. A syntax error shows as a build error with its line |
 | Run | The interpreter starts the file. No build is necessary first |
@@ -48,6 +49,38 @@ the top bar, completion, hover, signature help, and go-to-definition.
 - With `pylsp`, pyflakes finds the problems. The style checks (pycodestyle, mccabe) are off.
 - The server reads the packages of the project virtual environment (`.venv`, then `venv`).
 - If the machine has no server, the Output panel shows one line and the editor has no diagnostics.
+
+## Ghost text
+
+Select the model tier in the AI menu (the sparkle button). The menu has three tiers:
+
+- **Auto — by file type.** The default. Auto selects the model for each request from the file extension:
+  pixie for Python, sprite for the rest. Case is not important.
+- **pixie-100m.** A 100M model that Jade trained on Python, with a focus on AI and ML code. It serves all
+  files.
+- **sprite-100m.** A 100M model that Jade trained on C++ and Metal. It serves all files.
+
+| File | Model with Auto |
+|---|---|
+| `.py`, `.pyi`, `.pyw` | pixie-100m |
+| All other files, and a tab with no file | sprite-100m |
+
+- One `llama-server` serves the two models. It loads a model when the first request for that model comes.
+- If only one of the two GGUF files is on the machine, Auto uses that model for all files.
+- If neither GGUF file is on the machine, Auto does not start. The AI menu shows the two paths and the two
+  environment variables.
+- If you select pixie-100m or sprite-100m and its GGUF is not on the machine, the AI menu shows the missing
+  path.
+- Jade requests ghost text for `.py` files. It does not request ghost text for `.pyi` and `.pyw` files.
+- An `ai.json` from an older Jade that names a Qwen2.5-Coder tier (`fastest`, `fast`, `balanced`, `best`)
+  loads as Auto.
+
+Two environment variables move the GGUF files:
+
+| Model | Default file | Variable |
+|---|---|---|
+| pixie-100m | `~/models/pixie-100m/pixie-100m-mw0.02-q8_0.gguf` | `JADE_PIXIE_MODEL` |
+| sprite-100m | `~/models/sprite-100m/sprite-100m-v2-mw-q8_0.gguf` | `JADE_SPRITE_MODEL` |
 
 ## The interpreter
 

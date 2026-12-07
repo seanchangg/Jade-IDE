@@ -452,8 +452,9 @@ port. Also dead: store keys `workspaceReady`, `debugPausedLine` (init-only),
   from failing sanitizer output into `errorLine`. Debug builds with forced `-O0`.
 - **AI menu**: enable checkbox (disable **kills the model server to free
   GPU/unified memory** — deliberate, `app.ts:290-291`), multiline checkbox, model
-  select (Fast 1.5B / Balanced 3B ~3.3GB / Best 7B ~8GB; disabled with tooltip when
-  on an external server), live status footer. Button states: active / pulsing
+  select (disabled with tooltip when on an external server), live status footer.
+  The Rust port replaced the old Qwen2.5-Coder tiers with Auto / pixie-100m /
+  sprite-100m (2026-12-07; see `docs/python-mode.md`). Button states: active / pulsing
   `ai-starting` / dimmed `ai-off`.
 - **Theme toggle**: swaps Monaco theme + `body.light-mode` + publishes `themeMode`
   (consumed by xterm palettes and canvas charts), persists.
@@ -628,9 +629,12 @@ with cached value between, `-1` = unavailable, module load failure tolerated.
 `/health`. Endpoint resolution: `JADE_FIM_ENDPOINT` → `127.0.0.1:8012`
 (llama.vscode convention) → spawn managed on **8630**. Binary discovery:
 `JADE_LLAMA_SERVER` env → PATH → `/opt/homebrew/bin, /usr/local/bin,
-/opt/local/bin` (GUI apps lack shell PATH). Models: Qwen2.5-Coder 1.5B/3B/7B
-Q8_0 GGUF via `-hf`. Spawn args: `-ngl 99 -ub 1024 -b 1024 --ctx-size 0
---cache-reuse 256`. Request: n_predict 64 (single-line, stop `\n`) / 96, top_k 40,
+/opt/local/bin` (GUI apps lack shell PATH). Models: the old app served
+Qwen2.5-Coder Q8_0 GGUFs via `-hf`; the Rust port serves local GGUFs of
+pixie-100m and sprite-100m through a router preset file
+(`crates/jade-ai/src/presets.rs`), each with its own batch size. Spawn args:
+`--models-preset <file> --models-max <n>`; the per-model flags (`-ngl 99`,
+`-b`/`-ub`, `--ctx-size 0`, `--cache-reuse 256`) are keys in the file. Request: n_predict 64 (single-line, stop `\n`) / 96, top_k 40,
 top_p 0.99, temp 0.1, `cache_prompt: true`, `t_max_predict_ms: 1500`.
 Timeouts: health 800ms, request 4000ms, startup deadline 15min (first-run model
 download), health poll 1500ms. In-flight request aborted on supersede

@@ -7,7 +7,7 @@
 //! `~/.config/jade/ai.json`, loaded once at startup and rewritten whenever the
 //! user picks a tier or toggles multi-line in the sparkle AI menu.
 //!
-//! Read errors are swallowed to defaults (Fast tier, single-line), same forgiving
+//! Read errors are swallowed to defaults (Auto tier, single-line), same forgiving
 //! behavior as [`crate::prefs`].
 
 use std::path::PathBuf;
@@ -18,8 +18,9 @@ use jade_ai::AiModelId;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiPrefs {
-    /// Managed-model tier (`aiModel`): serialized lowercase — `"fast"` /
-    /// `"balanced"` / `"best"` (see `AiModelId`'s `serde(rename_all)`).
+    /// Managed-model tier (`aiModel`): serialized lowercase — `"auto"` /
+    /// `"pixie"` / `"sprite"` (see `AiModelId`'s `serde(rename_all)`). The
+    /// names of the removed Qwen2.5-Coder tiers load as `"auto"`.
     #[serde(default)]
     pub model: AiModelId,
     /// Multi-line ghost mode (`aiMultiline`): 6-line blocks vs single line.
@@ -105,27 +106,79 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("ai.json");
 
-        // Fresh (missing file) → defaults: Fast tier, single-line, and —
+        // Fresh (missing file) → defaults: Auto tier, single-line, and —
         // security-relevant — Visualize OFF until consented.
         let mut p = AiPrefs::load_from(&path);
-        assert_eq!(p.model, AiModelId::Fast);
+        assert_eq!(p.model, AiModelId::Auto);
         assert!(!p.multiline);
         assert!(!p.visualize_enabled, "visualize must default to off");
         assert!(p.edit_journal, "the edit journal defaults to on");
 
-        p.model = AiModelId::Balanced;
+        p.model = AiModelId::Sprite;
         p.multiline = true;
         p.visualize_enabled = true;
         p.save();
 
         let loaded = AiPrefs::load_from(&path);
-        assert_eq!(loaded.model, AiModelId::Balanced);
+        assert_eq!(loaded.model, AiModelId::Sprite);
         assert!(loaded.multiline);
         assert!(loaded.visualize_enabled);
 
-        // Tier serializes as the lowercase tag the old Jade wrote.
+        // Tier serializes as a lowercase tag, as the old Jade wrote it.
         let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(raw.contains("\"balanced\""), "got: {raw}");
+        assert!(raw.contains("\"sprite\""), "got: {raw}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `ai.json` saved with a removed Qwen2.5-Coder tier, or with the old
+    /// `"ghost"` name, must load with its other settings. An unknown tier name
+    /// would fail the whole parse and drop every field to the defaults.
+    #[test]
+    fn old_tier_names_still_load() {
+        let dir = std::env::temp_dir().join(format!("jade-aiprefs-old-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ai.json");
+
+        for (old, tier) in [
+            ("fastest", AiModelId::Auto),
+            ("fast", AiModelId::Auto),
+            ("balanced", AiModelId::Auto),
+            ("best", AiModelId::Auto),
+            ("ghost", AiModelId::Sprite),
+        ] {
+            std::fs::write(
+                &path,
+                format!(r#"{{"model":"{old}","multiline":true,"visualize_enabled":true}}"#),
+            )
+            .unwrap();
+            let loaded = AiPrefs::load_from(&path);
+            assert_eq!(loaded.model, tier, "{old}");
+            assert!(loaded.multiline, "{old}: the other fields load too");
+            assert!(loaded.visualize_enabled, "{old}: the other fields load too");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `Auto` and `Pixie` must survive a save and a reload. A name that does
+    /// not parse drops the whole file to defaults, and the user's tier with it.
+    #[test]
+    fn roundtrip_auto_and_pixie() {
+        let dir = std::env::temp_dir().join(format!("jade-aiprefs-auto-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ai.json");
+
+        for (tier, name) in [(AiModelId::Auto, "\"auto\""), (AiModelId::Pixie, "\"pixie\"")] {
+            let mut p = AiPrefs::load_from(&path);
+            p.model = tier;
+            p.multiline = true;
+            p.save();
+
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(raw.contains(name), "got: {raw}");
+            let loaded = AiPrefs::load_from(&path);
+            assert_eq!(loaded.model, tier);
+            assert!(loaded.multiline, "the other fields load too");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

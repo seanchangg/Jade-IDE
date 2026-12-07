@@ -11,6 +11,8 @@
 //!   the TS `this.stopped` flag did (TS :59, :234-235).
 //! - `/infill` runs off the lifecycle lock and reads the current endpoint from
 //!   the published status, so a slow managed health-probe never blocks typing.
+//!   It reads the tier, which routes each request, from a copy outside the
+//!   lock (`Shared::fim_tier`) for the same reason.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::task::AbortHandle;
 
-use crate::{AiModelId, AiState, AiStatus, InfillRequest, InfillResult, ModelSource};
+use crate::{AiModelId, AiState, AiStatus, InfillRequest, InfillResult};
 
 // ── Constants (TS :15-29) ──
 const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8012";
@@ -68,6 +70,11 @@ struct Shared {
     /// superseding call can abort it (the `AbortController` port, TS :36, :122).
     inflight: std::sync::Mutex<Option<(u64, AbortHandle)>>,
     inflight_gen: AtomicU64,
+    /// A copy of `lifecycle.model_id`, which `/infill` reads to route each
+    /// request (`AiModelId::route`). `start` and `stop` hold the lifecycle
+    /// lock for seconds, and a keystroke must not wait on them. Written only
+    /// under the lifecycle lock, together with `model_id`.
+    fim_tier: std::sync::Mutex<AiModelId>,
     client: reqwest::Client,
     /// Per-request `/infill` timeout (TS `REQUEST_TIMEOUT_MS`, :26). Field rather
     /// than constant only so tests can shorten it without a multi-second wait.
@@ -108,6 +115,7 @@ impl InlineCompletionBackend {
                 managed_pid: AtomicU32::new(0),
                 inflight: std::sync::Mutex::new(None),
                 inflight_gen: AtomicU64::new(0),
+                fim_tier: std::sync::Mutex::new(AiModelId::default()),
                 client,
                 request_timeout,
             }),
@@ -272,6 +280,9 @@ impl InlineCompletionBackend {
                 return;
             }
             life.model_id = id;
+            // Before any early return: an adopted or external server keeps
+            // running, and its requests must route by the new tier at once.
+            *shared.fim_tier.lock().unwrap() = id;
 
             let using_managed = life.proc.is_some();
             let state = shared.status_tx.borrow().state;
@@ -294,6 +305,13 @@ impl InlineCompletionBackend {
     /// POST `/infill`. Single-flight: a new call aborts the in-flight one so the
     /// server's single slot isn't stuck on a stale suggestion (TS :117-155).
     /// Returns `None` on any error, non-2xx, timeout, or abort.
+    ///
+    /// The request names the preset that the tier routes `req.filename` to
+    /// (`AiModelId::route`). When that preset is not [`FIM_MODEL`] and the
+    /// server answers non-2xx, the request goes once more to [`FIM_MODEL`],
+    /// in the same task, so a superseding call still aborts it.
+    ///
+    /// [`FIM_MODEL`]: crate::presets::FIM_MODEL
     pub async fn infill(&self, req: &InfillRequest) -> Option<InfillResult> {
         let shared = &self.shared;
 
@@ -308,7 +326,8 @@ impl InlineCompletionBackend {
         shared.abort_inflight();
 
         let gen = shared.inflight_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let body = infill_body(req);
+        let tier = *shared.fim_tier.lock().unwrap();
+        let mut body = infill_body(req, tier);
         let url = format!("{endpoint}/infill");
         let client = shared.client.clone();
         let request_timeout = shared.request_timeout;
@@ -317,13 +336,27 @@ impl InlineCompletionBackend {
         // reqwest future (dropping it), mirroring `controller.abort()`. The 4s
         // timeout stands in for the TS `setTimeout(() => controller.abort())`.
         let handle = tokio::spawn(async move {
-            let resp = client
-                .post(&url)
-                .json(&body)
-                .timeout(request_timeout)
-                .send()
-                .await
-                .ok()?;
+            let post = |body: &serde_json::Value| {
+                client
+                    .post(&url)
+                    .json(body)
+                    .timeout(request_timeout)
+                    .send()
+            };
+            let mut resp = post(&body).await.ok()?;
+            // A server can lack the routed preset. The usual case is a server
+            // adopted from a Jade before `Auto`: its preset file has only
+            // `[jade-fim]`. The router then refuses the request. Ask once
+            // more on `jade-fim`, so the file still gets ghost text from the
+            // model that server has.
+            //
+            // A GGUF that appeared after this server started is the other
+            // case. An `Auto` server has no `[jade-fim]`, so the retry fails
+            // too, and that file type gets no ghost text until a restart.
+            if !resp.status().is_success() && body["model"] != crate::presets::FIM_MODEL {
+                body["model"] = crate::presets::FIM_MODEL.into();
+                resp = post(&body).await.ok()?;
+            }
             if !resp.status().is_success() {
                 return None; // `if (!res.ok) return null` (TS :145)
             }
@@ -388,37 +421,51 @@ impl Shared {
         let endpoint = managed_endpoint();
         let model = life.model_id;
 
-        // A local GGUF that is not there can never become ready, and the poll
-        // loop would just time out. Say so now, with the path we looked for.
-        let (_src_flag, _src_value) = match model.source() {
-            ModelSource::Hf(repo) => ("-hf", repo.to_string()),
-            ModelSource::Local(path) => {
+        // A GGUF that is not there can never become ready, and the poll loop
+        // would just time out. Say so now, with the path we looked for.
+        match model {
+            AiModelId::Sprite | AiModelId::Pixie => {
+                let path = model.model_path();
                 if !path.exists() {
+                    let var = if model == AiModelId::Pixie {
+                        "JADE_PIXIE_MODEL"
+                    } else {
+                        "JADE_SPRITE_MODEL"
+                    };
                     self.set_status(AiStatus::new(
                         AiState::Error,
                         format!(
                             "{} needs a GGUF at {}. Build one with ml/train/export_gguf.py, \
-                             or set JADE_SPRITE_MODEL to point elsewhere.",
+                             or set {var} to point elsewhere.",
                             model.label(),
                             path.display()
                         ),
                     ));
                     return;
                 }
-                ("-m", path.to_string_lossy().into_owned())
             }
-        };
+            // `Auto` starts with either model alone: `fim_presets` leaves a
+            // missing GGUF out, and `route` sends its files to the other
+            // model. With neither file there is nothing to serve.
+            AiModelId::Auto => {
+                if model.fim_presets().is_empty() {
+                    self.set_status(AiStatus::new(
+                        AiState::Error,
+                        format!(
+                            "Auto needs a GGUF of pixie-100m or sprite-100m, and neither \
+                             exists: {} (set JADE_PIXIE_MODEL to move it), {} (set \
+                             JADE_SPRITE_MODEL to move it). Build one with \
+                             ml/train/export_gguf.py.",
+                            AiModelId::Pixie.model_path().display(),
+                            AiModelId::Sprite.model_path().display()
+                        ),
+                    ));
+                    return;
+                }
+            }
+        }
 
-        self.set_status(AiStatus::new(
-            AiState::Starting,
-            format!(
-                "Starting {} + {} (downloads on first use)…",
-                model.label(),
-                life.chat_tier.label()
-            ),
-        ));
-
-        // Router mode: ONE server, two presets, each loaded on demand.
+        // Router mode: ONE server, two or more presets, each loaded on demand.
         //
         // The completion model cannot also serve chat — asked to follow an
         // instruction it emits ChatML control tokens on a loop — so Jade needs
@@ -431,20 +478,43 @@ impl Shared {
         // The per-model flags that used to live here (`-ngl`, `-b`/`-ub`,
         // `--ctx-size`, `--cache-reuse`) moved into the preset file, which is
         // where the router expects them (`crate::presets::render`).
+        //
+        // `Auto` writes a FIM preset for each model whose GGUF exists, and
+        // `--models-max` grows with them, so all of them can stay loaded.
         let preset_path = crate::presets::default_path();
-        if let Err(e) = crate::presets::write(&preset_path, model, life.chat_tier) {
-            self.set_status(AiStatus::new(
-                AiState::Error,
-                format!("Could not write the model preset file: {e}"),
-            ));
-            return;
-        }
+        let fim_presets = match crate::presets::write(&preset_path, model, life.chat_tier) {
+            Ok(written) => written,
+            Err(e) => {
+                self.set_status(AiStatus::new(
+                    AiState::Error,
+                    format!("Could not write the model preset file: {e}"),
+                ));
+                return;
+            }
+        };
+
+        // The status names the models the file really holds: for `Auto`,
+        // the ones whose GGUF exists. Only the chat model is a download.
+        let (starting, ready) = if model == AiModelId::Auto {
+            let names = fim_names(&fim_presets);
+            (format!("Auto ({names})"), format!("Auto: {names}"))
+        } else {
+            (model.label().to_string(), model.label().to_string())
+        };
+        self.set_status(AiStatus::new(
+            AiState::Starting,
+            format!(
+                "Starting {starting} + {} (the chat model downloads on first use)…",
+                life.chat_tier.label()
+            ),
+        ));
+
         let mut cmd = Command::new(bin);
         cmd.args([
             "--models-preset",
             &preset_path.to_string_lossy(),
             "--models-max",
-            crate::presets::MODELS_MAX,
+            &crate::presets::models_max(model).to_string(),
             "--host",
             "127.0.0.1",
             "--port",
@@ -504,7 +574,7 @@ impl Shared {
         let shared = self.clone();
         let deadline = Instant::now() + Duration::from_millis(STARTUP_DEADLINE_MS);
         tokio::spawn(async move {
-            shared.poll_ready(gen, endpoint, model, deadline, stderr_tail).await;
+            shared.poll_ready(gen, endpoint, ready, deadline, stderr_tail).await;
         });
     }
 
@@ -512,7 +582,8 @@ impl Shared {
         self: Arc<Self>,
         gen: u64,
         endpoint: String,
-        model: AiModelId,
+        // What "Local model ready (…)" names: a tier label, or the `Auto` list.
+        ready: String,
         deadline: Instant,
         stderr_tail: Arc<std::sync::Mutex<String>>,
     ) {
@@ -556,7 +627,7 @@ impl Shared {
 
             if self.is_healthy(&endpoint).await {
                 self.set_status(AiStatus::ready(
-                    format!("Local model ready ({})", model.label()),
+                    format!("Local model ready ({ready})"),
                     endpoint.clone(),
                 ));
                 return;
@@ -582,11 +653,21 @@ impl Shared {
     }
 }
 
+/// The models of the FIM presets in a status line, in file order:
+/// "pixie-100m, sprite-100m".
+fn fim_names(presets: &[(&'static str, AiModelId)]) -> String {
+    presets
+        .iter()
+        .map(|(_, tier)| tier.label())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Build the `/infill` request body exactly as the TS did (TS :132-142).
-fn infill_body(req: &InfillRequest) -> serde_json::Value {
+fn infill_body(req: &InfillRequest, tier: AiModelId) -> serde_json::Value {
     serde_json::json!({
-        // Router mode serves two presets; name the one that can do this.
-        "model": crate::presets::FIM_MODEL,
+        // Router mode serves several presets; name the one for this file.
+        "model": tier.route(req.filename.as_deref()),
         "input_prefix": req.prefix,
         "input_suffix": req.suffix,
         "n_predict": if req.single_line { 64 } else { 96 },
