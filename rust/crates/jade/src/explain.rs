@@ -822,6 +822,48 @@ impl AskPrompt {
 /// [`ExplainCard::note_step`].
 pub const STEP_NOTE_MAX_CHARS: usize = 200;
 
+/// The most file names in the line under an answer. The answer names the
+/// files itself; the line is only a summary.
+pub const FOOTNOTE_MAX_FILES: usize = 2;
+
+/// Where the byte `offset` is after an edit that replaced the bytes
+/// `start..old_end` with `new_len` bytes. An offset in the replaced text
+/// stays in the new text.
+pub fn offset_after_edit(offset: usize, start: usize, old_end: usize, new_len: usize) -> usize {
+    let new_end = start + new_len;
+    if offset <= start {
+        offset
+    } else if offset >= old_end {
+        offset - old_end + new_end
+    } else {
+        offset.min(new_end)
+    }
+}
+
+/// Where the byte `range` is after an edit that replaced the bytes
+/// `start..old_end` with `new_len` bytes.
+///
+/// An edit before the range moves it, and an edit after the range does
+/// nothing. An edit that touches the range makes it grow to hold all of the
+/// new text: the range is the code that a card is about, and the code that
+/// the Ask agent wrote there is a part of it.
+pub fn range_after_edit(range: Range<usize>, start: usize, old_end: usize, new_len: usize) -> Range<usize> {
+    let new_end = start + new_len;
+    if old_end <= range.start {
+        let moved = |offset: usize| offset - old_end + new_end;
+        moved(range.start)..moved(range.end)
+    } else if range.end <= start {
+        range
+    } else {
+        let end = if range.end >= old_end {
+            range.end - old_end + new_end
+        } else {
+            new_end
+        };
+        range.start.min(start)..end
+    }
+}
+
 /// Where an Explain request has got to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExplainPhase {
@@ -866,6 +908,11 @@ pub struct ExplainCard {
     /// The tool calls of the Ask agent, in order, as short labels. Empty for
     /// a request with no tools.
     pub steps: Vec<String>,
+    /// How many of the steps wrote a file. The other steps are lookups.
+    pub writes: usize,
+    /// The names of the files that the Ask agent changed for this answer, in
+    /// the order of their first change.
+    pub changed: Vec<String>,
     /// The earlier turns of an Ask conversation, oldest first. The card
     /// shows them above the current question, and a follow-up request holds
     /// them.
@@ -889,6 +936,8 @@ impl ExplainCard {
             first_text_ms: None,
             question: None,
             steps: Vec::new(),
+            writes: 0,
+            changed: Vec::new(),
             history: Vec::new(),
         }
     }
@@ -995,6 +1044,38 @@ impl ExplainCard {
             self.prose.push_str("\n\n");
         }
         self.phase = ExplainPhase::Thinking;
+    }
+
+    /// A write call of the Ask agent succeeded: the file at `path` changed.
+    pub fn note_write(&mut self, path: &Path) {
+        self.writes += 1;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if !self.changed.contains(&name) {
+            self.changed.push(name);
+        }
+    }
+
+    /// The quiet line under a complete answer: how much the Ask agent looked
+    /// up, and which files it changed. `None` for an answer with no steps.
+    pub fn footnote(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let lookups = self.steps.len().saturating_sub(self.writes);
+        if lookups > 0 {
+            parts.push(format!("{lookups} {}", if lookups == 1 { "lookup" } else { "lookups" }));
+        }
+        if !self.changed.is_empty() {
+            let shown = self.changed.len().min(FOOTNOTE_MAX_FILES);
+            let mut files = self.changed[..shown].join(", ");
+            let more = self.changed.len() - shown;
+            if more > 0 {
+                files.push_str(&format!(", and {more} more"));
+            }
+            parts.push(format!("Changed {files}"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
     }
 
     /// Whether the response was cut short at the token cap.
@@ -1306,6 +1387,70 @@ mod tests {
         c.note_step("Read a.cpp".into());
         assert_eq!(c.prose, "`main` calls it.");
         assert_eq!(c.steps, vec!["Search for \"total\"".to_string()]);
+    }
+
+    /// The line under an answer counts the lookups and names the files that
+    /// changed. A write is a step, but it is not a lookup.
+    #[test]
+    fn the_footnote_counts_lookups_and_names_changed_files() {
+        let mut c = card().with_question(Some("rename it".into()), Vec::new());
+        assert_eq!(c.footnote(), None);
+        c.note_step("Read a.cpp".into());
+        assert_eq!(c.footnote().as_deref(), Some("1 lookup"));
+        c.note_step("Change a.cpp".into());
+        c.note_write(Path::new("/w/proj/a.cpp"));
+        assert_eq!(c.footnote().as_deref(), Some("1 lookup \u{b7} Changed a.cpp"));
+        // A second change of the same file adds no name.
+        c.note_step("Change a.cpp".into());
+        c.note_write(Path::new("/w/proj/a.cpp"));
+        assert_eq!(c.changed, vec!["a.cpp".to_string()]);
+        for name in ["b.h", "c.h", "d.h"] {
+            c.note_step(format!("Write {name}"));
+            c.note_write(&Path::new("/w/proj").join(name));
+        }
+        assert_eq!(
+            c.footnote().as_deref(),
+            Some("1 lookup \u{b7} Changed a.cpp, b.h, and 2 more")
+        );
+
+        // Only writes: no count of lookups.
+        let mut c = card().with_question(Some("rename it".into()), Vec::new());
+        c.note_step("Change a.cpp".into());
+        c.note_write(Path::new("a.cpp"));
+        assert_eq!(c.footnote().as_deref(), Some("Changed a.cpp"));
+    }
+
+    /// The range of a card follows an edit of the Ask agent: it moves with
+    /// an edit before it, and it grows to hold an edit that touches it.
+    #[test]
+    fn a_range_follows_an_edit() {
+        // "0123456789", range 4..8.
+        // Before the range: 1..3 becomes 5 bytes, so the range moves by 3.
+        assert_eq!(range_after_edit(4..8, 1, 3, 5), 7..11);
+        // An insert at the start of the range is before it.
+        assert_eq!(range_after_edit(4..8, 4, 4, 2), 6..10);
+        // After the range, and an insert at its end: no change.
+        assert_eq!(range_after_edit(4..8, 9, 10, 0), 4..8);
+        assert_eq!(range_after_edit(4..8, 8, 8, 3), 4..8);
+        // In the range: 5..6 becomes 4 bytes.
+        assert_eq!(range_after_edit(4..8, 5, 6, 4), 4..11);
+        // Across the start: 2..6 becomes 1 byte. The new text is in.
+        assert_eq!(range_after_edit(4..8, 2, 6, 1), 2..5);
+        // Across the end: 6..10 becomes 2 bytes.
+        assert_eq!(range_after_edit(4..8, 6, 10, 2), 4..8);
+        // Around all of it: 0..10 becomes 3 bytes.
+        assert_eq!(range_after_edit(4..8, 0, 10, 3), 0..3);
+    }
+
+    #[test]
+    fn an_offset_follows_an_edit() {
+        assert_eq!(offset_after_edit(2, 4, 6, 9), 2, "before the edit");
+        assert_eq!(offset_after_edit(4, 4, 6, 9), 4, "at the start of the edit");
+        assert_eq!(offset_after_edit(6, 4, 6, 9), 13, "at the end of the old text");
+        assert_eq!(offset_after_edit(8, 4, 6, 0), 6, "after a removal");
+        // In the replaced text: the offset stays in the new text.
+        assert_eq!(offset_after_edit(5, 4, 8, 3), 5);
+        assert_eq!(offset_after_edit(7, 4, 8, 1), 5);
     }
 
     /// A long text before a tool call is a part of the answer: it stays.

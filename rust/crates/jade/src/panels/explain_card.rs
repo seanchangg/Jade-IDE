@@ -21,8 +21,8 @@ use gpui::{div, prelude::*, px, Context, MouseButton};
 
 use crate::app::JadeApp;
 use crate::beautiful::{
-    self, chip, icon_button, pixel_loader, status_pill, stream, text, BeautifulTokens, Card,
-    LoaderPattern,
+    self, chip, icon_button, pixel_loader, select, status_pill, stream, text, BeautifulTokens, Card,
+    LoaderPattern, TextSelect,
 };
 use crate::explain::{ExplainCard, ExplainPhase};
 
@@ -111,37 +111,47 @@ pub fn park_offscreen_anchor(anchor_y: f32, view_h: f32) -> f32 {
 /// `cx` is `Some` only for the in-editor card: the pop-out renders a different
 /// view type and gpui listeners bind to the concrete view, so the window shows
 /// the same content without the buttons.
+///
+/// The reader can select the questions, the answers, and a failure with the
+/// mouse (`sel`). The selection binds to no view, so it works in the window
+/// too. ⌘C copies it ([`JadeApp::explain_copy`]).
 pub fn body(
     card: &ExplainCard,
     t: &BeautifulTokens,
     now_ms: u64,
     scroll: &gpui::ScrollHandle,
+    sel: &TextSelect,
     cx: Option<&mut Context<JadeApp>>,
 ) -> impl IntoElement {
-    let mut col = Card::pad(t)
-        .id("explain-body")
-        .flex()
-        .flex_col()
-        .w_full()
-        .min_h(px(0.))
-        .gap(px(8.))
-        .overflow_y_scroll()
-        .track_scroll(scroll);
+    sel.begin();
+    let mut col = sel.area(
+        Card::pad(t)
+            .id("explain-body")
+            .flex()
+            .flex_col()
+            .w_full()
+            .min_h(px(0.))
+            .gap(px(8.))
+            .overflow_y_scroll()
+            .track_scroll(scroll),
+    );
 
     // The conversation (⌘K): the earlier turns, then the question the
     // current answer is for, so that the card reads alone.
     let question_line = |q: &str| {
+        sel.para();
         div()
             .w_full()
             .text_size(text::BODY)
             .text_color(t.ink_3)
             .line_height(px(18.))
-            .child(q.to_string())
+            .cursor_text()
+            .child(sel.text(q, select::wash(t)))
     };
     for turn in &card.history {
         col = col
             .child(question_line(&turn.question))
-            .child(stream::streaming_body(t, &turn.answer, SETTLED_MS, true));
+            .child(stream::streaming_body(t, &turn.answer, SETTLED_MS, true, sel));
     }
     if let Some(question) = &card.question {
         col = col.child(question_line(question));
@@ -170,7 +180,7 @@ pub fn body(
             );
         }
         ExplainPhase::Failed(err) => {
-            col = col.child(failure_body(t, err));
+            col = col.child(failure_body(t, err, sel));
         }
         _ => {}
     }
@@ -184,12 +194,15 @@ pub fn body(
         // scroll inside a half-empty card.
         let mut prose = div()
             .id("explain-prose")
+            // Lets the interaction tests point at the text of the answer.
+            .debug_selector(|| "explain-prose".into())
             .w_full()
             .child(stream::streaming_body(
                 t,
                 &card.prose,
                 card.stream_elapsed(now_ms),
                 !streaming,
+                sel,
             ));
         if streaming {
             prose = prose.child(stream::stream_caret(t));
@@ -197,16 +210,11 @@ pub fn body(
         col = col.child(prose);
     }
 
-    // How much the Ask agent looked up for this answer. One quiet line: the
-    // answer names the files and the pages itself.
-    if card.phase == ExplainPhase::Done && !card.steps.is_empty() {
-        let n = card.steps.len();
-        col = col.child(
-            div()
-                .text_size(text::SM)
-                .text_color(t.ink_3)
-                .child(format!("{n} {}", if n == 1 { "lookup" } else { "lookups" })),
-        );
+    // How much the Ask agent looked up for this answer, and the files that
+    // it changed. One quiet line: the answer names the lines and the pages
+    // itself.
+    if let Some(note) = card.footnote().filter(|_| card.phase == ExplainPhase::Done) {
+        col = col.child(div().text_size(text::SM).text_color(t.ink_3).child(note));
     }
 
     // ── actions ──────────────────────────────────────────────────────────
@@ -273,24 +281,28 @@ fn elapsed_timer(t: &BeautifulTokens, elapsed_ms: u64) -> impl IntoElement {
         .child(label)
 }
 
-/// A failure, told as a sentence rather than a status code.
-fn failure_body(t: &BeautifulTokens, err: &jade_ai::ChatError) -> impl IntoElement {
-    let mut col = div().flex().flex_col().gap(px(6.)).child(
+/// A failure, told as a sentence rather than a status code. The reader can
+/// select it: the text of an error is what goes into a search or a report.
+fn failure_body(t: &BeautifulTokens, err: &jade_ai::ChatError, sel: &TextSelect) -> impl IntoElement {
+    sel.para();
+    let mut col = div().flex().flex_col().gap(px(6.)).cursor_text().child(
         div()
             .text_size(text::LG)
             .font_weight(gpui::FontWeight::MEDIUM)
             .text_color(t.ink)
-            .child(err.headline()),
+            .child(sel.text(err.headline(), select::wash(t))),
     );
     if let Some(detail) = err.detail() {
+        sel.line();
         col = col.child(
             div()
                 .text_size(text::BODY)
                 .text_color(t.ink_2)
                 .line_height(px(18.))
-                .child(detail),
+                .child(sel.text(&detail, select::wash(t))),
         );
     }
+    sel.para();
     col
 }
 
@@ -440,7 +452,7 @@ pub fn render(
             ),
         );
     } else {
-        el = el.child(body(card, &t, now, &app.explain_scroll, Some(cx)));
+        el = el.child(body(card, &t, now, &app.explain_scroll, &app.explain_select, Some(cx)));
     }
 
     // The field of a follow-up question (⌘K), under the conversation.

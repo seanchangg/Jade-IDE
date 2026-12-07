@@ -3340,6 +3340,287 @@ async fn ask_prompt_cancels_without_a_request(cx: &mut TestAppContext) {
     });
 }
 
+/// Ask a question about row 1 of the fixture (`int alpha = 1;`, bytes
+/// 17..31). With an `answer`, the card gets it as a complete answer. Returns
+/// the generation of the card.
+fn ask_about_alpha(
+    app: &gpui::Entity<JadeApp>,
+    cx: &mut gpui::VisualTestContext,
+    answer: Option<&str>,
+) -> u64 {
+    use crate::app::AppEvent;
+    app.update_in(cx, |app, _w, cx| {
+        select_bytes(app, 17..31);
+        cx.notify();
+    });
+    cx.simulate_keystrokes("cmd-k");
+    cx.run_until_parked();
+    cx.simulate_input("what is alpha?");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let generation = app.read_with(cx, |app, _| app.explain.as_ref().unwrap().generation);
+    if let Some(answer) = answer {
+        app.update_in(cx, |app, _w, cx| {
+            app.apply_app_event(AppEvent::Explain {
+                generation,
+                delta: jade_ai::ChatDelta::Text(answer.to_string()),
+            });
+            app.apply_app_event(AppEvent::Explain {
+                generation,
+                delta: jade_ai::ChatDelta::Done {
+                    stop_reason: jade_ai::StopReason::EndTurn,
+                },
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+    generation
+}
+
+/// A write of the Ask agent goes into the open tab immediately, as one undo
+/// step. The tab has no changes to save, the caret stays on its code, and
+/// the card stays on the code that the agent changed.
+#[gpui::test]
+async fn ask_agent_write_goes_into_the_open_tab(cx: &mut TestAppContext) {
+    use crate::app::AppEvent;
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir);
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        stub_chat_credential(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let before = std::fs::read_to_string(&file).unwrap();
+    let generation = ask_about_alpha(&app, cx, None);
+
+    // The agent renames `alpha` at its two places in the file on disk.
+    let after = before.replace("alpha", "gamma_long");
+    std::fs::write(&file, &after).unwrap();
+    app.update_in(cx, |app, _w, cx| {
+        app.apply_app_event(AppEvent::ExplainStep {
+            generation,
+            label: "Change main.cpp".into(),
+        });
+        app.apply_app_event(AppEvent::ExplainWrote {
+            generation,
+            path: file.clone(),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    app.update_in(cx, |app, _w, cx| {
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.buffer.to_string(), after, "the tab shows the new text");
+        assert!(!tab.buffer.is_dirty(), "the buffer is equal to the file");
+        // The selection was `int alpha = 1;`. It holds the new name now,
+        // and not the lines down to the second place.
+        assert_eq!(tab.buffer.text_range(tab.buffer.selection().range()), "int gamma_long = 1;");
+
+        let c = app.explain.as_ref().unwrap();
+        assert_eq!(c.sel_range, 17..36);
+        assert_eq!((c.start_row, c.end_row), (1, 1));
+        assert!(!c.stale, "the change is the answer, so the card is not out of date");
+        assert_eq!(c.changed, vec!["main.cpp".to_string()]);
+        assert!(c.in_flight(), "a write does not complete the answer");
+
+        // A second event for the same text changes nothing.
+        let version = tab.buffer.version();
+        // The rename is not a rename of the user: no offer to apply it to
+        // the other places.
+        assert!(!app.sync_detect(0), "the sync detector saw the edit of the agent");
+        app.apply_app_event(AppEvent::ExplainWrote {
+            generation,
+            path: file.clone(),
+        });
+        assert_eq!(app.editor.active_tab().unwrap().buffer.version(), version);
+
+        app.apply_app_event(AppEvent::Explain {
+            generation,
+            delta: jade_ai::ChatDelta::Text("I renamed `alpha`.".into()),
+        });
+        app.apply_app_event(AppEvent::Explain {
+            generation,
+            delta: jade_ai::ChatDelta::Done {
+                stop_reason: jade_ai::StopReason::EndTurn,
+            },
+        });
+        let c = app.explain.as_ref().unwrap();
+        assert_eq!(c.footnote().as_deref(), Some("Changed main.cpp"));
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // ⌘Z takes the two edits of the agent back in one step. The buffer is
+    // then different from the file, so the tab has changes to save.
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.buffer.to_string(), before);
+        assert!(tab.buffer.is_dirty());
+        assert_eq!(tab.buffer.selection().range(), 17..31, "the selection is back");
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), after, "undo does not write the file");
+}
+
+/// A write of the Ask agent to a file whose tab has changes that are not on
+/// disk does not replace the text of the user.
+#[gpui::test]
+async fn ask_agent_write_keeps_a_tab_with_changes(cx: &mut TestAppContext) {
+    use crate::app::AppEvent;
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        stub_chat_credential(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let generation = ask_about_alpha(&app, cx, None);
+
+    // The user types while the agent is at work.
+    app.update_in(cx, |app, _w, cx| {
+        select_bytes(app, 0..0);
+        cx.notify();
+    });
+    cx.simulate_input("// mine\n");
+    cx.run_until_parked();
+    let typed = app.read_with(cx, |app, _| app.editor.active_tab().unwrap().buffer.to_string());
+    assert!(typed.starts_with("// mine\n"), "{typed}");
+
+    std::fs::write(&file, "int main() { return 0; }\n").unwrap();
+    app.update_in(cx, |app, _w, _cx| {
+        let toasts = app.toasts.len();
+        app.apply_app_event(AppEvent::ExplainWrote {
+            generation,
+            path: file.clone(),
+        });
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.buffer.to_string(), typed, "the text of the user stays");
+        assert!(tab.buffer.is_dirty());
+        assert_eq!(app.toasts.len(), toasts + 1, "the user is told");
+
+        // Before the agent starts, the tabs with changes go to disk: the
+        // agent reads the files, not the buffers.
+        app.save_tabs_for_agent(&dir);
+        assert!(!app.editor.active_tab().unwrap().buffer.is_dirty());
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), typed);
+}
+
+/// A write that arrives after the card went still updates the tab: the file
+/// did change. A card of a different request is then out of date.
+#[gpui::test]
+async fn a_late_agent_write_marks_a_new_card_stale(cx: &mut TestAppContext) {
+    use crate::app::AppEvent;
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir);
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        stub_chat_credential(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let old_generation = ask_about_alpha(&app, cx, None);
+
+    // A new request on the same selection: the old agent is now stopped,
+    // but one of its writes is still in the queue.
+    let after = std::fs::read_to_string(&file).unwrap().replace("alpha = 1", "alpha = 7");
+    std::fs::write(&file, &after).unwrap();
+    app.update_in(cx, |app, _w, cx| {
+        app.explain_trigger(cx);
+        let generation = app.explain.as_ref().unwrap().generation;
+        assert_ne!(generation, old_generation);
+        app.apply_app_event(AppEvent::ExplainWrote {
+            generation: old_generation,
+            path: file.clone(),
+        });
+        assert_eq!(app.editor.active_tab().unwrap().buffer.to_string(), after);
+        let c = app.explain.as_ref().unwrap();
+        assert!(c.stale, "the code under the new card changed");
+        assert!(c.changed.is_empty(), "the new card did not make the change");
+    });
+}
+
+/// The reader can select the text of an answer with the mouse, and ⌘C
+/// copies it. A press in the editor removes that selection, and ⌘C then
+/// copies from the editor again.
+#[gpui::test]
+async fn text_in_the_answer_card_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir);
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file);
+        stub_chat_credential(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    ask_about_alpha(&app, cx, Some("It declares `alpha`.\n\n```\nint alpha = 1;\n```"));
+
+    let prose = cx.debug_bounds("explain-prose").expect("the answer is painted");
+    let left = gpui::MouseButton::Left;
+    let none = Modifiers::default();
+    let first_line = prose.origin.y + px(8.);
+
+    // A drag over the first line, from its start to past its end.
+    cx.simulate_mouse_down(point(prose.origin.x, first_line), left, none);
+    cx.simulate_mouse_move(point(prose.origin.x + px(60.), first_line), left, none);
+    cx.simulate_mouse_move(point(prose.right() - px(2.), first_line), left, none);
+    cx.simulate_mouse_up(point(prose.right() - px(2.), first_line), left, none);
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        // The copy has the text and not the Markdown marks.
+        assert_eq!(app.explain_select.selected().as_deref(), Some("It declares alpha."));
+    });
+    cx.simulate_keystrokes("cmd-c");
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+        Some("It declares alpha.")
+    );
+
+    // A drag down into the code block takes the break between the blocks.
+    cx.simulate_mouse_down(point(prose.origin.x, first_line), left, none);
+    cx.simulate_mouse_move(point(prose.right() - px(12.), prose.bottom() - px(14.)), left, none);
+    cx.simulate_mouse_up(point(prose.right() - px(12.), prose.bottom() - px(14.)), left, none);
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(
+            app.explain_select.selected().as_deref(),
+            Some("It declares alpha.\n\nint alpha = 1;")
+        );
+    });
+
+    // Two clicks select one word.
+    let word = point(prose.origin.x + px(4.), first_line);
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: word,
+        modifiers: none,
+        button: left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(word, left, none);
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.explain_select.selected().as_deref(), Some("It"));
+    });
+
+    // A key in the editor moves the selection there: ⌘C copies the code.
+    cx.simulate_keystrokes("shift-left");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.explain_select.selected(), None));
+    cx.simulate_keystrokes("cmd-c");
+    let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap_or_default();
+    assert!(copied.starts_with("int alpha = 1"), "{copied}");
+}
+
 /// An edit under the card marks it stale rather than silently letting it
 /// describe code that is no longer there.
 #[gpui::test]

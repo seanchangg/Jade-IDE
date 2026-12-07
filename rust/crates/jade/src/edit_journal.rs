@@ -4,7 +4,8 @@
 //! a model that reads the last few edits and predicts the next one. The
 //! journal records every text mutation with the removed text and the
 //! inserted text, the selections around it, and the action that caused it
-//! (typing, paste, cut, ghost accept, undo, ...). Copies and saves are
+//! (typing, paste, cut, ghost accept, undo, ...). An edit that the Ask agent
+//! made has the action `agent`: it is not an edit of the user. Copies and saves are
 //! recorded too, so a copy-paste pattern is visible end to end.
 //!
 //! # Storage
@@ -73,6 +74,9 @@ pub enum Action {
     Replace,
     Sync,
     Format,
+    /// The Ask agent wrote the file, and the buffer took the new text. The
+    /// user did not make this edit.
+    Agent,
     Undo,
     Redo,
 }
@@ -91,6 +95,7 @@ impl Action {
             Action::Replace => "replace",
             Action::Sync => "sync",
             Action::Format => "format",
+            Action::Agent => "agent",
             Action::Undo => "undo",
             Action::Redo => "redo",
         }

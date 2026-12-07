@@ -42,12 +42,14 @@
 
 pub mod loader;
 pub mod markdown;
+pub mod select;
 pub mod stream;
 pub mod tokens;
 
 use gpui::{div, prelude::*, px, BoxShadow, Div, ElementId, SharedString, Stateful};
 
 pub use loader::{pixel_loader, LoaderPattern};
+pub use select::TextSelect;
 pub use tokens::{dark, BeautifulTokens};
 
 /// The four named radii. The library uses almost nothing else.

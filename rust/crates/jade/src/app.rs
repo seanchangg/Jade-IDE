@@ -329,6 +329,9 @@ pub enum AppEvent {
     Explain { generation: u64, delta: ChatDelta },
     /// The agent behind Ask (⌘K) started a tool call (`crate::ask_agent`).
     ExplainStep { generation: u64, label: String },
+    /// The agent behind Ask (⌘K) wrote the file at `path`. The open tab of
+    /// the file takes the new text immediately.
+    ExplainWrote { generation: u64, path: PathBuf },
     /// The Visualize request is built (see `ExplainReady`).
     VisualizeReady {
         generation: u64,
@@ -883,6 +886,13 @@ pub struct JadeApp {
     /// Scroll position of the card body. A follow-up answer arrives under
     /// the earlier turns, so the body follows its end.
     pub explain_scroll: gpui::ScrollHandle,
+    /// The text that the reader selected in the card body with the mouse.
+    /// ⌘C copies it. The card and its pop-out window use the same selection.
+    pub explain_select: crate::beautiful::TextSelect,
+    /// Set when a write of the Ask agent changed a buffer. The work that
+    /// follows an edit and needs a `Context` runs from
+    /// [`JadeApp::after_events`], as for `explain_resume_pending`.
+    agent_edit_pending: bool,
     /// The open Ask prompt (⌘K), if any. Its answer goes to `explain`.
     pub ask: Option<AskPrompt>,
     /// The focus handle that owns the keyboard while the Ask prompt is open.
@@ -1457,6 +1467,8 @@ impl JadeApp {
             explain_card_h: Arc::new(AtomicU32::new(0)),
             explain_resume_pending: false,
             explain_scroll: gpui::ScrollHandle::new(),
+            explain_select: crate::beautiful::TextSelect::new(),
+            agent_edit_pending: false,
             ask: None,
             ask_focus: None,
             ask_task: None,
@@ -1746,6 +1758,18 @@ impl JadeApp {
                 }
                 // Quick Open's cached file list is now stale (§5.7).
                 self.file_cache = None;
+                // While the Ask agent is at work, a file that changed is a
+                // file that it wrote. The tab follows with an edit, which
+                // keeps the undo history. Usually `ExplainWrote` did this
+                // already; if this event is first, the reload below must
+                // find nothing to do for the tab.
+                if self.ask_agent_running() {
+                    let clean = self.editor.tabs.iter().filter(|t| !t.buffer.is_dirty());
+                    let paths: Vec<PathBuf> = clean.map(|t| t.path.clone()).collect();
+                    for path in paths {
+                        self.follow_agent_write(&path, true);
+                    }
+                }
                 // Clean tabs follow the disk, so a CSV a benchmark just
                 // rewrote shows its new rows without a reopen.
                 let reloaded = self.editor.reload_clean_from_disk();
@@ -1807,6 +1831,7 @@ impl JadeApp {
             AppEvent::ExplainReady { generation, req } => self.on_explain_ready(generation, req),
             AppEvent::Explain { generation, delta } => self.on_explain(generation, delta),
             AppEvent::ExplainStep { generation, label } => self.on_explain_step(generation, label),
+            AppEvent::ExplainWrote { generation, path } => self.on_explain_wrote(generation, &path),
             AppEvent::VisualizeReady { generation, req } => {
                 self.on_visualize_ready(generation, req)
             }
@@ -5025,6 +5050,12 @@ impl JadeApp {
         let key = ks.key.as_str();
         let shift = m.shift;
 
+        // A key for the editor ends a selection in the answer card, so that
+        // ⌘C copies from the editor again. ⌘C itself is the one exception.
+        if !(key == "c" && m.platform && !shift) {
+            self.explain_select.clear();
+        }
+
         // Find / replace open (⌘F, ⌘⌥F, Ctrl+F, Ctrl+H). Handled up front so the
         // ⌥/⌃ variants aren't swallowed by the plain-chord blocks below, and so it
         // works regardless of any open popup. ⌥ (or the H binding) reveals replace.
@@ -5151,10 +5182,12 @@ impl JadeApp {
                     }
                 }
                 "c" => {
-                    // ⌘⇧C hands the file off to CLion at the caret; ⌘C copies.
+                    // ⌘⇧C hands the file off to CLion at the caret; ⌘C copies:
+                    // the selection in the answer card when there is one,
+                    // else the selection in the buffer.
                     if shift {
                         self.action_open_in_clion();
-                    } else {
+                    } else if !self.explain_copy(cx) {
                         self.editor_copy(cx);
                     }
                 }
@@ -6139,8 +6172,8 @@ impl JadeApp {
     }
 
     /// The primary selection as text plus the byte range and the 0-based rows
-    /// it spans — what the Explain and Visualize features need to build a
-    /// request and to anchor a card. `None` when nothing is selected.
+    /// it spans ([`range_rows`]) — what the Explain and Visualize features need
+    /// to build a request and to anchor a card. `None` when nothing is selected.
     pub(crate) fn selection_context(&self) -> Option<(String, Range<usize>, usize, usize)> {
         let tab = self.editor.active_tab()?;
         let sel = tab.buffer.selection();
@@ -6148,15 +6181,7 @@ impl JadeApp {
             return None;
         }
         let range = sel.range();
-        let start_row = tab.buffer.offset_to_point(range.start).row;
-        // A selection ending exactly at a line start visually covers the
-        // previous line, not the empty one after it — an off-by-one here puts
-        // the card a row too low and cites a line the user did not select.
-        let end_off = range.end;
-        let mut end_row = tab.buffer.offset_to_point(end_off).row;
-        if end_row > start_row && tab.buffer.offset_to_point(end_off).col == 0 {
-            end_row -= 1;
-        }
+        let (start_row, end_row) = range_rows(&tab.buffer, &range);
         Some((
             tab.buffer.text_range(range.clone()),
             range,
@@ -6258,6 +6283,8 @@ impl JadeApp {
     /// caret/word/line selection).
     pub fn editor_mouse_down(&mut self, row: usize, x: f32, shift: bool, clicks: usize) {
         self.dismiss_popups();
+        // The selection is in the editor now, not in the answer card.
+        self.explain_select.clear();
         // Fold in the horizontal scroll so click→column and caret geometry track
         // the glyphs after the code list scrolls sideways (the text_left canvas
         // captures a fixed left edge; the content shifts by `editor_h_scroll`).
@@ -8175,6 +8202,12 @@ impl JadeApp {
     /// `Context`-free by design, so the headless smoke paths and the tests can
     /// drive it without a window.
     pub fn after_events(&mut self, cx: &mut Context<Self>) {
+        // A write of the Ask agent changed a buffer: start what each edit
+        // starts, the decoration passes and the refresh of the ASM listing.
+        if std::mem::take(&mut self.agent_edit_pending) {
+            self.ensure_decoration_wake(cx);
+            self.schedule_asm_refresh(cx);
+        }
         if !std::mem::take(&mut self.explain_resume_pending) {
             return;
         }
@@ -8229,6 +8262,12 @@ impl JadeApp {
             .as_ref()
             .and(self.ask_agent_model())
             .map(|_| self.ask_agent_root(&path));
+        // The agent reads and writes the files on disk, not the buffers.
+        if let Some(root) = &agent_root {
+            self.save_tabs_for_agent(root);
+        }
+        // A selection in the card was in the text of the card before.
+        self.explain_select.clear();
         self.explain_gen += 1;
         let generation = self.explain_gen;
         // Forget the last card's height: a new one starts short, and reusing
@@ -8403,6 +8442,7 @@ impl JadeApp {
                 let _ = app_tx.send(match ev {
                     crate::ask_agent::AgentEvent::Delta(delta) => AppEvent::Explain { generation, delta },
                     crate::ask_agent::AgentEvent::Step(label) => AppEvent::ExplainStep { generation, label },
+                    crate::ask_agent::AgentEvent::Wrote(path) => AppEvent::ExplainWrote { generation, path },
                 });
             })
             .await;
@@ -8451,7 +8491,215 @@ impl JadeApp {
         }
         if terminal {
             self.chat.finished(Lane::Explain, generation);
+            // The run of the agent, if this was one, is complete.
+            self.ask_task = None;
         }
+    }
+
+    /// Whether the Ask agent is at work now.
+    fn ask_agent_running(&self) -> bool {
+        self.ask_task.is_some() && self.explain.as_ref().is_some_and(|c| c.in_flight())
+    }
+
+    /// Write each tab below `root` that has changes that are not on disk,
+    /// before the Ask agent starts there.
+    ///
+    /// The agent reads the files on disk and writes them. Without this, it
+    /// reads old text for a tab with changes, and a write to that file is in
+    /// conflict with the tab. The text goes to disk as it is in the buffer:
+    /// the format pass of ⌘S can move the selection that the question is
+    /// about.
+    pub(crate) fn save_tabs_for_agent(&mut self, root: &Path) {
+        let now = self.now_ms();
+        let mut saved = Vec::new();
+        let mut failed = Vec::new();
+        for tab in self.all_tabs_mut() {
+            if !tab.buffer.is_dirty() || !tab.path.starts_with(root) {
+                continue;
+            }
+            let text = tab.buffer.to_string();
+            match std::fs::write(&tab.path, text.as_bytes()) {
+                Ok(()) => {
+                    tab.buffer.mark_saved();
+                    saved.push((tab.path.clone(), text));
+                }
+                Err(e) => failed.push(format!("[jade] Save failed: {}: {e}", tab.path.display())),
+            }
+        }
+        for (path, text) in &saved {
+            self.journal.save(now, path, text);
+            self.lsp_did_save(path);
+            self.status_line(&format!("[jade] Saved {} for Ask", path.display()));
+        }
+        for line in &failed {
+            self.status_line(line);
+        }
+    }
+
+    /// The Ask agent wrote the file at `path`. The tab of the file follows
+    /// whatever the card is now, because the file did change. Only the notes
+    /// on the card need the card of the same request.
+    fn on_explain_wrote(&mut self, generation: u64, path: &Path) {
+        let own = generation == self.explain_gen
+            && self.explain.as_ref().is_some_and(|c| c.generation == generation);
+        if let Some(card) = self.explain.as_mut().filter(|_| own) {
+            card.note_write(path);
+        }
+        self.follow_agent_write(path, own);
+    }
+
+    /// Bring the tab of `path` to the text on disk after a write of the Ask
+    /// agent, as one undo step.
+    ///
+    /// A reload from disk gives the same text, but it makes a new tab: the
+    /// caret, the folds, and the undo history go. An edit keeps them, and ⌘Z
+    /// takes the change of the agent back. The buffer is equal to the file
+    /// after the edit, so the tab has no changes to save. The edit is as
+    /// small as the change ([`editor_view::disk_edits`]), so a caret that is
+    /// not in the changed text does not move.
+    ///
+    /// `own_card` says that the open card is the card of the request that
+    /// made the write. That card then follows the edit: an answer about a
+    /// change that the agent made is not out of date because of that change.
+    fn follow_agent_write(&mut self, path: &Path, own_card: bool) {
+        use crate::explain::{offset_after_edit, range_after_edit};
+
+        let Ok(raw) = std::fs::read(path) else {
+            return;
+        };
+        let disk = String::from_utf8_lossy(&raw).into_owned();
+        let now = self.now_ms();
+        // Field by field, not `any_tab_mut_for`: the journal and the card
+        // are in use at the same time as the tab.
+        let tab = match self.editor.index_of(path) {
+            Some(i) => self.editor.tabs.get_mut(i),
+            None => self.panes.iter_mut().find_map(|p| {
+                let editor = p.editor.as_mut()?;
+                let i = editor.index_of(path)?;
+                editor.tabs.get_mut(i)
+            }),
+        };
+        let Some(tab) = tab else {
+            return;
+        };
+        let edits = editor_view::disk_edits(&tab.buffer.to_string(), &disk);
+        if edits.is_empty() {
+            return;
+        }
+        let name = tab
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if tab.buffer.is_dirty() {
+            // The user typed in the tab while the agent was at work. The
+            // two texts cannot both stay, and the text of the user is the
+            // one that is not on disk.
+            self.push_toast(
+                ToastKind::Error,
+                format!("Ask changed {name} on disk. The tab keeps its text, which is not saved."),
+            );
+            return;
+        }
+
+        // Where a position of the old text is in the new text. The last edit
+        // goes first: an edit moves only the text after it, so the edits
+        // before it keep their old positions.
+        let spans: Vec<(usize, usize, usize)> =
+            edits.iter().map(|(r, text)| (r.start, r.end, text.len())).collect();
+        let follow_offset = |offset: usize| {
+            spans.iter().rev().fold(offset, |o, &(s, e, n)| offset_after_edit(o, s, e, n))
+        };
+        let follow_range = |range: Range<usize>| {
+            spans.iter().rev().fold(range, |r, &(s, e, n)| range_after_edit(r, s, e, n))
+        };
+
+        let before = tab.buffer.selection();
+        let record = tab.buffer.batch_edit(edits);
+        // The edit puts a caret after each new text. The user did not type
+        // that text: the selection stays on the code it was on.
+        let after = if before.is_empty() {
+            Selection::at(follow_offset(before.caret()))
+        } else {
+            let r = follow_range(before.range());
+            if before.head < before.anchor {
+                Selection::new(r.end, r.start)
+            } else {
+                Selection::new(r.start, r.end)
+            }
+        };
+        tab.buffer.set_selection(after);
+        tab.buffer.mark_saved();
+        tab.on_edited(now);
+        // The sync detector looks for a rename that the user typed, and
+        // offers to apply it to the other places. The agent did its rename
+        // in each place already: the detector must not see this edit.
+        tab.sync_snapshot = tab.buffer.to_string();
+        self.journal.record(
+            now,
+            &tab.path,
+            &mut tab.buffer,
+            Some(crate::edit_journal::Action::Agent),
+        );
+
+        // The card of this request stays on its code: the range moves with
+        // an edit before it and grows to hold an edit in it.
+        let card = self.explain.as_mut().filter(|c| c.path == tab.path);
+        let mut other_card = false;
+        match card {
+            Some(card) if own_card => {
+                let len = tab.buffer.len_bytes();
+                let r = follow_range(card.sel_range.clone());
+                card.sel_range = r.start.min(len)..r.end.min(len);
+                (card.start_row, card.end_row) = range_rows(&tab.buffer, &card.sel_range);
+            }
+            Some(_) => other_card = true,
+            None => {}
+        }
+
+        let tab_path = tab.path.clone();
+        let (opened, version) = (tab.lsp_opened, tab.lsp_version());
+        if opened {
+            let edits = editor_view::record_to_lsp_edits(&record);
+            self.lsp_did_change(&tab_path, edits, disk, version);
+            self.lsp_did_save(&tab_path);
+        }
+        // A card of a different request is about text that changed.
+        if other_card {
+            self.explain_note_edit(&record);
+        }
+        if self.visualize.as_ref().is_some_and(|c| c.path == tab_path) {
+            self.visualize_note_edit(&record);
+        }
+        // What each edit of the tab in front does: the popups hold
+        // positions in the old text.
+        if self.editor.active_path().as_deref() == Some(tab_path.as_path()) {
+            self.dismiss_popups();
+            self.hover_gen += 1;
+            self.find_resync();
+        }
+        self.agent_edit_pending = true;
+        self.status_line(&format!("[jade] Ask changed {name}"));
+    }
+
+    /// ⌘C with text selected in the card: copy that text. Returns false when
+    /// the card has no selection, and the key then means what it meant before.
+    ///
+    /// The card does not take the keyboard for its selection: the editor, the
+    /// terminal, or the follow-up field keeps it, so each other key works as
+    /// before. Each of them asks here first on ⌘C. The newest selection is
+    /// the one that ⌘C copies, because a press in the editor or the terminal,
+    /// and a key in the editor, remove the selection of the card.
+    pub fn explain_copy(&mut self, cx: &mut Context<Self>) -> bool {
+        // A card behind a different tab shows no selection to copy.
+        if !self.explain_visible() && self.explain_popout.is_none() {
+            return false;
+        }
+        let Some(text) = self.explain_select.selected() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
     }
 
     /// Close the card and cancel everything it owns.
@@ -8460,6 +8708,7 @@ impl JadeApp {
         if self.ask.as_ref().is_some_and(|a| a.follow_up) {
             self.close_ask();
         }
+        self.explain_select.clear();
         // Bump first: any delta already queued on the pump is now stale.
         self.explain_gen += 1;
         self.chat.cancel(Lane::Explain);
@@ -8574,6 +8823,22 @@ impl JadeApp {
             c.note_edit_rows(first, last, removed, added);
         }
     }
+}
+
+/// The 0-based rows that the byte `range` of `buffer` covers: the first and
+/// the last, inclusive.
+fn range_rows(buffer: &jade_buffer::Buffer, range: &Range<usize>) -> (usize, usize) {
+    let start_row = buffer.offset_to_point(range.start).row;
+    // A selection ending exactly at a line start visually covers the
+    // previous line, not the empty one after it — an off-by-one here puts
+    // the card a row too low and cites a line the user did not select.
+    let end = buffer.offset_to_point(range.end);
+    let end_row = if end.row > start_row && end.col == 0 {
+        end.row - 1
+    } else {
+        end.row
+    };
+    (start_row, end_row)
 }
 
 // ── Visualize card (§4.15) ───────────────────────────────────────────────────
@@ -9225,6 +9490,12 @@ impl JadeApp {
             "tab" => return true,
             "k" if platform => {
                 self.close_ask();
+                return true;
+            }
+            // The reader can select text in the answer above a follow-up
+            // field. The field has no selection of its own to copy.
+            "c" if platform && !shift => {
+                self.explain_copy(cx);
                 return true;
             }
             _ => {}
@@ -9914,6 +10185,11 @@ impl Render for JadeApp {
                     "k" if m.platform && !m.shift && app.workspace_opened => {
                         app.ask_trigger(cx);
                         cx.notify();
+                    }
+                    // ⌘C copies the selection in the answer card when the
+                    // editor does not have the keyboard.
+                    "c" if m.platform && !m.shift => {
+                        app.explain_copy(cx);
                     }
                     // ⌘⇧M visualizes the selection (§4.15), bound in both
                     // paths exactly as ⌘⇧E is.

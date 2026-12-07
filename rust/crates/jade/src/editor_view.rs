@@ -1363,6 +1363,127 @@ pub fn doc_utf16_to_byte(buffer: &Buffer, target: usize) -> usize {
     buffer.len_bytes()
 }
 
+/// The one span that differs between `old` and `new`: the byte range of `old`
+/// to replace, and the byte range of `new` that replaces it. `None` when the
+/// two texts are equal.
+///
+/// The span is what stays after the common start and the common end go. Two
+/// changes far apart give one span with the text between them in it. Each
+/// bound is on a character boundary of its text.
+pub fn changed_span(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+    if old == new {
+        return None;
+    }
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let mut prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    while !old.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    // The common end must not go into the common start: "aa" and "a".
+    let most = a.len().min(b.len()) - prefix;
+    let mut suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take(most)
+        .take_while(|(x, y)| x == y)
+        .count();
+    while !old.is_char_boundary(a.len() - suffix) {
+        suffix -= 1;
+    }
+    Some((prefix..a.len() - suffix, prefix..b.len() - suffix))
+}
+
+/// The most cells in the table of the line comparison of [`disk_edits`]. A
+/// cell is four bytes. Two texts that differ in a region larger than this
+/// get one edit for the region.
+const MAX_DIFF_CELLS: usize = 2_000_000;
+
+/// The edits that change `old` into `new`: each is a byte range of `old` and
+/// the text that replaces it. The ranges ascend and do not touch, so the
+/// result can go to [`Buffer::batch_edit`]. Empty when the texts are equal.
+///
+/// The comparison is by line (a longest common subsequence), and then each
+/// changed region shrinks to the bytes that differ ([`changed_span`]). A
+/// rename at line 10 and at line 400 is thus two small edits, not one edit
+/// of 390 lines: a caret or a card between them stays where it is.
+pub fn disk_edits(old: &str, new: &str) -> Vec<(Range<usize>, String)> {
+    if old == new {
+        return Vec::new();
+    }
+    let a: Vec<&str> = old.split_inclusive('\n').collect();
+    let b: Vec<&str> = new.split_inclusive('\n').collect();
+    let bytes = |lines: &[&str]| lines.iter().map(|l| l.len()).sum::<usize>();
+    // The lines that start and end both texts are not in the comparison.
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    // The byte where the comparison starts. The lines before are equal, so
+    // it is the same byte in each text.
+    let start = bytes(&a[..head]);
+    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let (n, m) = (a.len(), b.len());
+
+    // The changed regions, as a byte range of each text.
+    let mut regions: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    if n == 0 || m == 0 || n.saturating_mul(m) > MAX_DIFF_CELLS {
+        regions.push((start..start + bytes(a), start..start + bytes(b)));
+    } else {
+        // `lcs[i * w + j]`: how many lines `a[i..]` and `b[j..]` share.
+        let w = m + 1;
+        let mut lcs = vec![0u32; (n + 1) * w];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                lcs[i * w + j] = if a[i] == b[j] {
+                    lcs[(i + 1) * w + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        let (mut at_old, mut at_new) = (start, start);
+        let mut open: Option<(usize, usize)> = None;
+        while i < n || j < m {
+            if i < n && j < m && a[i] == b[j] {
+                if let Some((from_old, from_new)) = open.take() {
+                    regions.push((from_old..at_old, from_new..at_new));
+                }
+                at_old += a[i].len();
+                at_new += b[j].len();
+                (i, j) = (i + 1, j + 1);
+            } else {
+                open.get_or_insert((at_old, at_new));
+                if j == m || (i < n && lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
+                    at_old += a[i].len();
+                    i += 1;
+                } else {
+                    at_new += b[j].len();
+                    j += 1;
+                }
+            }
+        }
+        if let Some((from_old, from_new)) = open {
+            regions.push((from_old..at_old, from_new..at_new));
+        }
+    }
+
+    regions
+        .into_iter()
+        .filter_map(|(in_old, in_new)| {
+            let (from, to) = changed_span(&old[in_old.clone()], &new[in_new.clone()])?;
+            Some((
+                in_old.start + from.start..in_old.start + from.end,
+                new[in_new.start + to.start..in_new.start + to.end].to_string(),
+            ))
+        })
+        .collect()
+}
+
 /// Convert a buffer [`EditRecord`]'s descending utf16 changes into the LSP wire
 /// edits `jade_lsp::DidChange::Incremental` expects.
 pub fn record_to_lsp_edits(record: &EditRecord) -> Vec<jade_lsp::Utf16RangeEdit> {
@@ -1437,6 +1558,104 @@ mod tests {
             text,
             TokenPalette::jade_dark(),
         )
+    }
+
+    /// The span, applied to `old`, must give `new`.
+    fn apply_span(old: &str, new: &str) -> String {
+        let (from, to) = changed_span(old, new).expect("the texts differ");
+        format!("{}{}{}", &old[..from.start], &new[to], &old[from.end..])
+    }
+
+    #[test]
+    fn changed_span_is_the_text_between_the_common_ends() {
+        assert_eq!(changed_span("same", "same"), None);
+        let old = "int alpha = 1;\nreturn alpha;\n";
+        let new = "int gamma = 1;\nreturn gamma;\n";
+        assert_eq!(changed_span(old, new), Some((4..26, 4..26)));
+        // An insert and a removal have an empty side.
+        assert_eq!(changed_span("ab", "aXb"), Some((1..1, 1..2)));
+        assert_eq!(changed_span("aXb", "ab"), Some((1..2, 1..1)));
+        assert_eq!(changed_span("", "new"), Some((0..0, 0..3)));
+        assert_eq!(changed_span("old", ""), Some((0..3, 0..0)));
+        // The common end does not go into the common start.
+        assert_eq!(changed_span("aa", "a"), Some((1..2, 1..1)));
+        assert_eq!(changed_span("a", "aa"), Some((1..1, 1..2)));
+        for (old, new) in [
+            (old, new),
+            ("aa", "a"),
+            ("abcabc", "abc"),
+            ("x\ny\n", "x\ny\nz\n"),
+            ("one two", "two one"),
+        ] {
+            assert_eq!(apply_span(old, new), new);
+        }
+    }
+
+    /// Apply `disk_edits(old, new)` to `old` the way a buffer does.
+    fn apply_edits(old: &str, new: &str) -> String {
+        let mut out = old.to_string();
+        let edits = disk_edits(old, new);
+        for pair in edits.windows(2) {
+            assert!(pair[0].0.end < pair[1].0.start, "the edits ascend and do not touch");
+        }
+        for (range, text) in edits.into_iter().rev() {
+            out.replace_range(range, &text);
+        }
+        out
+    }
+
+    /// A rename in two places is two small edits. One edit from the first
+    /// place to the last would take the lines between with it.
+    #[test]
+    fn disk_edits_are_one_small_edit_for_each_place() {
+        let old = "int main() {\n    int alpha = 1;\n    int beta = 2;\n    return alpha + beta;\n}\n";
+        let new = old.replace("alpha", "gamma_long");
+        assert_eq!(
+            disk_edits(old, &new),
+            vec![(21..26, "gamma_long".to_string()), (61..66, "gamma_long".to_string())]
+        );
+        assert!(disk_edits(old, old).is_empty());
+        // A new line, a removed line, and a file with no last newline.
+        assert_eq!(disk_edits("a\nc\n", "a\nb\nc\n"), vec![(2..2, "b\n".to_string())]);
+        assert_eq!(disk_edits("a\nb\nc\n", "a\nc\n"), vec![(2..4, String::new())]);
+        assert_eq!(disk_edits("a\nb", "a\nb\n"), vec![(3..3, "\n".to_string())]);
+        assert_eq!(disk_edits("", "new\n"), vec![(0..0, "new\n".to_string())]);
+        assert_eq!(disk_edits("old\n", ""), vec![(0..4, String::new())]);
+    }
+
+    #[test]
+    fn disk_edits_give_the_new_text() {
+        let cases = [
+            ("a\nb\nc\n", "c\nb\na\n"),
+            ("a\nb\nc\nd\n", "a\nX\nc\nY\nd\nZ\n"),
+            ("one\ntwo\nthree\n", "zero\none\nthree\nfour\n"),
+            ("same\nsame\nsame\n", "same\nsame\n"),
+            ("x\n", "y"),
+            ("café\nnaïve\n", "cafè\nnaive\n"),
+            ("no newline", "no newline at the end"),
+        ];
+        for (old, new) in cases {
+            assert_eq!(apply_edits(old, new), new, "{old:?} to {new:?}");
+            assert_eq!(apply_edits(new, old), old, "{new:?} to {old:?}");
+        }
+        // A region too large for the table is one edit, and still correct.
+        let old: String = (0..1500).map(|i| format!("old line {i}\n")).collect();
+        let new: String = (0..1500).map(|i| format!("new line {i}\n")).collect();
+        assert!(1500 * 1500 > MAX_DIFF_CELLS);
+        assert_eq!(disk_edits(&old, &new).len(), 1);
+        assert_eq!(apply_edits(&old, &new), new);
+    }
+
+    /// "é" and "è" have the same first byte, and "é" and "ḩ" the same last
+    /// byte. A bound in the middle of a character panics in the buffer.
+    #[test]
+    fn changed_span_stays_on_character_boundaries() {
+        for (old, new) in [("café", "cafè"), ("é1", "ḩ1"), ("aé", "aḩ"), ("日本", "日月")] {
+            let (from, to) = changed_span(old, new).unwrap();
+            assert!(old.is_char_boundary(from.start) && old.is_char_boundary(from.end));
+            assert!(new.is_char_boundary(to.start) && new.is_char_boundary(to.end));
+            assert_eq!(apply_span(old, new), new);
+        }
     }
 
     #[test]

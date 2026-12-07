@@ -4,7 +4,8 @@
 //! the answer card comes next ([`super::explain_card::clamp_card`] puts both).
 //!
 //! Enter sends the question to the Ask agent ([`crate::ask_agent`]), which can
-//! search the project and the web. The request holds the context of an Explain
+//! search the project and the web, and change files in the project when the
+//! question asks for a change. The request holds the context of an Explain
 //! request and the path of the file, and the answer streams into the Explain
 //! card ([`super::explain_card`]). This file is only the prompt.
 //!

@@ -265,16 +265,39 @@ preset. Card: `beautiful` design system, measured-height slide placement
 (`clamp_card`), stale marking on edits, pop-out window, Esc closes. The bind
 lives in BOTH `editor_key` and the root `on_key_down`.
 
-Ask (⌘K) is a question about the selection that an agent answers. Select
+Ask (⌘K) is a question about the selection that an agent answers, or a
+change that the agent makes. Select
 code, press ⌘K: a prompt card opens under the selection (`panels/ask_popup.rs`). Type the question and
 press Enter. The agent is Claude Code in headless mode (`ask_agent.rs`,
 `claude -p` with the login of Claude Code), in the project root, with the
-tools `Read`, `Grep`, `Glob`, `WebSearch`, and `WebFetch`. It can search the
-project and the web; it cannot write a file or run a command. The request
+tools `Read`, `Grep`, `Glob`, `WebSearch`, `WebFetch`, `Edit`, and `Write`.
+It can search the project and the web, and it can write files below the
+project root (`ask_agent::allowed_tools`); it cannot write a file in a
+different place or run a command. The request
 holds the Explain context, the path of the file, and the question
 (`ask_agent::request`, `ask_agent::SYSTEM`). The answer uses the Explain
 card: the card shows the question, each tool call while it runs
-(`AppEvent::ExplainStep`), and the number of lookups at the end. An answer
+(`AppEvent::ExplainStep`), and at the end the number of lookups and the
+names of the files that changed (`ExplainCard::footnote`).
+
+Before the agent starts, each tab below the root with changes that are not
+on disk goes to disk with no format pass (`save_tabs_for_agent`): the agent
+reads the files and not the buffers. When a write of the agent succeeds
+(`AppEvent::ExplainWrote`), the open tab of the file takes the new text
+immediately (`follow_agent_write`). The text goes in as one undo step of
+small edits (`editor_view::disk_edits`), so the caret and the undo history
+stay, ⌘Z takes the change back, and the tab has no changes to save. The
+journal records the edit with the action `agent`. The card follows the
+change and is not marked `Edited`. A tab that got changes from the user
+during the run keeps its text, and a toast says so.
+
+The text of the card can be selected with the mouse and copied with ⌘C
+(`beautiful/select.rs`): a drag, two clicks for a word, three for a line,
+and Shift with a click to extend. This works in the pop-out window too. The
+card does not take the keyboard. ⌘C in the editor, the terminal, and the
+follow-up field copies the selection of the card when there is one
+(`explain_copy`), and a press in the editor or the terminal, or a key in the
+editor, removes it. An answer
 replaces an open explanation, and a retry sends the question again. Without
 Claude Code, or with the local model selected, Ask sends one chat request
 with no tools (`explain::ask_request`, `Lane::Explain`). The prompt field is

@@ -15,6 +15,7 @@
 
 use gpui::{div, prelude::*, px, Div, Rgba, SharedString};
 
+use super::select::{self, TextSelect};
 use super::text;
 use super::tokens::BeautifulTokens;
 
@@ -102,10 +103,22 @@ pub fn word_progress(index: usize, elapsed_ms: u64) -> f32 {
 /// `settled` text is drawn as whole styled runs; only the tail animates,
 /// because re-animating the whole body on every delta would make a long
 /// explanation flicker. `elapsed_ms` is measured from when text began arriving.
-pub fn streaming_body(t: &BeautifulTokens, body: &str, elapsed_ms: u64, done: bool) -> Div {
+///
+/// Each piece of text goes through `sel`, so the reader can select the prose
+/// and copy it ([`super::select`]). The copy has the text without the Markdown
+/// marks: one empty line between two blocks, and one line for each list item.
+pub fn streaming_body(
+    t: &BeautifulTokens,
+    body: &str,
+    elapsed_ms: u64,
+    done: bool,
+    sel: &TextSelect,
+) -> Div {
     use super::markdown::{self, Block};
 
-    let mut col = div().flex().flex_col().w_full().gap(px(8.));
+    let mut col = div().flex().flex_col().w_full().gap(px(8.)).cursor_text();
+    // A list is one block in a copy: its items are on adjacent lines.
+    let mut in_list = false;
 
     // How many words at the end are still resolving. Everything before that is
     // drawn as whole runs, which keeps the paragraph from re-wrapping per frame.
@@ -121,20 +134,27 @@ pub fn streaming_body(t: &BeautifulTokens, body: &str, elapsed_ms: u64, done: bo
     let mut seen = 0usize;
 
     for block in markdown::parse(body) {
+        let item = matches!(block, Block::Item { .. });
+        if item && in_list {
+            sel.line();
+        } else {
+            sel.para();
+        }
+        in_list = item;
         match block {
             Block::Code(text) => {
-                col = col.child(code_block(t, &text));
+                col = col.child(code_block(t, &text, sel));
                 seen += text.split_whitespace().count();
             }
             Block::Heading(spans) => {
                 col = col.child(
-                    span_row(t, &spans, first_animated, elapsed_ms, &mut seen)
+                    span_row(t, &spans, first_animated, elapsed_ms, &mut seen, sel)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(t.ink),
                 );
             }
             Block::Paragraph(spans) => {
-                col = col.child(span_row(t, &spans, first_animated, elapsed_ms, &mut seen));
+                col = col.child(span_row(t, &spans, first_animated, elapsed_ms, &mut seen, sel));
             }
             Block::Item {
                 spans,
@@ -146,6 +166,9 @@ pub fn streaming_body(t: &BeautifulTokens, body: &str, elapsed_ms: u64, done: bo
                 } else {
                     "\u{2022}".to_string()
                 };
+                // The marker is not text that the reader can select, but a
+                // copy of the item holds it.
+                sel.gap(&format!("{marker} "));
                 col = col.child(
                     div()
                         .flex()
@@ -159,11 +182,15 @@ pub fn streaming_body(t: &BeautifulTokens, body: &str, elapsed_ms: u64, done: bo
                                 .text_color(t.ink_3)
                                 .child(marker),
                         )
-                        .child(span_row(t, &spans, first_animated, elapsed_ms, &mut seen).flex_1()),
+                        .child(
+                            span_row(t, &spans, first_animated, elapsed_ms, &mut seen, sel)
+                                .flex_1(),
+                        ),
                 );
             }
         }
     }
+    sel.para();
     col
 }
 
@@ -225,6 +252,7 @@ fn span_row(
     first_animated: usize,
     elapsed_ms: u64,
     seen: &mut usize,
+    sel: &TextSelect,
 ) -> Div {
     let mut row = div()
         .flex()
@@ -240,14 +268,14 @@ fn span_row(
         .line_height(px(19.5));
 
     for p in pieces(spans, first_animated, elapsed_ms, seen) {
-        row = row.child(styled(t, &p.text, p.style).opacity(p.opacity));
+        row = row.child(styled(t, &p.text, p.style, sel).opacity(p.opacity));
     }
     row
 }
 
 /// A run of text wearing its Markdown style.
-fn styled(t: &BeautifulTokens, text: &str, style: super::markdown::Style) -> Div {
-    let mut d = div().child(text.to_string());
+fn styled(t: &BeautifulTokens, text: &str, style: super::markdown::Style, sel: &TextSelect) -> Div {
+    let mut d = div().child(sel.text(text, select::wash(t)));
     if style.code {
         // An inline code span: monospace on the chip fill, so an identifier is
         // distinguishable from the prose around it at a glance.
@@ -271,7 +299,7 @@ fn styled(t: &BeautifulTokens, text: &str, style: super::markdown::Style) -> Div
 }
 
 /// A fenced code block: the inset well, monospace, no inline markup.
-fn code_block(t: &BeautifulTokens, code: &str) -> Div {
+fn code_block(t: &BeautifulTokens, code: &str, sel: &TextSelect) -> Div {
     div()
         .w_full()
         .bg(t.inset)
@@ -282,7 +310,7 @@ fn code_block(t: &BeautifulTokens, code: &str) -> Div {
         .text_size(text::CHIP)
         .text_color(t.ink_2)
         .line_height(px(17.))
-        .child(code.to_string())
+        .child(sel.text(code, select::wash(t)))
 }
 
 /// The caret shown while text is still arriving.

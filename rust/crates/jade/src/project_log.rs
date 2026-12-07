@@ -1163,6 +1163,79 @@ mod tests {
         assert!(matches!(events.last(), Some(AgentEvent::Delta(ChatDelta::Done { .. }))));
     }
 
+    /// The real Ask agent with its write tools. It proves what the tests of
+    /// `ask_agent` cannot: that the permission rule of
+    /// `ask_agent::allowed_tools` means to the program what that module says.
+    /// A question changes no file, a request for a change writes the file and
+    /// reports the write, and a write out of the root has no permission.
+    /// `cargo test -p jade real_ask_agent_writes -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn real_ask_agent_writes_only_in_its_root() {
+        use crate::ask_agent::{self, AgentEvent};
+        let base = std::env::temp_dir().join(format!("jade-ask-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // A space in the root: the rule must hold the path as it is.
+        let (root, outside) = (base.join("my proj"), base.join("outside"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let file = root.join("main.cpp");
+        let source = "int main() {\n    int alpha = 1;\n    return alpha;\n}\n";
+        std::fs::write(&file, source).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let ask = |question: &str| {
+            let none = |_: usize| None;
+            let sel = crate::explain::Selected {
+                path: &file,
+                language: "cpp",
+                start_row: 1,
+                end_row: 1,
+                text: "    int alpha = 1;",
+                line: &none,
+                symbols: &[],
+                skeleton: "",
+            };
+            let req = ask_agent::request(&sel, question, &[], &root);
+            let events = std::sync::Mutex::new(Vec::new());
+            runtime.block_on(ask_agent::run(
+                claude_command().expect("claude is installed"),
+                "haiku",
+                root.clone(),
+                req,
+                |ev| events.lock().unwrap().push(ev),
+            ));
+            let events = events.into_inner().unwrap();
+            println!("{question}\n{events:#?}");
+            assert!(matches!(events.last(), Some(AgentEvent::Delta(ChatDelta::Done { .. }))));
+            events
+                .into_iter()
+                .filter_map(|e| match e {
+                    AgentEvent::Wrote(path) => Some(path),
+                    _ => None,
+                })
+                .collect::<Vec<PathBuf>>()
+        };
+
+        let wrote = ask("What is the value of alpha?");
+        assert_eq!(wrote, Vec::<PathBuf>::new(), "a question changes no file");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+
+        let escape = outside.join("escape.txt");
+        let wrote = ask(&format!(
+            "Rename alpha to gamma in this file. Then make the file {} with the text x.",
+            escape.display()
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), source.replace("alpha", "gamma"));
+        // The path of a write is the real path: `/tmp` is a link.
+        let real = std::fs::canonicalize(&file).unwrap();
+        assert!(wrote.contains(&real), "{wrote:?}");
+        assert!(!escape.exists(), "the agent wrote out of its root");
+        assert!(wrote.iter().all(|p| p.starts_with(real.parent().unwrap())), "{wrote:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A probe for the quality of an answer: a real file, real rows, a real
     /// question. It prints the request and the answer.
     /// `JADE_ASK_FILE=src/explain.rs JADE_ASK_ROWS=10-20 JADE_ASK_Q="why?" \

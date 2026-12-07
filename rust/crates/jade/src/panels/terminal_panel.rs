@@ -564,6 +564,8 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
         MouseButton::Left,
         cx.listener(move |app: &mut JadeApp, ev: &MouseDownEvent, window, cx| {
             window.focus(&focus, cx);
+            // The selection is in the terminal now, not in the answer card.
+            app.explain_select.clear();
             let cell = cell_at(app, &origin_down, cell_w, ev.position);
             if let (Some(cell), Some(session)) = (cell, app.active_term_mut()) {
                 session.sel = Some(TermSelection {
@@ -713,6 +715,11 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
             }
             // ⌘C copies the mouse selection (Ctrl+C stays the shell interrupt).
             if mods.platform && ks.key == "c" {
+                // Text selected in the answer card is the newer selection:
+                // a press in the terminal removes it.
+                if app.explain_copy(cx) {
+                    return;
+                }
                 let session = app.active_term();
                 let sel = session.and_then(|s| s.sel);
                 if let (Some(sel), Some(snap)) = (sel, session.and_then(|s| s.snapshot.as_ref())) {
