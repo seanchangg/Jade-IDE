@@ -1543,6 +1543,259 @@ async fn hover_survives_line_deletion(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// One wheel event at `position`.
+fn wheel(position: gpui::Point<gpui::Pixels>, dx: f32, dy: f32) -> gpui::ScrollWheelEvent {
+    gpui::ScrollWheelEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(dx), px(dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    }
+}
+
+/// A hover answer that is larger than the popup scrolls in the popup, down
+/// and sideways. The wheel on the popup does not get to the code. A wheel on
+/// the code hides the popup.
+#[gpui::test]
+async fn a_long_hover_scrolls_in_the_popup(cx: &mut TestAppContext) {
+    use crate::app::{AppEvent, HoverState};
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+
+    // Forty paragraphs, then one code line that is wider than the popup.
+    let long = format!(
+        "{}```\n{}\n```",
+        "A line of the answer.\n\n".repeat(40),
+        "x".repeat(400)
+    );
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        app.hover = Some(HoverState {
+            text: long.clone(),
+            row: 0,
+            col: 4,
+            diagnostics: Vec::new(),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let popup = cx.debug_bounds("hover-popup").expect("the popup is painted");
+    assert!(popup.size.width <= px(640.) && popup.size.height <= px(240.));
+    app.update_in(cx, |app, _w, _cx| {
+        let max = app.hover_scroll.max_offset();
+        assert!(max.y > px(0.), "the answer goes on below the popup");
+        assert!(max.x > px(0.), "the code line is wider than the popup");
+        assert_eq!(app.hover_scroll.offset(), point(px(0.), px(0.)));
+    });
+
+    cx.simulate_event(wheel(popup.center(), 0., -60.));
+    cx.run_until_parked();
+    cx.simulate_event(wheel(popup.center(), -80., 0.));
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.hover_scroll.offset(), point(px(-80.), px(-60.)));
+        assert!(app.hover.is_some(), "the wheel on the popup is not a code scroll");
+    });
+
+    // The reply for a new cell starts at its top. Its one long paragraph
+    // wraps, so there is nothing to show sideways.
+    app.update_in(cx, |app, _w, cx| {
+        app.apply_app_event(AppEvent::Hover {
+            generation: 0,
+            text: Some("word ".repeat(2000)),
+            row: 0,
+            col: 4,
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.hover_scroll.offset(), point(px(0.), px(0.)));
+        assert_eq!(app.hover_scroll.max_offset().x, px(0.), "prose wraps");
+        assert!(app.hover_scroll.max_offset().y > px(0.));
+    });
+
+    // The popup starts below row 0, so a point on row 0 is on the code.
+    let cell = cx.debug_bounds("code-cell-0").expect("row 0 painted");
+    let on_code = point(
+        cell.origin.x + px(1.),
+        cell.origin.y + px(crate::panels::code_view::LINE_H / 2.0),
+    );
+    cx.simulate_event(wheel(on_code, 0., -20.));
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.hover.is_none(), "a code scroll hides the popup");
+    });
+    assert!(cx.debug_bounds("hover-popup").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The pointer can go from the code into the hover popup: along the row of
+/// the popup, then down. The popup hides when the pointer goes to a different
+/// row.
+#[gpui::test]
+async fn the_pointer_can_go_into_the_hover_popup(cx: &mut TestAppContext) {
+    use crate::app::HoverState;
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    let half_line = px(crate::panels::code_view::LINE_H / 2.0);
+    let row1 = cx.debug_bounds("code-cell-1").expect("row 1 painted");
+    let on_row1 = |dx: f32| point(row1.origin.x + px(dx), row1.origin.y + half_line);
+
+    // The pointer stops on `alpha` in row 1, and the answer comes.
+    cx.simulate_mouse_move(on_row1(70.), None, Modifiers::default());
+    app.update_in(cx, |app, _w, cx| {
+        app.hover = Some(HoverState {
+            text: "int alpha\n\nThe first number of the sum.".into(),
+            row: 1,
+            col: 8,
+            diagnostics: Vec::new(),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let popup = cx.debug_bounds("hover-popup").expect("the popup is painted");
+
+    cx.simulate_mouse_move(on_row1(100.), None, Modifiers::default());
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.hover.is_some(), "a move along the row keeps the popup");
+    });
+
+    // The popup is on top of row 2. That row must not get the pointer.
+    cx.simulate_mouse_move(popup.center(), None, Modifiers::default());
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.hover.is_some(), "the pointer is in the popup");
+    });
+
+    let row0 = cx.debug_bounds("code-cell-0").expect("row 0 painted");
+    cx.simulate_mouse_move(
+        point(row0.origin.x + px(70.), row0.origin.y + half_line),
+        None,
+        Modifiers::default(),
+    );
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.hover.is_none(), "a different row hides the popup");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A signature that is longer than the hint scrolls to its active parameter.
+/// A horizontal swipe moves the label. A vertical wheel goes on to the code.
+#[gpui::test]
+async fn a_long_signature_scrolls_to_its_active_parameter(cx: &mut TestAppContext) {
+    use crate::app::{AppEvent, HoverState};
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+
+    let params: Vec<String> = (0..40).map(|i| format!("int parameter_{i}")).collect();
+    let label = format!("make({})", params.join(", "));
+    let start = label.find("int parameter_30").unwrap();
+    let active = start..start + "int parameter_30".len();
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        app.apply_app_event(AppEvent::SignatureHelp {
+            generation: 0,
+            hint: Some(jade_lsp::SignatureHint {
+                label: label.clone(),
+                active_param: Some(active.clone()),
+            }),
+            anchor: (2, 6),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // The first frame paints the label. The second frame scrolls it.
+    app.update_in(cx, |_app, _w, cx| cx.notify());
+    cx.run_until_parked();
+
+    let hint = cx.debug_bounds("signature-hint").expect("the hint is painted");
+    assert!(hint.size.width <= px(560.));
+    let scrolled = app.update_in(cx, |app, _w, _cx| {
+        let scroll = &app.signature_scroll;
+        assert!(scroll.max_offset().x > px(0.), "the label is longer than the hint");
+        let view = scroll.bounds();
+        let param = scroll.bounds_for_item(1).expect("child 1 is the parameter");
+        let x = scroll.offset().x;
+        assert!(
+            view.left() <= param.left() + x && param.right() + x <= view.right(),
+            "the active parameter is in view: view={view:?} param={param:?} x={x:?}"
+        );
+        x
+    });
+    assert!(scrolled < px(-50.), "parameter 30 is far to the right");
+
+    // A hover popup away from the hint shows which wheel events get to the
+    // code: a code scroll hides it.
+    let show_hover = |app: &mut JadeApp| {
+        app.hover = Some(HoverState {
+            text: "int beta".into(),
+            row: 3,
+            col: 4,
+            diagnostics: Vec::new(),
+        });
+    };
+    app.update_in(cx, |app, _w, cx| {
+        show_hover(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    cx.simulate_event(wheel(hint.center(), 50., 0.));
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.signature_scroll.offset().x, scrolled + px(50.));
+        assert!(app.hover.is_some(), "the swipe stops at the hint");
+    });
+
+    cx.simulate_event(wheel(hint.center(), 0., -40.));
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(
+            app.signature_scroll.offset().x,
+            scrolled + px(50.),
+            "a vertical wheel does not move the label"
+        );
+        assert!(app.hover.is_none(), "the vertical wheel got to the code");
+    });
+
+    // A short label starts at its left end, and the hint is as wide as the
+    // label.
+    app.update_in(cx, |app, _w, cx| {
+        app.apply_app_event(AppEvent::SignatureHelp {
+            generation: 0,
+            hint: Some(jade_lsp::SignatureHint {
+                label: "Point(int x, int y)".into(),
+                active_param: Some(13..18),
+            }),
+            anchor: (2, 6),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    app.update_in(cx, |_app, _w, cx| cx.notify());
+    cx.run_until_parked();
+    let hint = cx.debug_bounds("signature-hint").expect("the hint is painted");
+    assert!(hint.size.width < px(200.), "width {:?}", hint.size.width);
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.signature_scroll.max_offset().x, px(0.));
+        assert_eq!(app.signature_scroll.offset().x, px(0.));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// After the code list scrolls horizontally, a click at the same physical pixel
 /// must map to a column shifted by the scroll amount (the click→column mapping
 /// folds in `editor_h_scroll`). Regression for "everything misaligns when I

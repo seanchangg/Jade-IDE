@@ -510,6 +510,22 @@ pub struct SignatureState {
     pub anchor: (usize, usize),
 }
 
+impl SignatureState {
+    /// The label as three parts: the text before the active parameter, the
+    /// parameter, and the text after it. `None` when the label has no active
+    /// parameter, or when the range does not fit the label.
+    pub fn split(&self) -> Option<(&str, &str, &str)> {
+        let r = self.active_param.as_ref()?;
+        (r.start <= r.end && r.end <= self.label.len()).then(|| {
+            (
+                &self.label[..r.start],
+                &self.label[r.start..r.end],
+                &self.label[r.end..],
+            )
+        })
+    }
+}
+
 /// The current AI ghost-text suggestion (§4.11): the (possibly multi-line)
 /// completion text and the caret `(row, col)` it is anchored at.
 #[derive(Clone)]
@@ -765,6 +781,8 @@ pub struct JadeApp {
     >,
     /// Hover panel (E2). `Some` when a dwell resolved hover contents.
     pub hover: Option<HoverState>,
+    /// Scroll position of the hover panel. Each new panel starts at its top.
+    pub hover_scroll: gpui::ScrollHandle,
     /// Monotonic hover-request generation (supersede stale dwell responses).
     hover_gen: u64,
     /// The (row,col) the last hover request targeted, so mouse-move doesn't
@@ -773,6 +791,12 @@ pub struct JadeApp {
     /// Signature-help hint (parameters of the call being filled in). `Some` while
     /// the caret is inside an argument list that clangd could resolve.
     pub signature: Option<SignatureState>,
+    /// Scroll position of the signature hint. The hint follows its active
+    /// parameter, and a horizontal swipe moves a label that does not fit.
+    pub signature_scroll: gpui::ScrollHandle,
+    /// Frames to go before the hint scrolls to its active parameter (see
+    /// [`JadeApp::reveal_signature_param`]). 0 when no scroll is due.
+    signature_reveal: u8,
     /// Monotonic signature-help generation (supersede stale responses).
     signature_gen: u64,
     /// Count of signature-help trigger attempts (before the LSP guard) — a test
@@ -1451,9 +1475,12 @@ impl JadeApp {
             completion_gen: 0,
             implement_cache: HashMap::new(),
             hover: None,
+            hover_scroll: gpui::ScrollHandle::new(),
             hover_gen: 0,
             hover_target: None,
             signature: None,
+            signature_scroll: gpui::ScrollHandle::new(),
+            signature_reveal: 0,
             signature_gen: 0,
             sig_help_requests: 0,
 
@@ -6707,11 +6734,49 @@ impl JadeApp {
         if generation != self.signature_gen {
             return; // superseded
         }
+        let same_label = matches!(
+            (&self.signature, &hint),
+            (Some(old), Some(new)) if old.label == new.label
+        );
+        let same_param = same_label
+            && self.signature.as_ref().map(|s| &s.active_param)
+                == hint.as_ref().map(|h| &h.active_param);
         self.signature = hint.map(|h| SignatureState {
             label: h.label,
             active_param: h.active_param,
             anchor,
         });
+        // A new label starts at its left end. A new active parameter comes
+        // into view. A reply that changes neither keeps the position that
+        // the user scrolled to.
+        if !same_label {
+            self.signature_scroll.set_offset(gpui::Point::default());
+        }
+        if !same_param {
+            let has_param = self.signature.as_ref().is_some_and(|s| s.split().is_some());
+            self.signature_reveal = if has_param { 2 } else { 0 };
+        }
+    }
+
+    /// Scroll the signature hint to its active parameter. Call this one time
+    /// for each frame, before the build of the element tree.
+    ///
+    /// The scroll handle learns the bounds of the hint at a paint. Thus the
+    /// first frame paints the new label, and the second frame scrolls it.
+    fn reveal_signature_param(&mut self, window: &mut Window) {
+        match self.signature_reveal {
+            0 => {}
+            1 => {
+                self.signature_reveal = 0;
+                // Child 1 of the hint is the active parameter (see
+                // `code_view::signature_popup`).
+                self.signature_scroll.scroll_to_item(1);
+            }
+            _ => {
+                self.signature_reveal = 1;
+                window.request_animation_frame();
+            }
+        }
     }
 
     /// Move the popup selection (wraps within the filtered list).
@@ -7113,12 +7178,22 @@ impl JadeApp {
         }
         self.hover_target = Some(cell);
         let (row, col) = cell;
-        self.hover = (!diagnostics.is_empty()).then(|| HoverState {
-            text: String::new(),
-            row,
-            col,
-            diagnostics,
-        });
+        // The popup starts below its row. A pointer that goes along that row
+        // can be on its way into the popup, so the popup stays. The reply
+        // for the new cell replaces the popup or removes it.
+        let keep = self
+            .hover
+            .as_ref()
+            .is_some_and(|h| h.row == row && !h.text.is_empty());
+        if !keep {
+            self.hover = (!diagnostics.is_empty()).then(|| HoverState {
+                text: String::new(),
+                row,
+                col,
+                diagnostics,
+            });
+            self.hover_scroll.set_offset(gpui::Point::default());
+        }
         // Bump the generation even when no request goes out, so a late reply
         // for the previous cell cannot land on this one.
         self.hover_gen += 1;
@@ -7147,9 +7222,20 @@ impl JadeApp {
         if generation != self.hover_gen {
             return;
         }
-        // Keep the diagnostics the move handler already showed for this cell;
-        // the LSP text joins them below.
-        let diagnostics = self.hover.take().map(|h| h.diagnostics).unwrap_or_default();
+        // The diagnostics of the cell of this reply; the LSP text joins them
+        // below. The popup on screen can hold those of an earlier cell on
+        // the same row (see `editor_hover_move`).
+        let diagnostics: Vec<_> = self
+            .editor
+            .active_tab()
+            .filter(|tab| row < tab.line_count())
+            .map(|tab| {
+                editor_view::diagnostics_at(&tab.diagnostics, &tab.buffer, row, col)
+                    .into_iter()
+                    .map(|d| (d.severity, d.message.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let text = text.filter(|t| !t.trim().is_empty()).unwrap_or_default();
         if text.is_empty() && diagnostics.is_empty() {
             self.hover = None;
@@ -7161,6 +7247,25 @@ impl JadeApp {
                 diagnostics,
             });
         }
+        self.hover_scroll.set_offset(gpui::Point::default());
+    }
+
+    /// The pointer is in the hover popup. Drop the request for the cell that
+    /// the pointer crossed on its way, or the reply replaces the popup while
+    /// the user reads it.
+    pub fn hover_popup_entered(&mut self) {
+        if self.hover_target.take().is_some() {
+            self.hover_gen += 1;
+        }
+    }
+
+    /// The wheel moved the code. Hide the hover popup and drop its request.
+    /// The popup moves with its row. Under a pointer that does not move, it
+    /// takes the wheel from the code. True when a popup was on screen.
+    pub fn hover_code_scrolled(&mut self) -> bool {
+        self.hover_target = None;
+        self.hover_gen += 1;
+        self.hover.take().is_some()
     }
 
     /// ⌘-click: request the definition at row `row`, window x `x`, and open it.
@@ -9828,6 +9933,8 @@ impl Render for JadeApp {
         // Visualize playback: one frame pump per animation frame while a clip
         // plays on screen; requests nothing when idle (§4.15 risk 1).
         self.ensure_video_frame(window, cx);
+        // The signature hint: bring a new active parameter into view.
+        self.reveal_signature_param(window);
 
         // Hardware mode: the schematic follows the selected editor tab. This
         // compares the path and sends nothing while it holds still.

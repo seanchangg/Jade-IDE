@@ -14,7 +14,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgb, rgba, size, uniform_list, Bounds, ClickEvent, Context,
     ElementInputHandler, Entity, FocusHandle, HighlightStyle, KeyDownEvent,
     ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, Rgba,
-    UnderlineStyle,
+    ScrollWheelEvent, UnderlineStyle,
 };
 use jade_buffer::Point;
 
@@ -654,6 +654,16 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
                 cx.notify();
             }),
         )
+        // A wheel event that gets to the editor moves the code. The hover
+        // popup moves with its row, so hide it (`JadeApp::hover_code_scrolled`).
+        .on_scroll_wheel(
+            cx.listener(|app: &mut JadeApp, ev: &ScrollWheelEvent, _w, cx| {
+                let delta = ev.delta.pixel_delta(px(LINE_H));
+                if delta != gpui::Point::default() && app.hover_code_scrolled() {
+                    cx.notify();
+                }
+            }),
+        )
         .child(list)
         .child(ime_geometry_canvas(
             flow_visible_now,
@@ -681,7 +691,7 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
     if let Some(popup) = completion_popup(app, flow_visible_now, scroll_top, cx) {
         container = container.child(popup);
     }
-    if let Some(popup) = hover_popup(app, flow_visible_now, scroll_top) {
+    if let Some(popup) = hover_popup(app, flow_visible_now, scroll_top, cx) {
         container = container.child(popup);
     }
     if let Some(popup) = signature_popup(app, flow_visible_now, scroll_top) {
@@ -1637,35 +1647,62 @@ fn signature_popup(
     };
 
     // Split the label into before · active-param · after so the argument being
-    // filled in stands out.
+    // filled in stands out. A label longer than the hint scrolls. The parts
+    // are the direct children of the scroll area, because the app scrolls to
+    // child 1 (`JadeApp::reveal_signature_param`).
+    let scroll = app.signature_scroll.clone();
     let mut hint = div()
+        .id("signature-label")
         .flex()
         .flex_row()
         .items_center()
+        .min_w(px(0.))
         .text_xs()
-        .whitespace_nowrap();
-    match &s.active_param {
-        Some(r) if r.end <= s.label.len() && r.start <= r.end => {
+        .whitespace_nowrap()
+        .overflow_x_scroll()
+        .track_scroll(&app.signature_scroll)
+        // A horizontal swipe on a long label belongs to the hint. All other
+        // wheel events go on to the code. The hint moves with its row, and it
+        // must not stop the code under a pointer that does not move.
+        .on_scroll_wheel(move |ev: &ScrollWheelEvent, _w, cx| {
+            let delta = ev.delta.pixel_delta(px(LINE_H));
+            if scroll.max_offset().x > px(0.) && delta.x.abs() > delta.y.abs() {
+                cx.stop_propagation();
+            }
+        });
+    // Only a horizontal delta moves the label. Without this, gpui also moves
+    // it for a vertical delta, because the hint has one scroll axis.
+    hint.style().restrict_scroll_to_axis = Some(true);
+    match s.split() {
+        Some((before, active, after)) => {
             hint = hint
                 .child(
                     div()
+                        .flex_none()
                         .text_color(rgb(theme.muted))
-                        .child(s.label[..r.start].to_string()),
+                        .child(before.to_string()),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .text_color(rgb(theme.accent))
                         .font_weight(gpui::FontWeight::BOLD)
-                        .child(s.label[r.start..r.end].to_string()),
+                        .child(active.to_string()),
                 )
                 .child(
                     div()
+                        .flex_none()
                         .text_color(rgb(theme.muted))
-                        .child(s.label[r.end..].to_string()),
+                        .child(after.to_string()),
                 );
         }
-        _ => {
-            hint = hint.child(div().text_color(rgb(theme.text)).child(s.label.clone()));
+        None => {
+            hint = hint.child(
+                div()
+                    .flex_none()
+                    .text_color(rgb(theme.text))
+                    .child(s.label.clone()),
+            );
         }
     }
 
@@ -1676,6 +1713,8 @@ fn signature_popup(
             .top(px(top))
             .debug_selector(|| "signature-hint".into())
             .max_w(px(560.))
+            // A row, so that the label shrinks to `max_w` and scrolls.
+            .flex()
             .px(px(8.))
             .py(px(3.))
             .bg(rgb(theme.panel))
@@ -1749,7 +1788,16 @@ pub fn hover_blocks(text: &str) -> Vec<HoverBlock> {
     out
 }
 
-fn hover_popup(app: &JadeApp, flow_visible: bool, scroll_top: usize) -> Option<gpui::AnyElement> {
+/// The largest size of the hover popup. Contents that are larger scroll.
+const HOVER_MAX_W: f32 = 640.0;
+const HOVER_MAX_H: f32 = 240.0;
+
+fn hover_popup(
+    app: &JadeApp,
+    flow_visible: bool,
+    scroll_top: usize,
+    cx: &mut Context<JadeApp>,
+) -> Option<gpui::AnyElement> {
     let h: &HoverState = app.hover.as_ref()?;
     let theme = app.theme.clone();
     let t = &theme.kumo;
@@ -1762,7 +1810,11 @@ fn hover_popup(app: &JadeApp, flow_visible: bool, scroll_top: usize) -> Option<g
     let left = popup_x(col, flow_visible, app.char_w(), app.editor_h_scroll());
     let top = popup_y(row, scroll_top);
 
-    let mut body = div().flex().flex_col().gap(scale::SPACE_1_5);
+    // Prose wraps at the width that the popup shows: the maximum width less
+    // the padding and the border. A code line does not wrap. A long one makes
+    // the body wider than the popup, and the popup scrolls sideways.
+    let prose_w = px(HOVER_MAX_W) - (scale::SPACE_2 + px(1.)) * 2.;
+    let mut body = div().flex().flex_col().flex_none().gap(scale::SPACE_1_5);
     // Diagnostics first: a severity word in the squiggle's color, then the
     // message in the default ink.
     for (sev, message) in &h.diagnostics {
@@ -1779,6 +1831,7 @@ fn hover_popup(app: &JadeApp, flow_visible: bool, scroll_top: usize) -> Option<g
                 .flex()
                 .flex_row()
                 .items_start()
+                .max_w(prose_w)
                 .gap(scale::SPACE_2)
                 .text_size(scale::TEXT_XS)
                 .child(
@@ -1803,6 +1856,7 @@ fn hover_popup(app: &JadeApp, flow_visible: bool, scroll_top: usize) -> Option<g
         body = match block {
             HoverBlock::Heading(s) => body.child(
                 div()
+                    .max_w(prose_w)
                     .text_size(scale::TEXT_XS)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(t.text_default)
@@ -1826,6 +1880,7 @@ fn hover_popup(app: &JadeApp, flow_visible: bool, scroll_top: usize) -> Option<g
             HoverBlock::Rule => body.child(crate::kumo::separator_h(t)),
             HoverBlock::Text(s) => body.child(
                 div()
+                    .max_w(prose_w)
                     .text_size(scale::TEXT_XS)
                     .text_color(t.text_subtle)
                     .whitespace_normal()
@@ -1836,13 +1891,29 @@ fn hover_popup(app: &JadeApp, flow_visible: bool, scroll_top: usize) -> Option<g
 
     Some(
         crate::kumo::Surface::overlay(t)
+            .id("hover-popup")
+            // Lets the interaction tests find the painted popup.
+            .debug_selector(|| "hover-popup".into())
             .absolute()
             .left(px(left))
             .top(px(top))
-            .max_w(px(640.))
-            .max_h(px(240.))
+            .max_w(px(HOVER_MAX_W))
+            .max_h(px(HOVER_MAX_H))
             .p(scale::SPACE_2)
-            .overflow_hidden()
+            // A row that keeps the body at its full size, so that the popup
+            // scrolls the part of the body that does not fit.
+            .flex()
+            .items_start()
+            .overflow_scroll()
+            .track_scroll(&app.hover_scroll)
+            // The pointer and the wheel belong to the popup, not to the code
+            // below it.
+            .occlude()
+            .on_mouse_move(
+                cx.listener(|app: &mut JadeApp, _ev: &MouseMoveEvent, _w, _cx| {
+                    app.hover_popup_entered();
+                }),
+            )
             .child(body)
             .into_any_element(),
     )
