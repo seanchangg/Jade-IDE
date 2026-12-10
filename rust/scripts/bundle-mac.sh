@@ -73,6 +73,8 @@ else
 fi
 
 # ── 4. Info.plist ─────────────────────────────────────────────────────────────
+# NSMicrophoneUsageDescription: without it macOS shows no microphone prompt and
+# denies the microphone to Jade and to every program its terminal starts.
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -102,6 +104,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 	<true/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Jade and the programs in its terminal use the microphone for voice input.</string>
 </dict>
 </plist>
 PLIST

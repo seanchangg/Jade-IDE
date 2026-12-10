@@ -57,6 +57,7 @@ rust/scripts/dmg-mac.sh      # -> rust/target/bundle/Jade-0.1.0-arm64.dmg
 | `NSHighResolutionCapable` | `true` |
 | `CFBundlePackageType` | `APPL` |
 | `LSApplicationCategoryType` | `public.app-category.developer-tools` |
+| `NSMicrophoneUsageDescription` | the text of the microphone prompt (also needed for programs in the Jade terminal) |
 
 ### `dmg-mac.sh`
 
