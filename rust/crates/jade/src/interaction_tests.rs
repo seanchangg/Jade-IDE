@@ -1503,6 +1503,7 @@ async fn hover_survives_line_deletion(cx: &mut TestAppContext) {
             row: 2,
             col: 3,
             diagnostics: vec![(None, "included header is not used".into())],
+            interactive: false,
         });
         select_bytes(app, 0..39);
         cx.notify();
@@ -1525,6 +1526,7 @@ async fn hover_survives_line_deletion(cx: &mut TestAppContext) {
             row: 2,
             col: 3,
             diagnostics: Vec::new(),
+            interactive: true,
         });
         app.signature = Some(crate::app::SignatureState {
             label: "f(int x)".into(),
@@ -1576,6 +1578,7 @@ async fn a_long_hover_scrolls_in_the_popup(cx: &mut TestAppContext) {
             row: 0,
             col: 4,
             diagnostics: Vec::new(),
+            interactive: true,
         });
         cx.notify();
     });
@@ -1632,13 +1635,15 @@ async fn a_long_hover_scrolls_in_the_popup(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The pointer can go from the code into the hover popup: along the row of
-/// the popup, then down. The popup hides when the pointer goes to a different
-/// row.
-#[gpui::test]
-async fn the_pointer_can_go_into_the_hover_popup(cx: &mut TestAppContext) {
-    use crate::app::HoverState;
-    let (dir, file) = test_workspace();
+/// Open a file of 200 equal lines, and wait until the layout is steady. A
+/// panel slides in on the wall clock at the start (`SIDEBAR_SLIDE_MS`), and
+/// the code moves with it.
+fn hover_window(
+    cx: &mut TestAppContext,
+) -> (PathBuf, gpui::Entity<JadeApp>, &mut gpui::VisualTestContext) {
+    let (dir, _cpp) = test_workspace();
+    let file = dir.join("long.cpp");
+    std::fs::write(&file, "    int alpha_value = 1;\n".repeat(200)).unwrap();
     let (deps, app_rx) = test_deps(dir.clone());
     let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
     app.update_in(cx, |app, _w, cx| {
@@ -1646,47 +1651,235 @@ async fn the_pointer_can_go_into_the_hover_popup(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    for _ in 0..2 {
+        app.update_in(cx, |_app, _w, cx| cx.notify());
+        cx.run_until_parked();
+    }
+    (dir, app, cx)
+}
 
-    let half_line = px(crate::panels::code_view::LINE_H / 2.0);
-    let row1 = cx.debug_bounds("code-cell-1").expect("row 1 painted");
-    let on_row1 = |dx: f32| point(row1.origin.x + px(dx), row1.origin.y + half_line);
+/// Move the pointer from `from` to `to` one half pixel at a time, and paint
+/// after each step. A hand gives the app each point of the path. A test that
+/// jumps to the target does not see the points between.
+fn glide(
+    cx: &mut gpui::VisualTestContext,
+    from: gpui::Point<gpui::Pixels>,
+    to: gpui::Point<gpui::Pixels>,
+) {
+    let (dx, dy) = (f32::from(to.x - from.x), f32::from(to.y - from.y));
+    let steps = (dx.hypot(dy) * 2.0).ceil().max(1.0) as usize;
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        cx.simulate_mouse_move(
+            point(from.x + px(dx * t), from.y + px(dy * t)),
+            None,
+            Modifiers::default(),
+        );
+        cx.run_until_parked();
+    }
+}
 
-    // The pointer stops on `alpha` in row 1, and the answer comes.
-    cx.simulate_mouse_move(on_row1(70.), None, Modifiers::default());
+/// Send the reply that the LSP task sends for the last hover request.
+fn hover_reply(app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext, text: &str) {
     app.update_in(cx, |app, _w, cx| {
-        app.hover = Some(HoverState {
-            text: "int alpha\n\nThe first number of the sum.".into(),
-            row: 1,
-            col: 8,
-            diagnostics: Vec::new(),
+        let (row, col, generation) = app.hover_request().expect("a hover request is open");
+        app.apply_app_event(crate::app::AppEvent::Hover {
+            generation,
+            text: (!text.is_empty()).then(|| text.to_string()),
+            row,
+            col,
         });
         cx.notify();
     });
     cx.run_until_parked();
-    let popup = cx.debug_bounds("hover-popup").expect("the popup is painted");
+}
 
-    cx.simulate_mouse_move(on_row1(100.), None, Modifiers::default());
-    cx.run_until_parked();
-    app.update_in(cx, |app, _w, _cx| {
-        assert!(app.hover.is_some(), "a move along the row keeps the popup");
+/// Put the pointer on the code at `at`, and send the reply for that cell.
+/// Gives the bounds of the popup.
+fn hover_at(
+    app: &gpui::Entity<JadeApp>,
+    cx: &mut gpui::VisualTestContext,
+    at: gpui::Point<gpui::Pixels>,
+) -> gpui::Bounds<gpui::Pixels> {
+    app.update_in(cx, |app, _w, cx| {
+        app.hover = None;
+        cx.notify();
     });
-
-    // The popup is on top of row 2. That row must not get the pointer.
-    cx.simulate_mouse_move(popup.center(), None, Modifiers::default());
+    cx.simulate_mouse_move(at, None, Modifiers::default());
     cx.run_until_parked();
-    app.update_in(cx, |app, _w, _cx| {
-        assert!(app.hover.is_some(), "the pointer is in the popup");
+    hover_reply(app, cx, "int alpha_value\n\nThe first number of the sum.");
+    cx.debug_bounds("hover-popup").expect("the popup is painted")
+}
+
+/// The pointer goes straight down from a word into its hover popup, and the
+/// popup stays. Regression for three faults that hid the popup on the way:
+/// the border of the popup was not in its hitbox, the popup started to the
+/// right of a pointer on the right half of a character, and a code view
+/// between two rows left a gap below the row.
+#[gpui::test]
+async fn the_pointer_goes_down_into_the_hover_popup(cx: &mut TestAppContext) {
+    let (dir, app, cx) = hover_window(cx);
+    let cw = app.update_in(cx, |app, _w, _cx| app.char_w());
+    let half_line = px(crate::panels::code_view::LINE_H / 2.0);
+
+    // The wheel moves the code to positions between two rows, the last one
+    // also between two pixels.
+    let mut scrolled = 0.;
+    for scroll in [0., -30., -17.3] {
+        if scroll != 0. {
+            // The popup of the last pass is on the code, and takes the wheel.
+            app.update_in(cx, |app, _w, cx| {
+                app.hover = None;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let on_code = cx.debug_bounds("code-cell-8").expect("row 8 painted");
+            cx.simulate_event(wheel(on_code.center(), 0., scroll));
+            cx.run_until_parked();
+            scrolled += scroll;
+        }
+        app.update_in(cx, |app, _w, _cx| {
+            assert!((app.editor_v_scroll() - scrolled).abs() < 0.01, "the code moved");
+        });
+        // Two points that are half a character apart: one is on the left
+        // half of a character, the other on the right half.
+        for chars in [7.3, 7.8] {
+            let row = cx.debug_bounds("code-cell-5").expect("row 5 painted");
+            let start = point(row.origin.x + px(chars * cw), row.origin.y + half_line);
+            let popup = hover_at(&app, cx, start);
+            // The layout puts the popup on a device pixel. The row is not
+            // always on one.
+            assert!(
+                (f32::from(popup.top()) - f32::from(row.bottom())).abs() <= 0.5,
+                "the popup touches its row: popup={popup:?} row={row:?}"
+            );
+            assert!(
+                popup.left() < start.x && start.x < popup.right(),
+                "the pointer is above the popup: popup={popup:?} pointer={start:?}"
+            );
+
+            let end = point(start.x, popup.top() + px(12.));
+            glide(cx, start, end);
+            app.update_in(cx, |app, _w, _cx| {
+                assert!(
+                    app.hover.is_some(),
+                    "the popup stays: scroll={scroll} chars={chars}"
+                );
+                assert!(
+                    app.hover_request().is_none(),
+                    "the popup got the pointer, not the row below it"
+                );
+            });
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The popup stays while the pointer goes to it on a path that is not
+/// straight down, and it hides when the pointer goes away from it.
+#[gpui::test]
+async fn the_hover_popup_stays_while_the_pointer_goes_to_it(cx: &mut TestAppContext) {
+    let (dir, app, cx) = hover_window(cx);
+    let cw = app.update_in(cx, |app, _w, _cx| app.char_w());
+    let half_line = px(crate::panels::code_view::LINE_H / 2.0);
+    let row = cx.debug_bounds("code-cell-5").expect("row 5 painted");
+    let start = point(row.origin.x + px(7.3 * cw), row.origin.y + half_line);
+    let shown = |app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext| {
+        app.update_in(cx, |app, _w, _cx| app.hover.is_some())
+    };
+
+    // Along the row, above the popup. The cells there have no answer, and
+    // the popup stays. A cell with an answer replaces the popup.
+    let popup = hover_at(&app, cx, start);
+    let along = point(start.x + px(5. * cw), start.y);
+    glide(cx, start, along);
+    assert!(shown(&app, cx), "a move above the popup keeps it");
+    hover_reply(&app, cx, "");
+    assert!(shown(&app, cx), "an empty reply on the way keeps the popup");
+    hover_reply(&app, cx, "int alpha_value");
+    let moved = cx.debug_bounds("hover-popup").expect("the popup is painted");
+    assert!(moved.left() > popup.left(), "the new answer has its own popup");
+    glide(cx, along, point(along.x, moved.top() + px(12.)));
+    assert!(shown(&app, cx), "then down into the popup");
+
+    // Down and to the left, to a point next to the popup. Then into it.
+    let popup = hover_at(&app, cx, start);
+    let beside = point(popup.left() - px(2.), popup.top() + px(10.));
+    glide(cx, start, beside);
+    assert!(shown(&app, cx), "a pointer next to the popup keeps it");
+    let inside = point(popup.left() + px(8.), popup.top() + px(10.));
+    glide(cx, beside, inside);
+    assert!(shown(&app, cx), "the pointer is in the popup");
+
+    // Out of the popup: a small distance keeps it, a large distance hides it.
+    glide(cx, inside, beside);
+    assert!(shown(&app, cx), "the pointer is out by 2 px only");
+    glide(cx, beside, point(popup.left() - px(40.), beside.y));
+    assert!(!shown(&app, cx), "the pointer went away from the popup");
+    assert!(cx.debug_bounds("hover-popup").is_none(), "the frame shows it");
+
+    // Up, to the row above.
+    hover_at(&app, cx, start);
+    glide(cx, start, point(start.x, start.y - px(20.)));
+    assert!(!shown(&app, cx), "a move up hides the popup");
+
+    // To the left along the row, past the left edge of the popup.
+    hover_at(&app, cx, start);
+    glide(cx, start, point(start.x - px(6. * cw), start.y));
+    assert!(!shown(&app, cx), "a move away along the row hides the popup");
+
+    // Down and up on the cell of the popup. The pointer goes away from the
+    // popup by more than the slack, but it stays on the cell.
+    hover_at(&app, cx, start);
+    let low = point(start.x, start.y + px(8.));
+    glide(cx, start, low);
+    glide(cx, low, point(start.x, start.y - px(8.)));
+    assert!(shown(&app, cx), "the pointer is on the cell of the popup");
+
+    // Out of the popup to the right of the text, where there is no code.
+    let popup = hover_at(&app, cx, start);
+    assert!(popup.right() > row.right(), "the popup is wider than the text");
+    let inside = point(popup.right() - px(4.), popup.top() + px(10.));
+    glide(cx, start, inside);
+    assert!(shown(&app, cx), "the pointer is in the popup");
+    let beside = point(popup.right() + px(2.), inside.y);
+    glide(cx, inside, beside);
+    assert!(shown(&app, cx), "the pointer is out by 2 px only");
+    glide(cx, beside, point(popup.right() + px(40.), inside.y));
+    assert!(!shown(&app, cx), "the pointer went away, off the code");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The squiggle tooltip shows at once, before the LSP reply. It is not in the
+/// way: the pointer goes through it to the code.
+#[gpui::test]
+async fn the_squiggle_tooltip_does_not_take_the_pointer(cx: &mut TestAppContext) {
+    use crate::app::HoverState;
+    let (dir, app, cx) = hover_window(cx);
+    let half_line = px(crate::panels::code_view::LINE_H / 2.0);
+    let row = cx.debug_bounds("code-cell-5").expect("row 5 painted");
+    let start = point(row.origin.x + px(60.), row.origin.y + half_line);
+    cx.simulate_mouse_move(start, None, Modifiers::default());
+    app.update_in(cx, |app, _w, cx| {
+        app.hover = Some(HoverState {
+            text: String::new(),
+            row: 5,
+            col: 8,
+            diagnostics: vec![(None, "unused variable 'alpha_value'".into())],
+            interactive: false,
+        });
+        cx.notify();
     });
-
-    let row0 = cx.debug_bounds("code-cell-0").expect("row 0 painted");
-    cx.simulate_mouse_move(
-        point(row0.origin.x + px(70.), row0.origin.y + half_line),
-        None,
-        Modifiers::default(),
-    );
     cx.run_until_parked();
+    let tip = cx.debug_bounds("hover-popup").expect("the tooltip is painted");
+
+    let below = point(start.x, tip.top() + px(10.));
+    assert!(tip.contains(&below));
+    glide(cx, start, below);
     app.update_in(cx, |app, _w, _cx| {
-        assert!(app.hover.is_none(), "a different row hides the popup");
+        assert!(app.hover.is_none(), "row 6 got the pointer and has no squiggle");
+        assert_eq!(app.hover_request().map(|(row, ..)| row), Some(6));
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1745,6 +1938,7 @@ async fn a_long_signature_scrolls_to_its_active_parameter(cx: &mut TestAppContex
             row: 3,
             col: 4,
             diagnostics: Vec::new(),
+            interactive: true,
         });
     };
     app.update_in(cx, |app, _w, cx| {

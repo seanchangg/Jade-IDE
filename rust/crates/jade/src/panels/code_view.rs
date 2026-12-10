@@ -610,8 +610,8 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
                             if ev.pressed_button == Some(MouseButton::Left) {
                                 app.editor_mouse_drag(i, x);
                                 cx.notify();
-                            } else {
-                                app.editor_hover_move(i, x);
+                            } else if app.editor_hover_move(i, ev.position) {
+                                cx.notify();
                             }
                         },
                     ));
@@ -691,7 +691,7 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> gpui::AnyElement {
     if let Some(popup) = completion_popup(app, flow_visible_now, scroll_top, cx) {
         container = container.child(popup);
     }
-    if let Some(popup) = hover_popup(app, flow_visible_now, scroll_top, cx) {
+    if let Some(popup) = hover_popup(app, flow_visible_now, cx) {
         container = container.child(popup);
     }
     if let Some(popup) = signature_popup(app, flow_visible_now, scroll_top) {
@@ -1525,6 +1525,14 @@ pub fn popup_y(row: usize, scroll_top: usize) -> f32 {
     PAD_TOP + (rel as f32 + 1.0) * LINE_H
 }
 
+/// The y pixel of the bottom edge of `row`. `v_scroll` is the vertical offset
+/// of the list (≤ 0), so the result is exact when the code view is between
+/// two rows. `popup_y` counts full rows, and is then as much as `PAD_TOP` too
+/// low.
+pub fn row_bottom(row: usize, v_scroll: f32) -> f32 {
+    PAD_TOP + (row as f32 + 1.0) * LINE_H + v_scroll
+}
+
 /// The autocomplete popup (max ~8 visible), anchored under the caret.
 fn completion_popup(
     app: &JadeApp,
@@ -1795,7 +1803,6 @@ const HOVER_MAX_H: f32 = 240.0;
 fn hover_popup(
     app: &JadeApp,
     flow_visible: bool,
-    scroll_top: usize,
     cx: &mut Context<JadeApp>,
 ) -> Option<gpui::AnyElement> {
     let h: &HoverState = app.hover.as_ref()?;
@@ -1807,13 +1814,20 @@ fn hover_popup(
         .active_tab()
         .map(|t| t.display_row(h.row))
         .unwrap_or(h.row);
-    let left = popup_x(col, flow_visible, app.char_w(), app.editor_h_scroll());
-    let top = popup_y(row, scroll_top);
+    // The border and the padding, between the edge of the popup and its text.
+    let inset = scale::SPACE_2 + px(1.);
+    // The text of the popup starts at the column of the pointer. Thus the
+    // popup starts to the left of the pointer, and a pointer that goes
+    // straight down goes into it.
+    let left = px(popup_x(col, flow_visible, app.char_w(), app.editor_h_scroll())) - inset;
+    // The popup touches the bottom of its row, so the pointer does not cross
+    // a different row on its way down.
+    let top = px(row_bottom(row, app.editor_v_scroll()).max(0.));
 
     // Prose wraps at the width that the popup shows: the maximum width less
     // the padding and the border. A code line does not wrap. A long one makes
     // the body wider than the popup, and the popup scrolls sideways.
-    let prose_w = px(HOVER_MAX_W) - (scale::SPACE_2 + px(1.)) * 2.;
+    let prose_w = px(HOVER_MAX_W) - inset * 2.;
     let mut body = div().flex().flex_col().flex_none().gap(scale::SPACE_1_5);
     // Diagnostics first: a severity word in the squiggle's color, then the
     // message in the default ink.
@@ -1889,32 +1903,39 @@ fn hover_popup(
         };
     }
 
+    // The part that scrolls is a child of the frame. GPUI does not put the
+    // border of a scroll container in its hitbox. With the border on the
+    // scroll container, a pointer on the border got to the code below.
+    let scroll = div()
+        .id("hover-scroll")
+        .max_w(px(HOVER_MAX_W - 2.))
+        .max_h(px(HOVER_MAX_H - 2.))
+        .p(scale::SPACE_2)
+        // A row that keeps the body at its full size, so that the popup
+        // scrolls the part of the body that does not fit.
+        .flex()
+        .items_start()
+        .overflow_scroll()
+        .track_scroll(&app.hover_scroll)
+        .child(body);
     Some(
         crate::kumo::Surface::overlay(t)
-            .id("hover-popup")
             // Lets the interaction tests find the painted popup.
             .debug_selector(|| "hover-popup".into())
             .absolute()
-            .left(px(left))
-            .top(px(top))
-            .max_w(px(HOVER_MAX_W))
-            .max_h(px(HOVER_MAX_H))
-            .p(scale::SPACE_2)
-            // A row that keeps the body at its full size, so that the popup
-            // scrolls the part of the body that does not fit.
-            .flex()
-            .items_start()
-            .overflow_scroll()
-            .track_scroll(&app.hover_scroll)
+            .left(left)
+            .top(top)
             // The pointer and the wheel belong to the popup, not to the code
-            // below it.
-            .occlude()
-            .on_mouse_move(
-                cx.listener(|app: &mut JadeApp, _ev: &MouseMoveEvent, _w, _cx| {
-                    app.hover_popup_entered();
-                }),
-            )
-            .child(body)
+            // below it. The squiggle tooltip that shows at once is not in
+            // the way of a pointer that only crosses its cell.
+            .when(h.interactive, |popup| {
+                popup.occlude().on_mouse_move(cx.listener(
+                    |app: &mut JadeApp, _ev: &MouseMoveEvent, _w, _cx| {
+                        app.hover_popup_entered();
+                    },
+                ))
+            })
+            .child(scroll)
             .into_any_element(),
     )
 }

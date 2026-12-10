@@ -499,7 +499,16 @@ pub struct HoverState {
     pub row: usize,
     pub col: usize,
     pub diagnostics: Vec<(Option<jade_lsp::DiagnosticSeverity>, String)>,
+    /// False for the squiggle tooltip that shows at once, before the LSP
+    /// reply. That tooltip follows the pointer and does not take it. True
+    /// after the reply: the pointer can go into the popup and scroll it.
+    pub interactive: bool,
 }
+
+/// How far, in px, the pointer can go away from the hover popup before the
+/// popup hides (see `JadeApp::pointer_nears_hover`). A hand does not move in
+/// a straight line.
+const HOVER_SLACK: f32 = 4.0;
 
 /// Signature-help state: the active signature label (e.g. `Point(int x, int y)`),
 /// the byte range of the active parameter within it (emphasized), and the caret
@@ -788,6 +797,15 @@ pub struct JadeApp {
     /// The (row,col) the last hover request targeted, so mouse-move doesn't
     /// re-request while the pointer sits on the same cell.
     hover_target: Option<(usize, usize)>,
+    /// The bounds of the hover popup, and the smallest distance from the
+    /// pointer to them up to now (see `pointer_nears_hover`).
+    hover_closest: Option<(Bounds<Pixels>, f32)>,
+    /// The last hover request came from a cell that the pointer crossed on
+    /// its way to the popup. An empty reply does not hide the popup.
+    hover_keep: bool,
+    /// The position of the pointer move that a code cell got last. The
+    /// window gets the same move after the cell (`hover_pointer_moved`).
+    hover_cell_move: Option<gpui::Point<Pixels>>,
     /// Signature-help hint (parameters of the call being filled in). `Some` while
     /// the caret is inside an argument list that clangd could resolve.
     pub signature: Option<SignatureState>,
@@ -1478,6 +1496,9 @@ impl JadeApp {
             hover_scroll: gpui::ScrollHandle::new(),
             hover_gen: 0,
             hover_target: None,
+            hover_closest: None,
+            hover_keep: false,
+            hover_cell_move: None,
             signature: None,
             signature_scroll: gpui::ScrollHandle::new(),
             signature_reveal: 0,
@@ -5576,6 +5597,13 @@ impl JadeApp {
         f32::from(self.code_scroll.0.borrow().base_handle.offset().x)
     }
 
+    /// The code list's vertical scroll offset in px (≤ 0; more negative the
+    /// further down you've scrolled). `editor_scroll_top` counts full rows.
+    /// This is the exact position, also between two rows.
+    pub fn editor_v_scroll(&self) -> f32 {
+        f32::from(self.code_scroll.0.borrow().base_handle.offset().y)
+    }
+
     /// Snapshot the live scroll position into the active tab (called just before
     /// leaving it — a tab switch, a project switch, or opening another file — so
     /// its page position is remembered). Reads the current *painted* offset, so
@@ -7141,13 +7169,18 @@ impl JadeApp {
 
     // ── Hover ─────────────────────────────────────────────────────────────────
 
-    /// Pointer moved over the code at row `row`, window x `x`. When the target
-    /// cell changed: show the diagnostics under the pointer at once (the squiggle
-    /// tooltip), and schedule an LSP hover request after a 300ms dwell.
-    pub fn editor_hover_move(&mut self, row: usize, x: f32) {
+    /// Pointer moved over the code at row `row`, window position `pointer`. When
+    /// the target cell changed: show the diagnostics under the pointer at once
+    /// (the squiggle tooltip), and schedule an LSP hover request after a 300ms
+    /// dwell. A popup that the pointer goes to stays (`pointer_nears_hover`).
+    /// True when the popup on screen changed, so the caller paints a frame.
+    pub fn editor_hover_move(&mut self, row: usize, pointer: gpui::Point<Pixels>) -> bool {
+        // This move is on a code cell. `hover_pointer_moved` has the others.
+        self.hover_cell_move = Some(pointer);
         if self.editor_selecting {
-            return;
+            return false;
         }
+        let x = f32::from(pointer.x);
         // Fold in the horizontal scroll so click→column and caret geometry track
         // the glyphs after the code list scrolls sideways (the text_left canvas
         // captures a fixed left edge; the content shifts by `editor_h_scroll`).
@@ -7156,7 +7189,7 @@ impl JadeApp {
         let cw = self.char_w();
         let (path, pos, cell, diagnostics) = {
             let Some(tab) = self.editor.active_tab() else {
-                return;
+                return false;
             };
             let row = row.min(tab.line_count().saturating_sub(1));
             let col = editor_view::px_to_char_col(&tab.buffer.line(row), x - text_left, cw);
@@ -7173,32 +7206,40 @@ impl JadeApp {
                 diagnostics,
             )
         };
+        // Each move counts for the distance, also a move in the same cell.
+        let nears = self.pointer_nears_hover(pointer);
         if self.hover_target == Some(cell) {
-            return; // same cell — don't re-request
+            return false; // same cell — don't re-request
         }
         self.hover_target = Some(cell);
         let (row, col) = cell;
-        // The popup starts below its row. A pointer that goes along that row
-        // can be on its way into the popup, so the popup stays. The reply
-        // for the new cell replaces the popup or removes it.
-        let keep = self
-            .hover
-            .as_ref()
-            .is_some_and(|h| h.row == row && !h.text.is_empty());
+        // The popup stays while the pointer goes to it, and when the pointer
+        // comes back to the cell of the popup. The reply for the new cell
+        // replaces the popup, unless that reply is empty (`hover_keep`).
+        let keep = nears
+            || self
+                .hover
+                .as_ref()
+                .is_some_and(|h| h.interactive && (h.row, h.col) == cell);
+        let mut changed = false;
         if !keep {
+            changed = self.hover.is_some() || !diagnostics.is_empty();
             self.hover = (!diagnostics.is_empty()).then(|| HoverState {
                 text: String::new(),
                 row,
                 col,
                 diagnostics,
+                interactive: false,
             });
+            self.hover_closest = None;
             self.hover_scroll.set_offset(gpui::Point::default());
         }
+        self.hover_keep = keep;
         // Bump the generation even when no request goes out, so a late reply
         // for the previous cell cannot land on this one.
         self.hover_gen += 1;
         let Some(lsp) = self.lsp_for(&path).cloned() else {
-            return;
+            return changed;
         };
         let generation = self.hover_gen;
         let tx = self.app_tx.clone();
@@ -7216,6 +7257,65 @@ impl JadeApp {
                 col,
             });
         });
+        changed
+    }
+
+    /// True while the pointer at window position `pointer` goes to the hover
+    /// popup, or stays as near to it as before. The pointer does not always
+    /// go straight down into the popup, and on a different path it crosses
+    /// other cells first. Only a popup that the pointer can go into counts.
+    fn pointer_nears_hover(&mut self, pointer: gpui::Point<Pixels>) -> bool {
+        if !self.hover.as_ref().is_some_and(|h| h.interactive) {
+            return false;
+        }
+        let popup = self.hover_scroll.bounds();
+        let (x, y) = (f32::from(pointer.x), f32::from(pointer.y));
+        let dx = (f32::from(popup.left()) - x)
+            .max(x - f32::from(popup.right()))
+            .max(0.0);
+        let dy = (f32::from(popup.top()) - y)
+            .max(y - f32::from(popup.bottom()))
+            .max(0.0);
+        let distance = dx.hypot(dy);
+        // The record is for one popup at one position. A new popup, or a
+        // popup that the last frame moved, starts a new record.
+        let closest = match self.hover_closest {
+            Some((bounds, closest)) if bounds == popup => closest,
+            _ => distance,
+        };
+        if distance > closest + HOVER_SLACK {
+            return false;
+        }
+        self.hover_closest = Some((popup, closest.min(distance)));
+        true
+    }
+
+    /// The pointer moved in the window, to position `pointer`. A move on a
+    /// code cell is the work of `editor_hover_move`, which ran before this.
+    /// On each other part of the window, hide the popup when the pointer
+    /// goes away from it. Without this, a pointer that goes out of the popup
+    /// to the right of the text leaves the popup on screen. True when the
+    /// popup hid.
+    pub fn hover_pointer_moved(&mut self, pointer: gpui::Point<Pixels>) -> bool {
+        if self.hover_cell_move.take() == Some(pointer) {
+            return false;
+        }
+        let interactive = self.hover.as_ref().is_some_and(|h| h.interactive);
+        if !interactive || self.pointer_nears_hover(pointer) {
+            return false;
+        }
+        self.hover = None;
+        self.hover_target = None;
+        self.hover_gen += 1;
+        true
+    }
+
+    /// The cell and the generation of the last hover request. A test uses
+    /// them to send the reply that the LSP task sends.
+    #[cfg(test)]
+    pub fn hover_request(&self) -> Option<(usize, usize, u64)> {
+        self.hover_target
+            .map(|(row, col)| (row, col, self.hover_gen))
     }
 
     fn on_hover(&mut self, generation: u64, text: Option<String>, row: usize, col: usize) {
@@ -7223,8 +7323,8 @@ impl JadeApp {
             return;
         }
         // The diagnostics of the cell of this reply; the LSP text joins them
-        // below. The popup on screen can hold those of an earlier cell on
-        // the same row (see `editor_hover_move`).
+        // below. The popup on screen can be the popup of an earlier cell
+        // (see `editor_hover_move`).
         let diagnostics: Vec<_> = self
             .editor
             .active_tab()
@@ -7238,6 +7338,11 @@ impl JadeApp {
             .unwrap_or_default();
         let text = text.filter(|t| !t.trim().is_empty()).unwrap_or_default();
         if text.is_empty() && diagnostics.is_empty() {
+            // There is nothing at the cell. A popup that the pointer goes to
+            // stays on screen.
+            if self.hover_keep {
+                return;
+            }
             self.hover = None;
         } else {
             self.hover = Some(HoverState {
@@ -7245,15 +7350,19 @@ impl JadeApp {
                 row,
                 col,
                 diagnostics,
+                interactive: true,
             });
         }
+        self.hover_closest = None;
         self.hover_scroll.set_offset(gpui::Point::default());
     }
 
     /// The pointer is in the hover popup. Drop the request for the cell that
     /// the pointer crossed on its way, or the reply replaces the popup while
-    /// the user reads it.
+    /// the user reads it. The distance record starts again at zero, so the
+    /// popup hides when the pointer goes out of it and away.
     pub fn hover_popup_entered(&mut self) {
+        self.hover_closest = Some((self.hover_scroll.bounds(), 0.0));
         if self.hover_target.take().is_some() {
             self.hover_gen += 1;
         }
@@ -10362,6 +10471,11 @@ impl Render for JadeApp {
             // the editor) still resizes. Dragging up grows the panel.
             .on_mouse_move(cx.listener(
                 |app: &mut JadeApp, ev: &gpui::MouseMoveEvent, window, cx| {
+                    // The hover popup hides when the pointer goes away from
+                    // it on a part of the window that is not code.
+                    if app.hover_pointer_moved(ev.position) {
+                        cx.notify();
+                    }
                     // Visualize scrub drag: tracked at the root so the drag keeps
                     // seeking when the pointer leaves the bar (same reason the
                     // bottom-panel resize lives here).
