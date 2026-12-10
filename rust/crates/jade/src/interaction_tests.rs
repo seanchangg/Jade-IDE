@@ -8008,6 +8008,52 @@ async fn log_entry_field_takes_dictated_text(cx: &mut TestAppContext) {
     });
 }
 
+/// Each way to close the entry field asks for the stop of Dictation. macOS
+/// does not stop it: without the stop, the session continues in the editor
+/// and the next start is refused.
+#[test]
+fn log_field_close_asks_for_the_stop_of_dictation() {
+    let (dir, _file) = test_workspace();
+    let (deps, _rx) = test_deps(dir.clone());
+    let mut app = JadeApp::assemble(deps);
+    app.status_line("loss: 0.31");
+
+    app.toggle_note();
+    assert!(!app.log.dictation_stop, "an open field keeps Dictation");
+
+    // ⌘L again. Esc and a click out of the field use the same path.
+    app.toggle_note();
+    assert!(app.log.note.is_none());
+    assert!(std::mem::take(&mut app.log.dictation_stop));
+
+    // Enter sends the draft.
+    app.toggle_note();
+    app.apply_app_event(log_draft(&app, Some(DRAFT)));
+    app.note_save();
+    assert!(app.log.note.is_none());
+    assert!(std::mem::take(&mut app.log.dictation_stop));
+
+    // Enter sends the words.
+    app.toggle_note();
+    log_type(&mut app, "check the sampler");
+    app.note_save();
+    assert!(app.log.note.is_none());
+    assert!(std::mem::take(&mut app.log.dictation_stop));
+
+    // Another workspace: the field goes away without `close_note`.
+    app.toggle_note();
+    app.log.open(&dir, true);
+    assert!(app.log.note.is_none());
+    assert!(app.log.dictation_stop);
+    // A test has no system text input: `render` gets no stop to make.
+    assert!(!app.log.take_dictation_stop());
+    assert!(!app.log.dictation_stop, "the request is used one time");
+
+    // No field was open: there is nothing to stop.
+    app.log.open(&dir, true);
+    assert!(!app.log.dictation_stop);
+}
+
 /// `<workspace>/.jade/log.json` overrides the global prefs for that
 /// workspace only: its own Notion page, or no log at all.
 #[test]

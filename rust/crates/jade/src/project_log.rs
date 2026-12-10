@@ -158,6 +158,11 @@ pub struct LogState {
     pub send_when_ready: bool,
     /// The field opened and Dictation must start when the field has the focus.
     pub dictate: bool,
+    /// The field closed and Dictation must stop. macOS does not stop it: the
+    /// field and the editor are one view to AppKit. Without the stop, the
+    /// microphone stays on, the words go into the editor, and macOS refuses
+    /// the next start.
+    pub dictation_stop: bool,
     saves: Vec<Save>,
     next_job: u64,
     /// The settings menu (`Some` == open).
@@ -188,6 +193,7 @@ impl LogState {
             field_job: 0,
             send_when_ready: false,
             dictate: false,
+            dictation_stop: false,
             saves: Vec::new(),
             next_job: 0,
             settings: None,
@@ -216,6 +222,8 @@ impl LogState {
         self.saves.clear();
         self.outbox = None;
         self.reader = None;
+        // An open field closes here too, not only in `close_note`.
+        self.dictation_stop |= self.note.is_some();
         self.note = None;
         self.context = None;
         self.send_when_ready = false;
@@ -263,6 +271,12 @@ impl LogState {
 
     pub fn enabled(&self) -> bool {
         self.outbox.is_some()
+    }
+
+    /// True one time after the entry field closed: `render` must stop
+    /// Dictation. Never under test: a test has no system text input.
+    pub fn take_dictation_stop(&mut self) -> bool {
+        std::mem::take(&mut self.dictation_stop) && !self.inline
     }
 
     /// Whether a Notion token is known (never the token itself). False
@@ -686,6 +700,7 @@ impl JadeApp {
         self.log.context = None;
         self.log.send_when_ready = false;
         self.log.dictate = false;
+        self.log.dictation_stop = true;
         self.log.draft = DraftState::Off;
         // A result for the old field must not land in the next one.
         self.log.field_job = self.log.job();
@@ -949,9 +964,11 @@ impl JadeApp {
 
 /// Start macOS Dictation for the text input that has the focus. This is the
 /// action of the "Start Dictation" item that AppKit puts in the Edit menu.
-/// It has no effect when Dictation is off in System Settings.
+/// It has no effect when Dictation is off in System Settings, and macOS
+/// refuses it while a Dictation session is on ("ongoing request").
 ///
-/// Call it on the main thread.
+/// Call it on the main thread, and not in an update of the app: AppKit can
+/// call the input handler back, and the handler updates the app.
 pub fn start_dictation() {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send, sel};
@@ -959,6 +976,37 @@ pub fn start_dictation() {
         let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
         let nil: *mut AnyObject = std::ptr::null_mut();
         let _: bool = msg_send![app, sendAction: sel!(startDictation:), to: nil, from: nil];
+    }
+}
+
+/// Stop macOS Dictation in the window that has the keyboard.
+///
+/// macOS does not stop Dictation when a field closes: a Jade window is one
+/// view, so the text input does not go away. The session then continues in
+/// the editor.
+///
+/// AppKit has no public call for the stop. The `stopDictation:` action of
+/// `NSApplication` asks for a start, and macOS refuses that start (seen on
+/// macOS 26.3). An Escape key for the input context, `discardMarkedText`,
+/// and a change of the first responder do not stop the session. The private
+/// `-[NSTextInputContext _stopDictation:]` does. On a macOS that does not
+/// have the method, this function does nothing.
+///
+/// Call it as [`start_dictation`].
+pub fn stop_dictation() {
+    use objc2::runtime::AnyObject;
+    use objc2::{class, msg_send, sel};
+    unsafe {
+        // Null when Jade is not the active app.
+        let context: *mut AnyObject = msg_send![class!(NSTextInputContext), currentInputContext];
+        if context.is_null() {
+            return;
+        }
+        let known: bool = msg_send![context, respondsToSelector: sel!(_stopDictation:)];
+        if known {
+            let nil: *mut AnyObject = std::ptr::null_mut();
+            let _: () = msg_send![context, _stopDictation: nil];
+        }
     }
 }
 

@@ -10688,6 +10688,12 @@ impl Render for JadeApp {
             root = root.child(overlay);
         }
 
+        // The quick note closed: stop Dictation, or it continues in the
+        // editor. The task makes the call after this update of the app.
+        if self.log.take_dictation_stop() {
+            cx.spawn(async move |_, _| project_log::stop_dictation())
+                .detach();
+        }
         // Project log quick note (⌘L): focused so that its keys, and the
         // system text input (Dictation), land on the field.
         if self.input_field().is_some() {
@@ -10706,11 +10712,10 @@ impl Render for JadeApp {
                     cx.background_executor()
                         .timer(Duration::from_millis(150))
                         .await;
-                    let _ = this.update(cx, |app, _| {
-                        if app.log.note.is_some() {
-                            project_log::start_dictation();
-                        }
-                    });
+                    let open = this.update(cx, |app, _| app.log.note.is_some());
+                    if open.unwrap_or(false) {
+                        project_log::start_dictation();
+                    }
                 })
                 .detach();
             }
