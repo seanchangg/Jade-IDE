@@ -252,6 +252,8 @@ pub enum AppEvent {
     GoBuildDone { id: u64, res: BuildResult },
     /// A wave-panel background result: testbench done, dump loaded.
     Wave(crate::wave::WaveEvent),
+    /// A version-history background result: the version list, or a diff.
+    History(crate::panels::history_view::HistoryEvent),
     /// An Instruments `.trace` export finished (or failed) for the popup
     /// opened at `generation`. Stale generations are dropped.
     Trace {
@@ -682,6 +684,8 @@ pub struct JadeApp {
     pub counters: crate::counters::CountersState,
     /// The CSV chart view: toggle, per-file column choices, parse caches.
     pub csv: crate::panels::csv_view::CsvState,
+    /// The version history of the active file (⌘⇧H): versions, pick, diff.
+    pub history: crate::panels::history_view::HistoryState,
     /// Focus of the picker's search box; created on first use.
     pub counters_focus: Option<FocusHandle>,
     /// Generation of the newest trace export; older results are dropped.
@@ -1455,6 +1459,8 @@ impl JadeApp {
                 visible: true,
                 ..Default::default()
             },
+            // A test (`prefs_path` set) runs the git jobs in place.
+            history: crate::panels::history_view::HistoryState::new(deps.prefs_path.is_some()),
             diag_anchor: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             term_origin: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             bottom_height: 220.,
@@ -1910,6 +1916,7 @@ impl JadeApp {
             }
             AppEvent::Hw(ev) => self.on_hw_event(ev),
             AppEvent::Wave(ev) => self.on_wave_event(ev),
+            AppEvent::History(ev) => self.on_history_event(ev),
             AppEvent::Trace { generation, result } => self.on_trace_ready(generation, result),
             AppEvent::EmbeddedCatalog { root, tool, boards } => {
                 self.on_embedded_catalog(root, tool, boards)
@@ -5098,6 +5105,12 @@ impl JadeApp {
         let key = ks.key.as_str();
         let shift = m.shift;
 
+        // The version history is in place of the editor: it takes the keys,
+        // and the text does not change under it.
+        if self.history_active() {
+            return self.history_key(ks, cx);
+        }
+
         // A key for the editor ends a selection in the answer card, so that
         // ⌘C copies from the editor again. ⌘C itself is the one exception.
         if !(key == "c" && m.platform && !shift) {
@@ -5204,6 +5217,8 @@ impl JadeApp {
                 "m" if shift => self.visualize_trigger(cx),
                 // ⌘⇧D toggles the Markdown preview panel.
                 "d" if shift => self.toggle_md_preview(cx),
+                // ⌘⇧H opens the version history of the file.
+                "h" if shift => self.toggle_history(),
                 // ⌘\ splits the editor: a new pane to the right takes focus.
                 "\\" => {
                     self.split_pane();
@@ -6166,12 +6181,25 @@ impl JadeApp {
         }
     }
 
-    fn editor_undo(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn editor_undo(&mut self, cx: &mut Context<Self>) {
         self.editor_history(true, cx);
     }
 
-    fn editor_redo(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn editor_redo(&mut self, cx: &mut Context<Self>) {
         self.editor_history(false, cx);
+    }
+
+    /// Replace `range` of the active buffer with `text`, as one edit that
+    /// undo takes back. The version history puts old text back with it.
+    pub(crate) fn history_apply_edit(
+        &mut self,
+        range: std::ops::Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.journal_action = Some(crate::edit_journal::Action::Replace);
+        let r = self.with_edit(|b| b.edit(range, text));
+        self.after_edit(r, cx);
     }
 
     /// Undo/redo change text without an incremental record, so we resync clangd
@@ -10025,6 +10053,8 @@ impl Render for JadeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // CSV chart caches: parse and aggregate before the immutable build.
         self.csv_prepare();
+        // Version history: close it for another tab, refresh a stale diff.
+        self.history_prepare();
         // §4.15 risk 1: a playing clip repaints this whole tree per frame.
         // `JADE_RENDER_TRACE=1` prints the element-build time so a stutter can
         // be measured against the 16ms budget instead of argued about.
@@ -10427,6 +10457,12 @@ impl Render for JadeApp {
                         app.toggle_md_preview(cx);
                         cx.notify();
                     }
+                    // ⌘⇧H opens the version history of the active file,
+                    // bound in both paths for the same reason ⌘⇧A is.
+                    "h" if m.platform && m.shift && app.workspace_opened => {
+                        app.toggle_history();
+                        cx.notify();
+                    }
                     // Escape closes the diagnostic popup. Guarded, so an
                     // Escape meant for anything else still falls through.
                     "escape" if app.diag_popup.is_some() => {
@@ -10443,6 +10479,12 @@ impl Render for JadeApp {
                     }
                     "escape" if app.run_menu_open => {
                         app.close_run_menu();
+                        cx.notify();
+                    }
+                    // Escape closes the version history when the view does
+                    // not have the keyboard (the view has its own key path).
+                    "escape" if app.history_active() => {
+                        app.history_close();
                         cx.notify();
                     }
                     // Debug stepping (§3): F5 continue, F10 over, F11 into, ⇧F11 out.
@@ -11279,6 +11321,15 @@ fn software_action_bar(
             |a, cx| {
                 a.toggle_md_preview(cx) // markdownVisible
             },
+        ))
+        // Version history of the active file (⌘⇧H).
+        .child(icon_btn(
+            "tgl-history",
+            "history",
+            theme,
+            app.history_active(),
+            cx,
+            |a, _| a.toggle_history(),
         ))
         // Quick note for the project log (⌘L).
         .child(icon_btn(
@@ -12268,10 +12319,14 @@ fn center_content(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> im
         return base.child(welcome_overlay(app, cx, theme));
     }
 
-    let asm_on = app.asm_visible && app.mode == AppMode::Software;
+    // The version history takes the whole body, so the ASM overlay waits.
+    let asm_on = app.asm_visible && app.mode == AppMode::Software && !app.history_active();
     if !app.split_mode() {
-        // A CSV tab shows its chart in place of the text (⌘⇧D swaps).
-        let body = if app.csv_chart_active() {
+        // The version history is in place of the text (⌘⇧H swaps). A CSV
+        // tab shows its chart in place of the text (⌘⇧D swaps).
+        let body = if app.history_active() {
+            crate::panels::history_view::pane_body(app, cx, theme)
+        } else if app.csv_chart_active() {
             crate::panels::csv_view::pane_body(app, cx, theme)
         } else {
             code_view::render(app, cx).into_any_element()
@@ -12391,7 +12446,9 @@ fn pane_body(
 ) -> gpui::AnyElement {
     let formatted = app.pane_shows_md(idx);
     if idx == app.focused_pane() {
-        if app.csv_chart_active() {
+        if app.history_active() {
+            crate::panels::history_view::pane_body(app, cx, theme)
+        } else if app.csv_chart_active() {
             crate::panels::csv_view::pane_body(app, cx, theme)
         } else if formatted {
             crate::panels::md_view::pane_body(app, cx, theme)

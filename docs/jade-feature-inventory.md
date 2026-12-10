@@ -104,6 +104,7 @@ Registered as Monaco commands (`app.ts:609-656`, `editor-manager.ts:106-131`):
 | ⌘⇧E | Explain the selection (§4.14) |
 | ⌘K | Ask a question about the selection (§4.14) |
 | ⌘⇧M | Visualize the selection (§4.15) |
+| ⌘⇧H | Version history of the active file (§4.16) |
 | ⌥→/⌥← (+⇧) | Punctuation-aware word nav / select |
 
 Contextual: Quick Open (Esc/↑/↓/Enter, `app.ts:963-983`); inline rename/create and
@@ -342,6 +343,46 @@ CVPixelBuffers into `gpui::surface()`, pumped once per
 `request_animation_frame` only while playing and on-screen
 (`ensure_video_frame`); wrong-format frames degrade to a banner instead of
 tripping GPUI's format assert.
+
+### 4.16 Version history (⌘⇧H) `[IDENTITY — Rust-era feature, no Electron ancestor]`
+⌘⇧H, or the clock button in the action bar, shows the git versions of the
+active file in place of the editor body, the way a document editor shows
+them (`panels/history_view.rs`; the git and diff logic is in
+`git_history.rs`). Esc, ⌘W, or the back arrow gives the editor back. A typed
+key does not get to the buffer while the view is open.
+
+- **Rail.** The versions by day, newest first, each with its time, its
+  subject, and its line counts. "Current version" at the top is the text in
+  the editor. With work that is not committed, the view opens there. If not,
+  it opens on the last version.
+- **Timeline.** One tick for each version, oldest at the left and "Now" at
+  the right. The height above the line is the count of added lines, and the
+  height below is the count of removed lines (log scale). A faint outline
+  behind the ticks is the size of the file. A press picks a version. A drag
+  or the wheel scrubs. The tip gives the date, the line count of the file,
+  and the subject. ▶ (Space) replays from the picked version to the newest
+  one, 900 ms for each version.
+- **Diff.** The whole file, with the added and removed lines in place and a
+  mark on the changed words of a changed line. "Changes only" folds the lines
+  that are more than 3 lines from a change, and a press on a fold opens it.
+  The map on the right edge shows where the changes are. J and K (or ⌥↓ and
+  ⌥↑) go to the next change and the change before.
+- **Lenses.** "In this version" compares a version with the version before
+  it. "Since this version" compares it with the text in the editor.
+- **Restore this version.** Puts the text of the version into the buffer as
+  one edit. Undo takes it back. The file on disk does not change until a
+  save.
+- **Put back.** When the new side of the diff is the text in the editor
+  ("Current version" and "Since this version"), each change has a button
+  that puts its old lines back. ⌘Z works in the view, and the diff follows.
+
+Data: `git log --follow` (so a rename does not end the history), a maximum
+of 500 versions, and `git cat-file blob` for the text. The jobs run off the
+UI thread, and a generation number drops a result that a newer request
+replaced. The text and the syntax colors of 48 versions stay in memory, so
+a second visit to a version costs one diff. The view closes when another
+tab becomes active. A file with no repo, or a file that git does not track,
+shows its text with a note.
 
 ---
 

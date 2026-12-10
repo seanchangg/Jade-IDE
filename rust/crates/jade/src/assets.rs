@@ -106,6 +106,11 @@ icons![
     // Hardware mode (board panel): step one clock, flash the real board.
     "skip-forward",
     "zap",
+    // Version history (panels/history_view.rs): the toggle, the way back,
+    // and "put this change back".
+    "history",
+    "arrow-left",
+    "undo-2",
 ];
 
 /// GPUI asset source over the compile-time-embedded icon set. Registered on the
@@ -216,6 +221,13 @@ mod tests {
         "zap",
         "timer",
         "cpu",
+        // Version history (panels/history_view.rs)
+        "history",
+        "arrow-left",
+        "undo-2",
+        "rotate-ccw",
+        "play",
+        "pause",
     ];
 
     #[test]

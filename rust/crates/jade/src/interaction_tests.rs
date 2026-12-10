@@ -8325,3 +8325,463 @@ async fn a_pasted_picture_becomes_an_inline_embed(cx: &mut TestAppContext) {
         Some(&vec![format!("docs/img/{name}-1.png")])
     );
 }
+
+// ── Version history (⌘⇧H, `panels/history_view.rs`) ─────────────────────────
+
+const HISTORY_V2: &str =
+    "int main() {\n    int alpha = 1;\n    int gamma = 2;\n    return alpha + gamma;\n}\n";
+const HISTORY_V3: &str = "int main() {\n    int alpha = 1;\n    int gamma = 2;\n    int delta = 3;\n    return alpha + gamma;\n}\n";
+
+/// Run `git` in `dir` with the commit time `time` (unix seconds).
+fn history_git(dir: &std::path::Path, time: i64, args: &[&str]) {
+    let date = format!("{time} +0000");
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args(args)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    assert!(ok, "git {args:?}");
+}
+
+/// The throwaway workspace in a git repo. `main.cpp` has three versions:
+/// "start" three days ago (the text of `test_workspace`), then "rename
+/// beta" (`beta` becomes `gamma` on two rows), then "add delta" (one new
+/// row). Newest first, they are versions 0, 1, and 2.
+fn history_workspace() -> (PathBuf, PathBuf) {
+    let (dir, file) = test_workspace();
+    let now = jade_log::time::now_epoch();
+    history_git(&dir, now, &["init", "-q"]);
+    history_git(&dir, now, &["add", "main.cpp"]);
+    history_git(&dir, now - 3 * 86_400, &["commit", "-q", "-m", "start"]);
+    std::fs::write(&file, HISTORY_V2).unwrap();
+    history_git(&dir, now - 120, &["commit", "-q", "-a", "-m", "rename beta"]);
+    std::fs::write(&file, HISTORY_V3).unwrap();
+    history_git(&dir, now - 60, &["commit", "-q", "-a", "-m", "add delta"]);
+    (dir, file)
+}
+
+/// Open `file` in a window and open its history with ⌘⇧H.
+fn history_window<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &std::path::Path,
+    file: &std::path::Path,
+) -> (gpui::Entity<JadeApp>, &'a mut gpui::VisualTestContext) {
+    let (deps, app_rx) = test_deps(dir.to_path_buf());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    let file = file.to_path_buf();
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("cmd-shift-h");
+    cx.run_until_parked();
+    (app, cx)
+}
+
+fn buffer_text(app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext) -> String {
+    app.read_with(cx, |app, _| app.editor.active_tab().unwrap().buffer.to_string())
+}
+
+/// ⌘⇧H puts the history in place of the editor. With no work that is not
+/// committed, it opens on what the last version changed. The arrow keys
+/// step through the versions, a click on the rail picks one, and the lens
+/// compares a version with the editor text. A typed key does not get to the
+/// buffer. Escape gives the editor back.
+#[gpui::test]
+async fn history_opens_and_steps_through_the_versions(cx: &mut TestAppContext) {
+    use crate::git_history::LineKind;
+    use crate::panels::history_view::{Compare, Entry, Pick};
+    let (dir, file) = history_workspace();
+    let (app, cx) = history_window(cx, &dir, &file);
+
+    app.update_in(cx, |app, window, _cx| {
+        assert!(app.history_active());
+        let h = &app.history;
+        let subjects: Vec<&str> = h.versions().iter().map(|v| v.subject.as_str()).collect();
+        assert_eq!(subjects, vec!["add delta", "rename beta", "start"]);
+        assert_eq!(h.pick, Pick::Version(0), "a clean file opens on the last version");
+        let view = h.view.as_ref().expect("the diff is ready");
+        assert_eq!((view.added, view.removed, view.live), (1, 0, false));
+        assert_eq!(h.working, (0, 0));
+        // The line counts of the timeline come from git.
+        let counts: Vec<_> = h.versions().iter().map(|v| h.stats[&v.sha]).collect();
+        assert_eq!(counts, vec![(1, 0), (2, 2), (5, 0)]);
+        // The rail: the editor text, then the versions under at least two days.
+        assert_eq!(h.entries[0], Entry::Working);
+        assert!(h.entries.iter().filter(|e| matches!(e, Entry::Day(_))).count() >= 2);
+        assert_eq!(h.entries.iter().filter(|e| matches!(e, Entry::Version(_))).count(), 3);
+        let focused = app.editor_focus.as_ref().is_some_and(|f| f.is_focused(window));
+        assert!(focused, "the view has the keyboard");
+    });
+    for id in ["history-strip", "history-entry-now", "history-entry-0", "history-entry-2", "history-map"] {
+        assert!(cx.debug_bounds(id).is_some(), "{id} is painted");
+    }
+    assert!(cx.debug_bounds("code-cell-0").is_none(), "the editor is not on screen");
+
+    // Left is one version older: "rename beta" changed two rows, and the
+    // changed word of each row has a mark.
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.history.pick, Pick::Version(1));
+        let view = app.history.view.as_ref().unwrap();
+        assert_eq!((view.added, view.removed), (2, 2));
+        let marked: Vec<(LineKind, &str)> = view
+            .lines
+            .iter()
+            .filter(|l| !l.spans.is_empty())
+            .map(|l| (l.kind, &l.text[l.spans[0].clone()]))
+            .collect();
+        assert_eq!(
+            marked,
+            vec![
+                (LineKind::Removed, "beta"),
+                (LineKind::Removed, "beta"),
+                (LineKind::Added, "gamma"),
+                (LineKind::Added, "gamma"),
+            ]
+        );
+    });
+
+    // The first version has nothing before it: no marks, and a note.
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    app.update_in(cx, |app, _w, _cx| {
+        assert_eq!(app.history.pick, Pick::Version(2));
+        let view = app.history.view.as_ref().unwrap();
+        assert!(view.hunks.is_empty() && view.note.is_some());
+        assert_eq!(view.lines.len(), 5);
+    });
+    // The timeline ends there.
+    cx.simulate_keystrokes("left");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(2)));
+
+    // Right and up go to newer versions, and end at the editor text.
+    cx.simulate_keystrokes("right up right right");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.history.pick, Pick::Working);
+        let view = app.history.view.as_ref().unwrap();
+        assert!(view.live && view.hunks.is_empty());
+    });
+
+    // A typed key does not change the text.
+    cx.simulate_keystrokes("x enter backspace");
+    cx.run_until_parked();
+    assert_eq!(buffer_text(&app, cx), HISTORY_V3);
+    assert!(app.read_with(cx, |app, _| app.history_active()));
+
+    // A click on the rail picks a version.
+    let row = cx.debug_bounds("history-entry-1").expect("the row of version 1");
+    cx.simulate_click(row.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(1)));
+
+    // "Since this version" compares it with the editor text: one row came
+    // after it. That diff is live.
+    let lens = cx.debug_bounds("history-lens-since").expect("the lens");
+    cx.simulate_click(lens.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.history.compare, Compare::Current);
+        let view = app.history.view.as_ref().unwrap();
+        assert_eq!((view.added, view.removed, view.live), (1, 0, true));
+    });
+
+    // Escape closes the view, and the editor has the keyboard again.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    app.update_in(cx, |app, window, _cx| {
+        assert!(!app.history_active());
+        assert!(app.editor_focus.as_ref().is_some_and(|f| f.is_focused(window)));
+    });
+    assert!(cx.debug_bounds("history-strip").is_none());
+    assert!(cx.debug_bounds("code-cell-0").is_some(), "the editor is back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Restore this version" puts the old text in the buffer as one edit. The
+/// file on disk stays, and undo takes the restore back.
+#[gpui::test]
+async fn history_restore_puts_the_old_text_in_the_buffer(cx: &mut TestAppContext) {
+    use crate::panels::history_view::Pick;
+    let (dir, file) = history_workspace();
+    let first = std::fs::read_to_string(&file).unwrap().replace("gamma", "beta").replace("    int delta = 3;\n", "");
+    let (app, cx) = history_window(cx, &dir, &file);
+
+    cx.simulate_keystrokes("left left");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(2)));
+    let restore = cx.debug_bounds("history-restore").expect("the Restore button");
+    cx.simulate_click(restore.center(), Modifiers::default());
+    cx.run_until_parked();
+
+    assert_eq!(buffer_text(&app, cx), first);
+    app.read_with(cx, |app, _| {
+        assert!(!app.history_active(), "the restore closes the view");
+        assert!(app.editor.active_tab().unwrap().buffer.is_dirty());
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), HISTORY_V3, "the disk waits for a save");
+
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    assert_eq!(buffer_text(&app, cx), HISTORY_V3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With work that is not committed, the view opens on it. Each change has a
+/// button that puts its old lines back, and undo works while the view is
+/// open. A press on the timeline picks a version, and a drag scrubs.
+#[gpui::test]
+async fn history_puts_one_change_back_and_scrubs(cx: &mut TestAppContext) {
+    use crate::panels::history_view::{strip_layout, Pick};
+    let (dir, file) = history_workspace();
+    // Two changes that are not committed: row 1, and the return row.
+    let work = HISTORY_V3
+        .replace("alpha = 1", "alpha = 10")
+        .replace("alpha + gamma;", "alpha + gamma + delta;");
+    std::fs::write(&file, &work).unwrap();
+    let (app, cx) = history_window(cx, &dir, &file);
+
+    app.read_with(cx, |app, _| {
+        let h = &app.history;
+        assert_eq!(h.pick, Pick::Working, "work that is not committed comes first");
+        let view = h.view.as_ref().unwrap();
+        assert!(view.live);
+        assert_eq!((view.hunks.len(), view.added, view.removed), (2, 2, 2));
+        assert_eq!(h.working, (2, 2));
+    });
+
+    // Put the second change back: the return row is the old row again.
+    let button = cx.debug_bounds("history-put-back-1").expect("the button of change 1");
+    cx.simulate_click(button.center(), Modifiers::default());
+    cx.run_until_parked();
+    let one_left = HISTORY_V3.replace("alpha = 1", "alpha = 10");
+    assert_eq!(buffer_text(&app, cx), one_left);
+    app.read_with(cx, |app, _| {
+        let view = app.history.view.as_ref().unwrap();
+        assert_eq!((view.hunks.len(), view.added, view.removed), (1, 1, 1));
+        assert_eq!(app.history.working, (1, 1));
+    });
+    assert!(cx.debug_bounds("history-put-back-1").is_none());
+
+    // Undo in the view: the change comes back, and the diff follows.
+    cx.simulate_keystrokes("cmd-z");
+    cx.run_until_parked();
+    assert_eq!(buffer_text(&app, cx), work);
+    app.read_with(cx, |app, _| {
+        assert!(app.history_active());
+        assert_eq!(app.history.view.as_ref().unwrap().hunks.len(), 2);
+    });
+
+    // Put the two changes back: the text is the last version again.
+    for _ in 0..2 {
+        let button = cx.debug_bounds("history-put-back-0").expect("the button of change 0");
+        cx.simulate_click(button.center(), Modifiers::default());
+        cx.run_until_parked();
+    }
+    assert_eq!(buffer_text(&app, cx), HISTORY_V3);
+    app.read_with(cx, |app, _| {
+        assert!(app.history.view.as_ref().unwrap().hunks.is_empty());
+        assert_eq!(app.history.working, (0, 0));
+    });
+
+    // The timeline has four slots: three versions, then the editor text.
+    let strip = cx.debug_bounds("history-strip").expect("the timeline");
+    let slot_x = |slot: usize| {
+        let w = f32::from(strip.size.width) - 24.0;
+        let (x0, slot_w) = strip_layout(w, 4);
+        strip.origin.x + px(12.0 + x0 + (slot as f32 + 0.5) * slot_w)
+    };
+    let y = strip.origin.y + px(20.);
+    cx.simulate_click(point(slot_x(0), y), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.history.pick, Pick::Version(2), "slot 0 is the oldest version");
+        assert!(!app.history.scrub, "the release ends the drag");
+    });
+
+    // A drag goes through the versions, also below the timeline.
+    cx.simulate_mouse_down(point(slot_x(0), y), gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(point(slot_x(1), y), gpui::MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(1)));
+    cx.simulate_mouse_move(point(slot_x(2), y + px(200.)), gpui::MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(0)));
+    cx.simulate_mouse_up(point(slot_x(2), y + px(200.)), gpui::MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(!app.history.scrub));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// "Changes only" folds the lines that are far from a change, and a press
+/// on a fold opens it. J and K go to the changes. The replay steps to the
+/// newest version and stops.
+#[gpui::test]
+async fn history_folds_jumps_and_replays(cx: &mut TestAppContext) {
+    use crate::panels::history_view::{Pick, Row};
+    let (dir, _cpp) = history_workspace();
+    // Sixty rows in one commit, then two changes that are not committed.
+    let file = dir.join("long.cpp");
+    let rows: Vec<String> = (0..60).map(|i| format!("    int row_{i} = {i};")).collect();
+    std::fs::write(&file, rows.join("\n") + "\n").unwrap();
+    let now = jade_log::time::now_epoch();
+    history_git(&dir, now, &["add", "long.cpp"]);
+    history_git(&dir, now - 30, &["commit", "-q", "-m", "long"]);
+    let mut changed = rows.clone();
+    changed[10] = "    int row_10 = 100;".to_string();
+    changed[40] = "    int row_40 = 400;".to_string();
+    std::fs::write(&file, changed.join("\n") + "\n").unwrap();
+    let (app, cx) = history_window(cx, &dir, &file);
+
+    app.read_with(cx, |app, _| {
+        let view = app.history.view.as_ref().unwrap();
+        assert_eq!(view.hunks.len(), 2);
+        assert_eq!(view.rows.len(), 62, "the whole file, and one more row for each change");
+        assert_eq!(app.history.hunk_at, Some(0));
+    });
+
+    let fold = cx.debug_bounds("history-fold").expect("the fold switch");
+    cx.simulate_click(fold.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let view = app.history.view.as_ref().unwrap();
+        // Three folds, and three rows of context on each side of a change.
+        assert_eq!(view.rows.iter().filter(|r| matches!(r, Row::Gap { .. })).count(), 3);
+        assert_eq!(view.rows.len(), 3 + 2 * 8);
+        assert_eq!(view.rows[0], Row::Gap { from: 0, count: 7 });
+    });
+    let gap = cx.debug_bounds("history-gap-0").expect("the first fold");
+    cx.simulate_click(gap.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        let view = app.history.view.as_ref().unwrap();
+        assert_eq!(view.rows[0], Row::Line(0));
+        assert_eq!(view.rows.len(), 2 + 7 + 2 * 8);
+    });
+
+    cx.simulate_keystrokes("j");
+    app.read_with(cx, |app, _| assert_eq!(app.history.hunk_at, Some(1)));
+    cx.simulate_keystrokes("j k k");
+    app.read_with(cx, |app, _| assert_eq!(app.history.hunk_at, Some(0)));
+
+    // Space starts the replay. From the editor text, it starts at the
+    // oldest version, and each step is one version newer.
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.history.playing);
+        assert_eq!(app.history.pick, Pick::Version(0), "this file has one version");
+    });
+    cx.executor().advance_clock(std::time::Duration::from_millis(950));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.history.pick, Pick::Working);
+        assert!(app.history.playing);
+    });
+    cx.executor().advance_clock(std::time::Duration::from_millis(950));
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(!app.history.playing, "the replay stops at the end"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file with no repo has no versions. The view says so, and shows the
+/// text with no marks. Another tab closes the view.
+#[gpui::test]
+async fn history_of_a_file_with_no_repo(cx: &mut TestAppContext) {
+    use crate::panels::history_view::{Entry, Pick};
+    let (dir, file) = test_workspace();
+    let other = dir.join("other.cpp");
+    std::fs::write(&other, "int other;\n").unwrap();
+    let (app, cx) = history_window(cx, &dir, &file);
+
+    app.read_with(cx, |app, _| {
+        let h = &app.history;
+        assert!(app.history_active() && h.history.is_none() && !h.loading);
+        assert_eq!(h.entries, vec![Entry::Working]);
+        assert_eq!(h.pick, Pick::Working);
+        let view = h.view.as_ref().unwrap();
+        assert!(view.hunks.is_empty() && !view.live);
+        assert!(view.note.is_some_and(|n| n.contains("not in a git repository")));
+    });
+    assert!(cx.debug_bounds("history-restore").is_none(), "there is no version to restore");
+    assert!(cx.debug_bounds("history-lens-in").is_none());
+
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(other.clone());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert!(!app.history_active() && app.history.file.is_none()));
+    assert!(cx.debug_bounds("history-strip").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The syntax colors of a version belong to one theme. After a change of
+/// theme, the diff has the colors of the new theme.
+#[gpui::test]
+async fn history_follows_a_change_of_theme(cx: &mut TestAppContext) {
+    use crate::panels::history_view::Pick;
+    let (dir, file) = history_workspace();
+    let (app, cx) = history_window(cx, &dir, &file);
+
+    // "int" on row 0 is a keyword: its color is the first span of the row.
+    let keyword = |app: &JadeApp| {
+        let view = app.history.view.as_ref().expect("the diff is ready");
+        (view.pick, view.syntax[0][0].color)
+    };
+    let (pick, dark) = app.read_with(cx, |app, _| keyword(app));
+    assert_eq!(pick, Pick::Version(0));
+
+    app.update_in(cx, |app, _w, cx| {
+        app.action_theme();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let (pick, light) = app.read_with(cx, |app, _| keyword(app));
+    assert_eq!(pick, Pick::Version(0), "the same version stays on screen");
+    assert_ne!(light, dark, "the keyword has the color of the light theme");
+    let expected = crate::highlight::highlight_file(&file, HISTORY_V3, crate::highlight::TokenPalette::jade_light());
+    assert_eq!(light, expected[0][0].color);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The wheel on the timeline scrubs: each 30 px of travel is one version.
+/// Down or left is older, and up or right is newer.
+#[gpui::test]
+async fn history_wheel_scrubs_the_timeline(cx: &mut TestAppContext) {
+    use crate::panels::history_view::Pick;
+    let (dir, file) = history_workspace();
+    let (app, cx) = history_window(cx, &dir, &file);
+    let strip = cx.debug_bounds("history-strip").expect("the timeline");
+    let pick = |app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext| {
+        app.read_with(cx, |app, _| app.history.pick)
+    };
+    assert_eq!(pick(&app, cx), Pick::Version(0));
+
+    cx.simulate_event(wheel(strip.center(), 0., -30.));
+    cx.run_until_parked();
+    assert_eq!(pick(&app, cx), Pick::Version(1), "down is one version older");
+
+    // Travel that is less than one step waits for more travel.
+    cx.simulate_event(wheel(strip.center(), 0., -20.));
+    cx.run_until_parked();
+    assert_eq!(pick(&app, cx), Pick::Version(1));
+    cx.simulate_event(wheel(strip.center(), 0., -15.));
+    cx.run_until_parked();
+    assert_eq!(pick(&app, cx), Pick::Version(2));
+
+    // To the right is newer: three steps go to the editor text.
+    cx.simulate_event(wheel(strip.center(), 95., 0.));
+    cx.run_until_parked();
+    assert_eq!(pick(&app, cx), Pick::Working);
+    let _ = std::fs::remove_dir_all(&dir);
+}

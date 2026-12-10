@@ -55,6 +55,7 @@ mod fonts;
 mod format;
 mod frequency;
 mod ghost;
+mod git_history;
 mod go_format;
 mod go_lsp;
 mod highlight;
