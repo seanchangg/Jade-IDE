@@ -138,6 +138,12 @@ fn max_line_cols(text: &str) -> usize {
 impl OpenTab {
     /// Read + build an editable tab from a file (utf-8 lossy so any file opens).
     pub fn from_file(path: &Path, palette: TokenPalette) -> std::io::Result<OpenTab> {
+        // A PDF tab shows pages (`panels::pdf_view`). Its bytes are not
+        // text, so the buffer stays empty and nothing writes it back.
+        if crate::pdf::is_pdf(path) {
+            std::fs::metadata(path)?;
+            return Ok(Self::from_text(path, "", palette));
+        }
         let raw = std::fs::read(path)?;
         let text = String::from_utf8_lossy(&raw).into_owned();
         // The tab keeps the path as given; `index_of` compares canonical
@@ -500,7 +506,8 @@ impl EditorState {
     pub fn reload_clean_from_disk(&mut self) -> Vec<PathBuf> {
         let mut reloaded = Vec::new();
         for tab in &mut self.tabs {
-            if tab.buffer.is_dirty() {
+            // A PDF tab has no text; `pdf_refresh_from_disk` follows the file.
+            if tab.buffer.is_dirty() || crate::pdf::is_pdf(&tab.path) {
                 continue;
             }
             let Ok(raw) = std::fs::read(&tab.path) else {

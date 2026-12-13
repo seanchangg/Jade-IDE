@@ -8785,3 +8785,290 @@ async fn history_wheel_scrubs_the_timeline(cx: &mut TestAppContext) {
     assert_eq!(pick(&app, cx), Pick::Working);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Paint a PDF tab until it is at rest: the page view learns its size at a
+/// paint, and each page that is ready asks for one more paint.
+fn pdf_settle(app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext) {
+    for _ in 0..4 {
+        app.update_in(cx, |_app, _w, cx| cx.notify());
+        cx.run_until_parked();
+    }
+}
+
+/// A PDF tab shows its pages in place of text. The keys, the buttons, the
+/// track, and the wheel flip the pages, the document follows the file, and
+/// nothing writes the file.
+#[gpui::test]
+async fn pdf_tab_shows_pages_and_flips(cx: &mut TestAppContext) {
+    use crate::panels::pdf_view::{pixel_size, PdfZoom};
+
+    let (dir, _file) = test_workspace();
+    let pdf = dir.join("board.pdf");
+    let bytes = crate::pdf::sample_pdf(&[(200, 100, 0), (300, 400, 0), (200, 100, 0)]);
+    std::fs::write(&pdf, &bytes).unwrap();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    let page_of = |app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext| {
+        app.read_with(cx, |app, _| app.pdf.docs[&pdf].page)
+    };
+
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(pdf.clone());
+        assert!(app.pdf_active(), "a .pdf tab is a page view");
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.buffer.to_string(), "", "the bytes of a PDF are not text");
+        cx.notify();
+    });
+    pdf_settle(&app, cx);
+
+    // The document is open, page 1 is drawn at the size of its box, and
+    // page 2 is drawn ahead.
+    app.update_in(cx, |app, window, _cx| {
+        let st = &app.pdf.docs[&pdf];
+        assert_eq!((st.page_count(), st.page), (3, 0));
+        let lay = st.layout().expect("the page view has a size");
+        let (w, h) = pixel_size(lay.w, lay.h, window.scale_factor());
+        let keys = st.image_keys();
+        assert!(keys.contains(&(0, w, h)), "page 1 at {w} x {h}: {keys:?}");
+        assert!(keys.iter().any(|k| k.0 == 1), "page 2 is ready: {keys:?}");
+        assert_eq!(keys.len(), 2, "{keys:?}");
+        let focused = app.editor_focus.as_ref().is_some_and(|f| f.is_focused(window));
+        assert!(focused, "the page view has the keyboard");
+    });
+    let view = cx.debug_bounds("pdf-view").expect("the page view");
+    let page = cx.debug_bounds("pdf-page").expect("the page");
+    // The page is 200 x 100 points. Its box has a 1px line around it.
+    let (w, h) = (f32::from(page.size.width) - 2.0, f32::from(page.size.height) - 2.0);
+    assert!((w / h - 2.0).abs() < 0.02, "the page keeps its shape: {w} x {h}");
+    assert!(
+        view.contains(&page.origin) && view.contains(&page.bottom_right()),
+        "fit page: the whole page is in the view"
+    );
+    assert!(cx.debug_bounds("code-cell-0").is_none(), "no rows of text");
+
+    // The keys.
+    cx.simulate_keystrokes("right");
+    assert_eq!(page_of(&app, cx), 1);
+    cx.simulate_keystrokes("end right");
+    assert_eq!(page_of(&app, cx), 2, "the last page is the end");
+    cx.simulate_keystrokes("home");
+    assert_eq!(page_of(&app, cx), 0);
+    // A page that fits has nowhere to move, so ↓ and Space flip.
+    cx.simulate_keystrokes("pagedown down");
+    assert_eq!(page_of(&app, cx), 2);
+    cx.simulate_keystrokes("left up");
+    assert_eq!(page_of(&app, cx), 0);
+    cx.simulate_keystrokes("space");
+    assert_eq!(page_of(&app, cx), 1);
+    cx.simulate_keystrokes("shift-space");
+    assert_eq!(page_of(&app, cx), 0);
+
+    // The buttons and the track.
+    pdf_settle(&app, cx);
+    let next = cx.debug_bounds("pdf-next").expect("the next button");
+    cx.simulate_click(next.center(), Modifiers::default());
+    assert_eq!(page_of(&app, cx), 1);
+    let prev = cx.debug_bounds("pdf-prev").expect("the previous button");
+    cx.simulate_click(prev.center(), Modifiers::default());
+    assert_eq!(page_of(&app, cx), 0);
+    let track = cx.debug_bounds("pdf-track").expect("the track");
+    cx.simulate_click(point(track.right() - px(1.), track.center().y), Modifiers::default());
+    assert_eq!(page_of(&app, cx), 2, "the end of the track is the last page");
+    cx.simulate_click(track.center(), Modifiers::default());
+    assert_eq!(page_of(&app, cx), 1);
+    cx.simulate_click(point(track.left() + px(1.), track.center().y), Modifiers::default());
+    assert_eq!(page_of(&app, cx), 0);
+
+    // The wheel: a push down on a page that fits goes to the next page.
+    pdf_settle(&app, cx);
+    cx.simulate_event(wheel(view.center(), 0., -60.));
+    assert_eq!(page_of(&app, cx), 1);
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        touch_phase: gpui::TouchPhase::Started,
+        ..wheel(view.center(), 0., 60.)
+    });
+    assert_eq!(page_of(&app, cx), 0, "a new gesture up goes back");
+
+    // The zoom keys.
+    pdf_settle(&app, cx);
+    cx.simulate_keystrokes("cmd-=");
+    let fit = app.read_with(cx, |app, _| app.pdf.docs[&pdf].zoom);
+    assert!(matches!(fit, PdfZoom::Scale(_)), "{fit:?}");
+    cx.simulate_keystrokes("cmd-0");
+    let fit = app.read_with(cx, |app, _| app.pdf.docs[&pdf].zoom);
+    assert_eq!(fit, PdfZoom::FitPage);
+
+    // Fit width: page 2 (300 x 400 points) is then taller than the view.
+    // The wheel and ↓ move in the page, and the page stays.
+    cx.simulate_keystrokes("right");
+    pdf_settle(&app, cx);
+    let fit_width = cx.debug_bounds("Fit width").expect("the fit width control");
+    cx.simulate_click(fit_width.center(), Modifiers::default());
+    pdf_settle(&app, cx);
+    let state = |app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            let st = &app.pdf.docs[&pdf];
+            (st.zoom, st.page, st.layout().expect("a layout"))
+        })
+    };
+    let (zoom, page, lay) = state(&app, cx);
+    assert_eq!((zoom, page), (PdfZoom::FitWidth, 1));
+    let side = crate::panels::pdf_view::MARGIN;
+    let room = f32::from(view.size.width) - 2.0 * side;
+    assert!((lay.w - room).abs() <= 1.0, "the page is as wide as the view: {lay:?}");
+    assert!(lay.max_scroll.1 > 200.0, "the page is taller than the view: {lay:?}");
+    assert_eq!(lay.scroll, (0.0, 0.0));
+    let started = |dy: f32| gpui::ScrollWheelEvent {
+        touch_phase: gpui::TouchPhase::Started,
+        ..wheel(view.center(), 0., dy)
+    };
+    cx.simulate_event(started(-60.));
+    let (_, page, lay) = state(&app, cx);
+    assert_eq!((page, lay.scroll.1), (1, 60.0), "the wheel moves in the page");
+    cx.simulate_keystrokes("down");
+    let (_, page, lay) = state(&app, cx);
+    assert_eq!((page, lay.scroll.1), (1, 108.0), "↓ moves in the page");
+    // At the top of the page, a push up goes to the end of the page before.
+    cx.simulate_keystrokes("pagedown left");
+    cx.simulate_event(started(60.));
+    let (_, page, lay) = state(&app, cx);
+    assert_eq!(page, 0, "a push up at the top flips back");
+    assert_eq!(lay.scroll.1, lay.max_scroll.1, "to the end of that page");
+    cx.simulate_keystrokes("cmd-0 home");
+    assert_eq!(page_of(&app, cx), 0);
+
+    // Text keys and a save have no effect on the tab or on the file.
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("cmd-s cmd-v cmd-z backspace enter cmd-f");
+    app.update_in(cx, |app, _w, cx| {
+        app.editor_save(cx);
+        let tab = app.editor.active_tab().unwrap();
+        assert_eq!(tab.buffer.to_string(), "");
+        assert!(!tab.buffer.is_dirty());
+        assert!(app.find.is_none(), "no find bar on a page view");
+        app.toggle_history();
+        assert!(!app.history_active(), "no text history of a PDF");
+    });
+    assert_eq!(std::fs::read(&pdf).unwrap(), bytes, "nothing writes the PDF");
+
+    // A build writes the file again: the tab shows the new document at the
+    // same page.
+    std::fs::write(&pdf, crate::pdf::sample_pdf(&[(200, 100, 0); 5])).unwrap();
+    app.update_in(cx, |app, _w, cx| {
+        app.pdf_go_to(&pdf, 2);
+        app.pdf_refresh_from_disk();
+        cx.notify();
+    });
+    pdf_settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        let st = &app.pdf.docs[&pdf];
+        assert_eq!((st.page_count(), st.page), (5, 2));
+        let pages: Vec<usize> = st.image_keys().iter().map(|k| k.0).collect();
+        assert_eq!(pages, vec![2, 3, 1], "the page, then the two next to it");
+    });
+
+    // A closed tab gives its document and its images back, and keeps its
+    // page for the next open.
+    app.update_in(cx, |app, _w, cx| {
+        let i = app.editor.active.unwrap();
+        app.close_tab(i);
+        cx.notify();
+    });
+    pdf_settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        let st = &app.pdf.docs[&pdf];
+        assert_eq!((st.page_count(), st.image_keys().len(), st.page), (0, 0, 2));
+    });
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(pdf.clone());
+        cx.notify();
+    });
+    pdf_settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        let st = &app.pdf.docs[&pdf];
+        assert_eq!((st.page_count(), st.page), (5, 2));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A PDF tab in a pane that does not have the keyboard still shows its
+/// page, and a click on it gives that pane the keyboard.
+#[gpui::test]
+async fn pdf_shows_in_a_background_pane(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let pdf = dir.join("board.pdf");
+    std::fs::write(&pdf, crate::pdf::sample_pdf(&[(200, 100, 0), (200, 100, 0)])).unwrap();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(pdf.clone());
+        app.split_pane();
+        app.open_file(file.clone());
+        assert_eq!(app.focused_pane(), 1);
+        assert!(!app.pdf_active() && app.pane_shows_pdf(0));
+        cx.notify();
+    });
+    pdf_settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        let st = &app.pdf.docs[&pdf];
+        assert_eq!(st.page_count(), 2);
+        assert!(st.image_keys().iter().any(|k| k.0 == 0), "page 1 is drawn");
+    });
+    let page = cx.debug_bounds("pdf-page").expect("the page in the other pane");
+    assert!(cx.debug_bounds("code-cell-0").is_some(), "the code pane has its rows");
+
+    // Keys go to the code pane, not to the pages.
+    cx.simulate_keystrokes("right");
+    assert_eq!(app.read_with(cx, |app, _| app.pdf.docs[&pdf].page), 0);
+
+    cx.simulate_click(page.center(), Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.focused_pane(), 0);
+        assert!(app.pdf_active());
+    });
+    pdf_settle(&app, cx);
+    cx.simulate_keystrokes("right");
+    assert_eq!(app.read_with(cx, |app, _| app.pdf.docs[&pdf].page), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `.pdf` file that is not a PDF shows a message, not rows of bytes. A
+/// good file that takes its place then shows its pages.
+#[gpui::test]
+async fn a_bad_pdf_shows_a_message(cx: &mut TestAppContext) {
+    let (dir, _file) = test_workspace();
+    let pdf = dir.join("notes.pdf");
+    std::fs::write(&pdf, "these bytes are not a PDF\n").unwrap();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(pdf.clone());
+        cx.notify();
+    });
+    pdf_settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        let st = &app.pdf.docs[&pdf];
+        assert_eq!(st.error(), Some("This file is not a PDF document."));
+        assert_eq!(app.editor.active_tab().unwrap().buffer.to_string(), "");
+    });
+    assert!(cx.debug_bounds("pdf-view").is_some());
+    assert!(cx.debug_bounds("pdf-page").is_none(), "no page");
+    assert!(cx.debug_bounds("code-cell-0").is_none(), "no rows of text");
+
+    std::fs::write(&pdf, crate::pdf::sample_pdf(&[(200, 100, 0)])).unwrap();
+    app.update_in(cx, |app, _w, cx| {
+        app.pdf_refresh_from_disk();
+        cx.notify();
+    });
+    pdf_settle(&app, cx);
+    app.read_with(cx, |app, _| {
+        let st = &app.pdf.docs[&pdf];
+        assert_eq!((st.error(), st.page_count()), (None, 1));
+    });
+    assert!(cx.debug_bounds("pdf-page").is_some());
+    // A document of one page has no track.
+    assert!(cx.debug_bounds("pdf-track").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

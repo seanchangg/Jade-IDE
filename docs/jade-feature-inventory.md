@@ -384,6 +384,41 @@ a second visit to a version costs one diff. The view closes when another
 tab becomes active. A file with no repo, or a file that git does not track,
 shows its text with a note.
 
+### 4.17 PDF view `[IDENTITY — Rust-era feature, no Electron ancestor]`
+A `.pdf` tab shows its pages in place of the editor body, one page at a
+time (`panels/pdf_view.rs`; `pdf.rs` draws the pages with CoreGraphics, the
+PDF engine of macOS, through its C API). The tab has an empty text buffer:
+no key gets to it, ⌘S does not write it, and ⌘F and ⌘⇧H have no effect. A
+PDF tab in a pane without the keyboard shows its page too.
+
+- **Flipper.** The bar above the page has previous, next, "3 / 12", and a
+  track as long as the document with a mark at the current page. A press or
+  a drag on the track goes to the page under the pointer.
+- **Keys.** ← → and Page Up / Page Down flip. ↑ ↓ and Space (⇧Space back)
+  move in a page that does not fit, and flip at its edge. Home and End (or
+  ⌘↑ and ⌘↓) go to the first and the last page.
+- **Wheel.** The wheel moves in the page. At an edge of the page, the next
+  push flips, down or sideways. One trackpad gesture flips one page, and a
+  gesture that moved in the page does not flip, so momentum does not run
+  through the pages. Each notch of a mouse wheel flips.
+- **Zoom.** "Fit page" (the default, ⌘0), "Fit width", and ⌘+ / ⌘- or the
+  two buttons through a ladder from 10% to 800%. A pinch and ⌘-wheel zoom
+  too. The point in the middle of the view stays in the middle.
+
+Speed: the file opens and each page draws on the background executor, one
+job at a time for each document. The bitmap has the device pixels of the
+page box (16 million pixels at most). The page after and the page before
+the current page are drawn ahead, so a flip shows a ready page. A tab that
+is not on screen keeps its document and no bitmap. A closed tab keeps only
+its page number and its zoom, until Jade quits. The document holds the
+bytes of the file, so a build that writes the file again cannot change a
+page during a draw; the fs-watch then opens the new file at the same page.
+A file that does not open as a PDF (damaged, or with a password) shows a
+message in place of the page.
+
+Not there: text selection and search in a page, links, the outline, and
+the page number across a restart.
+
 ---
 
 ## 5. Panels

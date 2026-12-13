@@ -699,6 +699,11 @@ impl JadeApp {
         let Some(tab) = self.editor.active_tab() else {
             return;
         };
+        // The history is a history of text. A PDF tab has none to compare.
+        if crate::pdf::is_pdf(&tab.path) {
+            self.status_line("[jade] The version history shows text files only.");
+            return;
+        }
         let file = tab.path.clone();
         let buffer = tab.buffer.to_string();
         let palette = self.editor_palette();

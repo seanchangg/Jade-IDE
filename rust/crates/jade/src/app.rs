@@ -684,6 +684,8 @@ pub struct JadeApp {
     pub counters: crate::counters::CountersState,
     /// The CSV chart view: toggle, per-file column choices, parse caches.
     pub csv: crate::panels::csv_view::CsvState,
+    /// The page view of PDF tabs: per-file page and zoom, drawn pages.
+    pub pdf: crate::panels::pdf_view::PdfState,
     /// The version history of the active file (⌘⇧H): versions, pick, diff.
     pub history: crate::panels::history_view::HistoryState,
     /// Focus of the picker's search box; created on first use.
@@ -1459,6 +1461,7 @@ impl JadeApp {
                 visible: true,
                 ..Default::default()
             },
+            pdf: Default::default(),
             // A test (`prefs_path` set) runs the git jobs in place.
             history: crate::panels::history_view::HistoryState::new(deps.prefs_path.is_some()),
             diag_anchor: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1827,6 +1830,8 @@ impl JadeApp {
                 // Clean tabs follow the disk, so a CSV a benchmark just
                 // rewrote shows its new rows without a reopen.
                 let reloaded = self.editor.reload_clean_from_disk();
+                // A PDF that a build wrote again shows its new pages.
+                self.pdf_refresh_from_disk();
                 // A picture file an embed shows can be the file that changed.
                 let parked = self.panes.iter_mut().filter_map(|p| p.editor.as_mut());
                 for editor in std::iter::once(&mut self.editor).chain(parked) {
@@ -4106,8 +4111,8 @@ impl JadeApp {
     /// the query from the current selection (a common editor nicety), scans the
     /// buffer for matches, and selects the one nearest the caret.
     pub fn open_find(&mut self, replace: bool) {
-        // Nothing to search without an open tab.
-        if self.editor.active_tab().is_none() {
+        // Nothing to search without an open tab, or in the pages of a PDF.
+        if self.editor.active_tab().is_none() || self.pdf_active() {
             return;
         }
         // Seed the query from a non-empty single-line selection.
@@ -5110,6 +5115,10 @@ impl JadeApp {
         if self.history_active() {
             return self.history_key(ks, cx);
         }
+        // A PDF tab has pages and no text: the keys flip and zoom.
+        if self.pdf_active() {
+            return self.pdf_key(ks, cx);
+        }
 
         // A key for the editor ends a selection in the answer card, so that
         // ⌘C copies from the editor again. ⌘C itself is the one exception.
@@ -5488,7 +5497,12 @@ impl JadeApp {
         &mut self,
         f: impl FnOnce(&mut jade_buffer::Buffer) -> jade_buffer::EditRecord,
     ) -> jade_buffer::EditRecord {
-        match self.editor.active_tab_mut() {
+        // The buffer of a PDF tab stays empty (`OpenTab::from_file`).
+        match self
+            .editor
+            .active_tab_mut()
+            .filter(|tab| !crate::pdf::is_pdf(&tab.path))
+        {
             Some(tab) => f(&mut tab.buffer),
             None => jade_buffer::EditRecord {
                 changes: Vec::new(),
@@ -6058,6 +6072,10 @@ impl JadeApp {
         else {
             return;
         };
+        // The buffer of a PDF tab is not the file: a save would empty it.
+        if crate::pdf::is_pdf(&path) {
+            return;
+        }
         if let Some(formatted) = self.format_before_save(&path, &text, cx) {
             text = formatted;
         }
@@ -7772,6 +7790,10 @@ impl JadeApp {
     /// the panel also leaves preview-edit mode. In split mode the chord flips
     /// the focused pane between formatted and raw instead.
     pub fn toggle_md_preview(&mut self, cx: &mut Context<Self>) {
+        // A PDF tab has one view, its pages.
+        if self.pdf_active() {
+            return;
+        }
         // A CSV tab has its own rendered view: the chart.
         if self
             .editor
@@ -8764,7 +8786,10 @@ impl JadeApp {
         let mut saved = Vec::new();
         let mut failed = Vec::new();
         for tab in self.all_tabs_mut() {
-            if !tab.buffer.is_dirty() || !tab.path.starts_with(root) {
+            if !tab.buffer.is_dirty()
+                || !tab.path.starts_with(root)
+                || crate::pdf::is_pdf(&tab.path)
+            {
                 continue;
             }
             let text = tab.buffer.to_string();
@@ -8814,6 +8839,11 @@ impl JadeApp {
     fn follow_agent_write(&mut self, path: &Path, own_card: bool) {
         use crate::explain::{offset_after_edit, range_after_edit};
 
+        // A PDF tab has no text to bring up to date; the page view follows
+        // the file by itself (`pdf_refresh_from_disk`).
+        if crate::pdf::is_pdf(path) {
+            return;
+        }
         let Ok(raw) = std::fs::read(path) else {
             return;
         };
@@ -9897,6 +9927,11 @@ impl EntityInputHandler for JadeApp {
             cx.notify();
             return;
         }
+        // A PDF tab takes no text (its page view mounts no input handler;
+        // this keeps a late call from the buffer too).
+        if self.pdf_active() {
+            return;
+        }
         // A bracket or a quote typed at the caret (no IME composition, no
         // explicit range) goes through the pair rules: auto-close, type-over,
         // and auto-surround.
@@ -9961,6 +9996,9 @@ impl EntityInputHandler for JadeApp {
         if self.input_field().is_some() {
             self.note_replace(range_utf16, new_text, true);
             cx.notify();
+            return;
+        }
+        if self.pdf_active() {
             return;
         }
         let record = self.editor.active_tab_mut().map(|tab| {
@@ -10055,6 +10093,8 @@ impl Render for JadeApp {
         self.csv_prepare();
         // Version history: close it for another tab, refresh a stale diff.
         self.history_prepare();
+        // PDF tabs: free the pages of hidden tabs, start the next page draw.
+        self.pdf_prepare(window, cx);
         // §4.15 risk 1: a playing clip repaints this whole tree per frame.
         // `JADE_RENDER_TRACE=1` prints the element-build time so a stutter can
         // be measured against the 16ms budget instead of argued about.
@@ -12322,10 +12362,13 @@ fn center_content(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> im
     // The version history takes the whole body, so the ASM overlay waits.
     let asm_on = app.asm_visible && app.mode == AppMode::Software && !app.history_active();
     if !app.split_mode() {
-        // The version history is in place of the text (⌘⇧H swaps). A CSV
-        // tab shows its chart in place of the text (⌘⇧D swaps).
+        // The version history is in place of the text (⌘⇧H swaps). A PDF
+        // tab shows its pages. A CSV tab shows its chart in place of the
+        // text (⌘⇧D swaps).
         let body = if app.history_active() {
             crate::panels::history_view::pane_body(app, cx, theme)
+        } else if app.pdf_active() {
+            crate::panels::pdf_view::pane_body(app, 0, cx, theme)
         } else if app.csv_chart_active() {
             crate::panels::csv_view::pane_body(app, cx, theme)
         } else {
@@ -12437,7 +12480,8 @@ fn pane_divider(
 
 /// The body of pane `idx`: the live editor (or its formatted Markdown view)
 /// for the focused pane; a read-only code list (or formatted blocks) for a
-/// background pane. A click in a background pane gives it the keyboard.
+/// background pane. A PDF tab shows its pages in each of the two. A click
+/// in a background pane gives it the keyboard.
 fn pane_body(
     app: &JadeApp,
     idx: usize,
@@ -12448,6 +12492,8 @@ fn pane_body(
     if idx == app.focused_pane() {
         if app.history_active() {
             crate::panels::history_view::pane_body(app, cx, theme)
+        } else if app.pdf_active() {
+            crate::panels::pdf_view::pane_body(app, idx, cx, theme)
         } else if app.csv_chart_active() {
             crate::panels::csv_view::pane_body(app, cx, theme)
         } else if formatted {
@@ -12455,6 +12501,8 @@ fn pane_body(
         } else {
             code_view::render(app, cx)
         }
+    } else if app.pane_shows_pdf(idx) {
+        crate::panels::pdf_view::pane_body(app, idx, cx, theme)
     } else if formatted {
         crate::panels::md_view::background_body(app, idx, cx, theme)
     } else {

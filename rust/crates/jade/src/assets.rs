@@ -69,6 +69,7 @@ icons![
     "settings",
     "x",
     "chevron-right",
+    "chevron-left",
     "chevron-down",
     "terminal",
     "eye",

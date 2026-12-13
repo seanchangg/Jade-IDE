@@ -70,6 +70,7 @@ mod note_popup;
 mod output;
 mod panels;
 mod panes;
+mod pdf;
 mod prefs;
 mod python_lsp;
 mod quick_open;

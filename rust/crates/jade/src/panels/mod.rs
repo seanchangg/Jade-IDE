@@ -15,6 +15,7 @@ pub mod file_tree;
 pub mod history_view;
 pub mod md_view;
 pub mod metric_popout;
+pub mod pdf_view;
 pub mod pre_run;
 pub mod log_popup;
 pub mod quick_open;
