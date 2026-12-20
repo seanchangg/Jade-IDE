@@ -269,6 +269,19 @@ pub struct TermManager {
     rx: Mutex<Option<mpsc::UnboundedReceiver<TermEvent>>>,
 }
 
+/// Lets one PTY spawn run at a time in the process.
+///
+/// `tty::new` forks. The standard library makes the pipe that reports an exec
+/// error with `pipe()`, and it sets close-on-exec in a second call (macOS has
+/// no `pipe2`). A child that another thread forks between the two calls
+/// inherits the pipe with no close-on-exec. If that child is a shell, it
+/// keeps the pipe open for its whole life, and the first spawn then waits on
+/// the pipe and never returns. Two terminals that start at the same moment
+/// can hit this, and a test run with many windows hit it: one shell held the
+/// two ends of the pipe of another spawn. With this lock, no shell can start
+/// in that gap of another PTY spawn.
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
 impl TermManager {
     /// Create an empty manager. Take the event stream once via
     /// [`TermManager::take_events`].
@@ -380,8 +393,10 @@ impl TermManager {
         };
 
         // Allocate the PTY + fork/exec the shell. Failure => degrade.
-        let pty = tty::new(&options, window_size, id as u64)
-            .map_err(TermError::PtyUnavailable)?;
+        let pty = {
+            let _one_spawn = SPAWN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            tty::new(&options, window_size, id as u64).map_err(TermError::PtyUnavailable)?
+        };
 
         let child_pid = pty.child().id() as libc::pid_t;
         let master_fd = pty.file().as_raw_fd();
