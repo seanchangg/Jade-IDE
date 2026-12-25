@@ -1014,7 +1014,7 @@ pub fn stop_dictation() {
 ///
 /// A GUI app does not get the `PATH` of the shell, so the usual install
 /// directories are searched too. `JADE_CLAUDE` names the program directly.
-fn claude_binary() -> Option<&'static PathBuf> {
+pub(super) fn claude_binary() -> Option<&'static PathBuf> {
     static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
     FOUND.get_or_init(find_claude).as_ref()
 }

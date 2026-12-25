@@ -29,7 +29,7 @@ use std::time::Duration;
 use jade_ai::{ChatDelta, ChatError, ChatModel, ChatProviderId, ChatRequest, Effort, StopReason};
 use serde_json::Value;
 
-use crate::explain::{build_user_message, push_question, Selected, Turn};
+use crate::explain::{build_user_message, push_question, ExplainCard, Selected, Turn};
 
 /// The tools that only read. The run can use each one with no limit.
 pub const LOOKUP_TOOLS: &str = "Read,Grep,Glob,WebSearch,WebFetch";
@@ -199,6 +199,68 @@ pub fn args(model: &str, system: &str, root: &Path) -> Vec<String> {
     .iter()
     .map(|s| s.to_string())
     .collect()
+}
+
+/// The conversation of a card as one text: where the selection is, its code,
+/// then each question with its answer. The reader sees it in the terminal,
+/// and Claude Code gets it as context, so it must read well for both.
+///
+/// The code comes from a file, and the terminal prints this text. So a
+/// control character that could be a terminal command does not go in.
+pub fn session_text(card: &ExplainCard, root: &Path) -> String {
+    let path = card.path.strip_prefix(root).unwrap_or(&card.path);
+    let mut out = format!(
+        "This conversation started in Jade, about lines {} to {} of {}.\n\n--- selection ---\n{}\n",
+        card.start_row + 1,
+        card.end_row + 1,
+        path.display(),
+        card.code.trim_end(),
+    );
+    for turn in &card.history {
+        out.push_str(&format!(
+            "\n--- question ---\n{}\n\n--- answer ---\n{}\n",
+            turn.question.trim(),
+            turn.answer.trim()
+        ));
+    }
+    // A plain explanation has no question.
+    match &card.question {
+        Some(q) => out.push_str(&format!("\n--- question ---\n{}\n\n--- answer ---\n", q.trim())),
+        None => out.push_str("\n--- explanation ---\n"),
+    }
+    out.push_str(card.prose.trim());
+    out.push_str("\n\n");
+    out.retain(|c| !c.is_control() || c == '\n' || c == '\t');
+    out
+}
+
+/// The shell command that prints the conversation in `file`, then starts an
+/// interactive session of Claude Code (`bin`) that has it as context.
+///
+/// The runs of the card keep no session file ([`args`]), so there is no
+/// session to resume. The context goes in the system prompt: no request goes
+/// out before the user types one.
+pub fn session_command(bin: &Path, model: &str, file: &Path) -> String {
+    let quote = |p: &Path| crate::counters::shell_quote(&p.to_string_lossy());
+    let file = quote(file);
+    format!(
+        "cat {file}; {} --model {model} --append-system-prompt-file {file}",
+        quote(bin)
+    )
+}
+
+/// Write `text` to a new file that only the user can read. A file or a link
+/// that is already at `path` goes away first.
+pub fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(text.as_bytes())
 }
 
 /// One thing the agent did that the card shows.

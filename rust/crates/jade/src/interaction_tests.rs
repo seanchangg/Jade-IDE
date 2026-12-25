@@ -3839,6 +3839,61 @@ fn ask_about_alpha(
     generation
 }
 
+/// The terminal button of the card opens the conversation in a new terminal
+/// tab. A stand-in for Claude Code prints its arguments there.
+#[gpui::test]
+async fn the_answer_card_opens_its_session_in_a_new_terminal_tab(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    app.update_in(cx, |app, _w, cx| {
+        app.open_file(file.clone());
+        stub_chat_credential(app);
+        cx.notify();
+    });
+    cx.run_until_parked();
+
+    // The strip shows one shell at the start.
+    let before = app.read_with(cx, |app, _| app.terms.len());
+
+    // No answer yet: there is no button, and nothing to open.
+    ask_about_alpha(&app, cx, None);
+    assert!(cx.debug_bounds("explain-session").is_none());
+    app.update_in(cx, |app, _w, _cx| {
+        app.open_explain_session_with(std::path::Path::new("/bin/echo"), "opus");
+        assert_eq!(app.terms.len(), before);
+    });
+
+    ask_about_alpha(&app, cx, Some("It is one.\u{1b}[2J"));
+    assert!(cx.debug_bounds("explain-session").is_some());
+    app.update_in(cx, |app, _w, _cx| {
+        app.open_explain_session_with(std::path::Path::new("/bin/echo"), "opus");
+        assert_eq!(app.terms.len(), before + 1);
+        assert_eq!(app.bottom_view, crate::app::BottomView::Terminal);
+        assert!(app.output_visible);
+        assert!(app.explain.is_some(), "the card stays open");
+
+        let plan = app.term_last_run.as_ref().unwrap();
+        let command = String::from_utf8(plan.stages[0].clone()).unwrap();
+        let path = command
+            .strip_prefix("cat ")
+            .and_then(|c| c.split_once("; "))
+            .unwrap()
+            .0
+            .to_string();
+        assert_eq!(
+            command,
+            format!("cat {path}; /bin/echo --model opus --append-system-prompt-file {path}")
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("--- selection ---\nint alpha = 1;\n"), "{text}");
+        assert!(text.contains("--- question ---\nwhat is alpha?\n"), "{text}");
+        assert!(text.contains("--- answer ---\nIt is one."), "{text}");
+        assert!(!text.contains('\u{1b}'), "no terminal command goes in");
+        let _ = std::fs::remove_file(path);
+    });
+}
+
 /// A write of the Ask agent goes into the open tab immediately, as one undo
 /// step. The tab has no changes to save, the caret stays on its code, and
 /// the card stays on the code that the agent changed.

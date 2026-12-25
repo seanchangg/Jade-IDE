@@ -22,8 +22,7 @@
 //! between two lines and at the side of a short line too.
 //!
 //! The state is behind an `Rc`, and the pointer handlers ([`TextSelect::area`])
-//! hold only that. They bind to no view type, so the pop-out window of a card
-//! can select the same text as the card in the editor.
+//! hold only that. They bind to no view type, so each view can use them.
 
 use std::cell::RefCell;
 use std::ops::Range;

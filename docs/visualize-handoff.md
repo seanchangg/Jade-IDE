@@ -34,7 +34,7 @@ schema-validated JSON response.
 | Prompt context | `crates/jade/src/explain.rs` | `Selected`, `build_user_message`, symbol lookup, file skeleton — all reusable verbatim |
 | Card shell + placement | `crates/jade/src/panels/explain_card.rs` | `clamp_card`, anchoring, the measured-height slide |
 | Design system | `crates/jade/src/beautiful/` | Beautiful UI port: tokens, card bands, chips, status pills, loader, markdown |
-| Pop-out window | `panels/explain_popout.rs` | Copy the pattern, including the `cx.defer` |
+| Pop-out window | `panels/metric_popout.rs` | Copy the pattern, including the `cx.defer` |
 
 **Reuse the context builder.** `explain.rs` already assembles: the selection,
 the declarations of every identifier in it (via clangd hover), the file's

@@ -263,8 +263,16 @@ identifiers (≤12, `SYMBOL_BUDGET`-bounded), a declaration-only file outline,
 ±30 surrounding lines (`explain.rs`). Providers: Anthropic (streaming Messages
 API, `Lane::Explain`) with fallback to the managed llama-server instruct
 preset. Card: `beautiful` design system, measured-height slide placement
-(`clamp_card`), stale marking on edits, pop-out window, Esc closes. The bind
+(`clamp_card`), stale marking on edits, Esc closes. The bind
 lives in BOTH `editor_key` and the root `on_key_down`.
+
+The terminal button in the header of the card opens the conversation in a new
+terminal tab (`open_explain_session`). The button shows when the answer is
+complete. The tab prints the selection, the questions, and the answers, then
+starts an interactive `claude` in the project root with that text as context
+(`ask_agent::session_text`, `ask_agent::session_command`). No request goes out
+before the user types one. With the local model selected, or without Claude
+Code, a toast says why no session opens.
 
 Ask (⌘K) is a question about the selection that an agent answers, or a
 change that the agent makes. Select
@@ -294,7 +302,7 @@ during the run keeps its text, and a toast says so.
 
 The text of the card can be selected with the mouse and copied with ⌘C
 (`beautiful/select.rs`): a drag, two clicks for a word, three for a line,
-and Shift with a click to extend. This works in the pop-out window too. The
+and Shift with a click to extend. The
 card does not take the keyboard. ⌘C in the editor, the terminal, and the
 follow-up field copies the selection of the card when there is one
 (`explain_copy`), and a press in the editor or the terminal, or a key in the

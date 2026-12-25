@@ -75,7 +75,7 @@ pub fn run_plan(text: &str, via_claude: bool, target: RunTarget) -> RunPlan {
 /// Send a plan to terminal `id` from a helper thread, so the UI thread never
 /// sleeps. The first stage also waits `pause` (a new shell needs it; a live
 /// one does not mind).
-fn send_plan(term: Arc<TermManager>, id: TermId, plan: RunPlan) {
+pub(crate) fn send_plan(term: Arc<TermManager>, id: TermId, plan: RunPlan) {
     std::thread::spawn(move || {
         for stage in plan.stages {
             std::thread::sleep(plan.pause);

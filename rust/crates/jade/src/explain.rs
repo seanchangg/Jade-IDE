@@ -877,8 +877,7 @@ pub enum ExplainPhase {
     Failed(ChatError),
 }
 
-/// The Explain card's whole state. Owned by `JadeApp`; the popout window reads
-/// the same value, so nothing here may be window-specific.
+/// The Explain card's whole state. Owned by `JadeApp`.
 #[derive(Debug, Clone)]
 pub struct ExplainCard {
     /// Bumped per request; deltas from an older generation are dropped.
@@ -894,7 +893,9 @@ pub struct ExplainCard {
     pub prose: String,
     pub phase: ExplainPhase,
     pub stale: bool,
-    pub popped_out: bool,
+    /// The selected code that the request held. A session in the terminal
+    /// gets it.
+    pub code: String,
     /// `now_ms()` when the card was opened. Drives the loader sweep, the
     /// shimmer, and the per-word resolve — all of which need a clock, and none
     /// of which should own one, since the card already repaints per delta.
@@ -931,7 +932,7 @@ impl ExplainCard {
             prose: String::new(),
             phase: ExplainPhase::Requesting,
             stale: false,
-            popped_out: false,
+            code: sel.text.to_string(),
             started_ms: 0,
             first_text_ms: None,
             question: None,
@@ -957,11 +958,16 @@ impl ExplainCard {
         self
     }
 
+    /// Whether the card holds a complete answer or explanation.
+    pub fn has_answer(&self) -> bool {
+        self.phase == ExplainPhase::Done && !self.prose.trim().is_empty()
+    }
+
     /// The conversation with the current turn in it: what a follow-up
     /// request holds. `None` when there is no answer to follow up on.
     pub fn conversation(&self) -> Option<Vec<Turn>> {
         let question = self.question.clone()?;
-        if self.phase != ExplainPhase::Done || self.prose.trim().is_empty() {
+        if !self.has_answer() {
             return None;
         }
         let mut turns = self.history.clone();

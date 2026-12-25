@@ -81,6 +81,7 @@ use crate::output::push_output;
 use crate::panels::metric_popout::{MetricPopout, MetricSection};
 use crate::panels::runtime_panel::{self, RunRecord};
 use crate::panels::terminal_panel::TermSession;
+use crate::panels::term_run::{run_plan, send_plan, RunTarget};
 use crate::panels::{
     asm_view, code_view, debug_panel, file_tree, structure_panel, telemetry_sidebar,
     terminal_panel, training_view,
@@ -920,8 +921,6 @@ pub struct JadeApp {
     /// close, so deltas already queued by an aborted task are dropped rather
     /// than landing in the next card.
     explain_gen: u64,
-    /// The Explain pop-out window, while one is open.
-    pub explain_popout: Option<gpui::WindowHandle<crate::panels::explain_popout::ExplainPopout>>,
     /// The Explain card's painted height in px (f32 bits), captured each frame
     /// by an underlay in the card itself. The card slides up as it fills, and
     /// layout is only known at paint time, so the position uses the previous
@@ -935,7 +934,7 @@ pub struct JadeApp {
     /// the earlier turns, so the body follows its end.
     pub explain_scroll: gpui::ScrollHandle,
     /// The text that the reader selected in the card body with the mouse.
-    /// ⌘C copies it. The card and its pop-out window use the same selection.
+    /// ⌘C copies it.
     pub explain_select: crate::beautiful::TextSelect,
     /// Set when a write of the Ask agent changed a buffer. The work that
     /// follows an edit and needs a `Context` runs from
@@ -1520,7 +1519,6 @@ impl JadeApp {
             chat: deps.chat,
             explain: None,
             explain_gen: 0,
-            explain_popout: None,
             explain_card_h: Arc::new(AtomicU32::new(0)),
             explain_resume_pending: false,
             explain_scroll: gpui::ScrollHandle::new(),
@@ -2096,11 +2094,16 @@ impl JadeApp {
     /// Degrades gracefully if the PTY can't be allocated (§5.2).
     pub(crate) fn spawn_terminal(&mut self) {
         let cwd = self.terminal_cwd();
-        match self.term.create(&cwd) {
+        self.spawn_terminal_in(&cwd);
+    }
+
+    /// [`Self::spawn_terminal`] in the directory `cwd`.
+    fn spawn_terminal_in(&mut self, cwd: &Path) {
+        match self.term.create(cwd) {
             Ok(id) => {
                 let used: Vec<usize> = self.terms.iter().map(|s| s.color).collect();
                 let color = terminal_panel::next_color(&used, self.theme.series.len());
-                let mut session = TermSession::new(id, term_title(&cwd), color);
+                let mut session = TermSession::new(id, term_title(cwd), color);
                 session.snapshot = self.term.snapshot(id);
                 self.terms.push(session);
                 self.term_index = self.terms.len() - 1;
@@ -8972,7 +8975,7 @@ impl JadeApp {
     /// and a key in the editor, remove the selection of the card.
     pub fn explain_copy(&mut self, cx: &mut Context<Self>) -> bool {
         // A card behind a different tab shows no selection to copy.
-        if !self.explain_visible() && self.explain_popout.is_none() {
+        if !self.explain_visible() {
             return false;
         }
         let Some(text) = self.explain_select.selected() else {
@@ -8993,9 +8996,6 @@ impl JadeApp {
         self.explain_gen += 1;
         self.chat.cancel(Lane::Explain);
         self.abort_ask_agent();
-        if let Some(h) = self.explain_popout.take() {
-            let _ = h.update(cx, |_, window, _| window.remove_window());
-        }
         self.explain = None;
     }
 
@@ -9035,59 +9035,66 @@ impl JadeApp {
             .unwrap_or(false)
     }
 
-    /// Open (or re-focus) the Explain card's own window.
+    /// Open the conversation of the card in a new terminal tab: Claude Code
+    /// starts there, and it knows the selection, the questions, and the
+    /// answers. The card stays open.
     ///
-    /// Deferred for the same reason as [`Self::open_metric_popout`]:
-    /// `open_window` draws the new window synchronously, and its root view
-    /// reads THIS entity — which is still leased to the click listener we were
-    /// called from. `App::defer` runs after the lease returns.
-    pub fn open_explain_popout(&mut self, cx: &mut Context<Self>) {
-        if let Some(handle) = self.explain_popout {
-            if handle
-                .update(cx, |_, window, _| window.activate_window())
-                .is_ok()
-            {
-                return;
-            }
-        }
-        let Some(generation) = self.explain.as_ref().map(|c| c.generation) else {
+    /// The local model means that no code goes to the network, so that
+    /// selection refuses here, as in [`Self::ask_agent_model`].
+    pub fn open_explain_session(&mut self) {
+        let Some(model) = crate::ask_agent::model_alias(self.chat.model()) else {
+            self.push_toast(
+                ToastKind::Error,
+                "The local model is selected. Select a Claude model to open the session in Claude Code.",
+            );
             return;
         };
-        let entity = cx.entity();
-        cx.defer(move |cx| {
-            let bounds = Bounds::centered(None, gpui::size(px(720.), px(520.)), cx);
-            let opened = cx.open_window(
-                gpui::WindowOptions {
-                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Jade — Explanation".into()),
-                        appears_transparent: false,
-                        traffic_light_position: None,
-                    }),
-                    window_min_size: Some(gpui::size(px(360.), px(240.))),
-                    window_background: gpui::WindowBackgroundAppearance::Opaque,
-                    ..Default::default()
-                },
-                {
-                    let entity = entity.clone();
-                    move |_, cx| {
-                        cx.new(|cx| {
-                            crate::panels::explain_popout::ExplainPopout::new(
-                                entity, generation, cx,
-                            )
-                        })
-                    }
-                },
-            );
-            if let Ok(handle) = opened {
-                entity.update(cx, |app, _| {
-                    app.explain_popout = Some(handle);
-                    if let Some(c) = &mut app.explain {
-                        c.popped_out = true;
-                    }
-                });
-            }
-        });
+        let Some(bin) = project_log::claude_binary() else {
+            self.push_toast(ToastKind::Error, "Claude Code is not installed.");
+            return;
+        };
+        self.open_explain_session_with(bin, model);
+    }
+
+    /// [`Self::open_explain_session`] with the program and the model given.
+    /// The tests use it with a program that is not Claude Code.
+    pub(crate) fn open_explain_session_with(&mut self, bin: &Path, model: &str) {
+        let Some(card) = self.explain.as_ref().filter(|c| c.has_answer()) else {
+            return;
+        };
+        // The debug panel is in the place of the bottom panel: a new tab
+        // would not be on screen.
+        if self.debug_visible {
+            self.push_toast(ToastKind::Error, "Close the debug panel to open a terminal.");
+            return;
+        }
+        let root = self.ask_agent_root(&card.path);
+        let file = std::env::temp_dir().join(format!(
+            "jade-session-{}-{}.md",
+            std::process::id(),
+            card.generation
+        ));
+        let text = crate::ask_agent::session_text(card, &root);
+        if let Err(e) = crate::ask_agent::write_private(&file, &text) {
+            self.push_toast(ToastKind::Error, format!("The session did not open: {e}"));
+            return;
+        }
+        self.term_failed = false;
+        self.set_bottom_view(BottomView::Terminal);
+        let before = self.terms.len();
+        self.spawn_terminal_in(&root);
+        if self.terms.len() == before {
+            self.push_toast(ToastKind::Error, "No terminal could start.");
+            return;
+        }
+        // `spawn_terminal_in` makes the new shell the active terminal.
+        let Some(id) = self.active_term().map(|s| s.id) else {
+            return;
+        };
+        let command = crate::ask_agent::session_command(bin, model, &file);
+        let plan = run_plan(&command, false, RunTarget::NewTab);
+        send_plan(self.term.clone(), id, plan.clone());
+        self.term_last_run = Some(plan);
     }
 
     /// Feed one edit to the Explain card so it can go stale, or follow the
@@ -9537,15 +9544,6 @@ impl JadeApp {
     /// the Visualize pump keeps decoding for a window that no longer exists.
     pub fn reconcile_popouts(&mut self, cx: &mut Context<Self>) {
         let live = cx.windows();
-        if let Some(h) = self.explain_popout {
-            let any: gpui::AnyWindowHandle = h.into();
-            if !live.contains(&any) {
-                self.explain_popout = None;
-                if let Some(c) = &mut self.explain {
-                    c.popped_out = false;
-                }
-            }
-        }
         if let Some(h) = self.visualize_popout {
             let any: gpui::AnyWindowHandle = h.into();
             if !live.contains(&any) {
@@ -9590,7 +9588,7 @@ impl JadeApp {
     }
 
     /// Open (or re-focus) the Visualize card's own window. Same deferred
-    /// pattern as [`Self::open_explain_popout`], for the same lease reason.
+    /// pattern as [`Self::open_metric_popout`], for the same lease reason.
     pub fn open_visualize_popout(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.visualize_popout {
             if handle

@@ -1,7 +1,7 @@
 //! The Visualize card in its own window.
 //!
 //! A pure projection of `JadeApp::visualize`, exactly like
-//! [`super::explain_popout`]: no state moves here, so the in-editor card and
+//! [`super::metric_popout`]: no state moves here, so the in-editor card and
 //! this window always agree and closing either one loses nothing. While a
 //! clip plays, the app's frame pump `notify`s the entity, and this window
 //! repaints through its observation.

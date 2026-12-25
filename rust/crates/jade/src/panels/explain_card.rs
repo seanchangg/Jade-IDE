@@ -13,9 +13,6 @@
 //! [`super::code_view::popup_x`] / [`popup_y`](super::code_view::popup_y)
 //! helpers the completion, hover, and signature popups use — which is what
 //! makes it track horizontal scroll and folds for free.
-//!
-//! [`body`] is shared with [`super::explain_popout`], so the window and the
-//! in-editor card cannot drift apart.
 
 use gpui::{div, prelude::*, px, Context, MouseButton};
 
@@ -106,22 +103,17 @@ pub fn park_offscreen_anchor(anchor_y: f32, view_h: f32) -> f32 {
     anchor_y.clamp(MARGIN, (view_h - MIN_H - MARGIN).max(MARGIN))
 }
 
-/// The card's contents, shared by the overlay and the pop-out window.
-///
-/// `cx` is `Some` only for the in-editor card: the pop-out renders a different
-/// view type and gpui listeners bind to the concrete view, so the window shows
-/// the same content without the buttons.
+/// The card's contents, under the header.
 ///
 /// The reader can select the questions, the answers, and a failure with the
-/// mouse (`sel`). The selection binds to no view, so it works in the window
-/// too. ⌘C copies it ([`JadeApp::explain_copy`]).
+/// mouse (`sel`). ⌘C copies it ([`JadeApp::explain_copy`]).
 pub fn body(
     card: &ExplainCard,
     t: &BeautifulTokens,
     now_ms: u64,
     scroll: &gpui::ScrollHandle,
     sel: &TextSelect,
-    cx: Option<&mut Context<JadeApp>>,
+    cx: &mut Context<JadeApp>,
 ) -> impl IntoElement {
     sel.begin();
     let mut col = sel.area(
@@ -222,43 +214,41 @@ pub fn body(
     // The action bar is present but inert until the answer settles, exactly as
     // in the source (`opacity: +!!done`, `pointerEvents: none`) — the row does
     // not appear and shove the prose upward the moment streaming ends.
-    if let Some(cx) = cx {
-        let done = matches!(card.phase, ExplainPhase::Done | ExplainPhase::Failed(_));
-        let mut bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.))
-            .opacity(if done { 1.0 } else { 0.0 });
-        if card.can_retry() {
-            bar = bar.child(
-                icon_button("explain-retry", "rotate-ccw", t).on_click(cx.listener(
-                    |app: &mut JadeApp, _e, _w, cx| {
-                        app.explain_retry(cx);
-                        cx.notify();
-                    },
-                )),
-            );
-        }
-        // An answer can take a follow-up question: say how, and do it on a
-        // click.
-        if card.conversation().is_some() {
-            bar = bar.child(div().flex_1()).child(
-                div()
-                    .id("explain-follow-up")
-                    .text_size(text::SM)
-                    .text_color(t.ink_3)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|app: &mut JadeApp, _e, _w, cx| {
-                        app.ask_trigger(cx);
-                        cx.notify();
-                    }))
-                    .child("⌘K follow up"),
-            );
-        }
-        if done {
-            col = col.child(bar);
-        }
+    let done = matches!(card.phase, ExplainPhase::Done | ExplainPhase::Failed(_));
+    let mut bar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(2.))
+        .opacity(if done { 1.0 } else { 0.0 });
+    if card.can_retry() {
+        bar = bar.child(
+            icon_button("explain-retry", "rotate-ccw", t).on_click(cx.listener(
+                |app: &mut JadeApp, _e, _w, cx| {
+                    app.explain_retry(cx);
+                    cx.notify();
+                },
+            )),
+        );
+    }
+    // An answer can take a follow-up question: say how, and do it on a
+    // click.
+    if card.conversation().is_some() {
+        bar = bar.child(div().flex_1()).child(
+            div()
+                .id("explain-follow-up")
+                .text_size(text::SM)
+                .text_color(t.ink_3)
+                .cursor_pointer()
+                .on_click(cx.listener(|app: &mut JadeApp, _e, _w, cx| {
+                    app.ask_trigger(cx);
+                    cx.notify();
+                }))
+                .child("⌘K follow up"),
+        );
+    }
+    if done {
+        col = col.child(bar);
     }
 
     col
@@ -355,20 +345,34 @@ fn header(
         rail = rail.child(status_pill("Edited", t.orange, t.orange_tint));
     }
 
-    rail.child(div().flex_1())
-        .child(
-            icon_button("explain-popout", "external-link", t).on_click(cx.listener(
-                |app: &mut JadeApp, _e, _w, cx| {
-                    app.open_explain_popout(cx);
-                },
-            )),
-        )
-        .child(icon_button("explain-close", "x", t).on_click(cx.listener(
+    rail = rail.child(div().flex_1());
+    // Continue the conversation in the terminal. There is nothing to continue
+    // before the answer is complete.
+    if card.has_answer() {
+        rail = rail.child(
+            icon_button("explain-session", "terminal", t)
+                .debug_selector(|| "explain-session".into())
+                .on_click(cx.listener(|app: &mut JadeApp, _e, window, cx| {
+                    let tabs = app.terms.len();
+                    app.open_explain_session();
+                    // The next key goes to the session.
+                    if app.terms.len() > tabs {
+                        if let Some(focus) = &app.term_focus {
+                            focus.focus(window, cx);
+                        }
+                    }
+                    cx.notify();
+                })),
+        );
+    }
+    rail.child(
+        icon_button("explain-close", "x", t).on_click(cx.listener(
             |app: &mut JadeApp, _e, _w, cx| {
                 app.close_explain(cx);
                 cx.notify();
             },
-        )))
+        )),
+    )
 }
 
 /// A zero-size underlay that records the card's painted height.
@@ -442,18 +446,7 @@ pub fn render(
         .child(height_probe(app.explain_card_h.clone()))
         .child(header(card, &t, now, cx));
 
-    if card.popped_out {
-        el = el.child(
-            Card::pad(&t).w_full().child(
-                div()
-                    .text_size(text::BODY)
-                    .text_color(t.ink_3)
-                    .child("Showing in a separate window"),
-            ),
-        );
-    } else {
-        el = el.child(body(card, &t, now, &app.explain_scroll, &app.explain_select, Some(cx)));
-    }
+    el = el.child(body(card, &t, now, &app.explain_scroll, &app.explain_select, cx));
 
     // The field of a follow-up question (⌘K), under the conversation.
     if let (Some(ask), Some(focus)) = (app.ask.as_ref().filter(|a| a.follow_up), &app.ask_focus) {

@@ -365,7 +365,7 @@ pub fn record_command(template: &Path, output: &Path, program: Option<&Path>) ->
     )
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     if s.chars()
         .all(|c| c.is_ascii_alphanumeric() || "/._-+=:@%".contains(c))
     {
