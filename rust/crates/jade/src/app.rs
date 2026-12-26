@@ -986,11 +986,6 @@ pub struct JadeApp {
     /// workspace root. Apply stays inside this scope.
     pub sync_scope: PathBuf,
 
-    // ── XP bar (§4.10) ────────────────────────────────────────────────────────
-    pub xp: crate::xp::XpState,
-    /// Global `xpTotal` persistence (`~/.config/jade/`, Electron-migrating).
-    xp_store: crate::xp::XpStore,
-
     // ── Edit journal (next-edit model training data) ─────────────────────────
     /// The session's edit log. Every mutation drains through
     /// [`after_edit`](Self::after_edit) or one of the few paths beside it.
@@ -1304,8 +1299,6 @@ impl JadeApp {
             let inc = deps.repo_root.join("include");
             inc.is_dir().then_some(inc)
         };
-        // Editor extras (Phase-3b E3): the global xpTotal.
-        let (xp_store, xp_total) = crate::xp::XpStore::load();
 
         // Per-workspace UI blob (§1.2): tabs, panel visibility, breakpoints,
         // benchmarks, ai toggle. Restored after a workspace opens. Saves
@@ -1572,9 +1565,6 @@ impl JadeApp {
             ghost_cache: crate::ghost::GhostCache::new(),
             sync_suggestion: None,
             sync_scope: deps.workspace_root.clone(),
-
-            xp: crate::xp::XpState::new(xp_total),
-            xp_store,
 
             journal,
             journal_action: None,
@@ -5550,9 +5540,8 @@ impl JadeApp {
         // ghost…) leaves stale byte ranges and the match washes slide off their
         // words. `recompute` keeps `current` on the same-or-nearest match.
         self.find_resync();
-        // XP credit for newline-completing edits (§4.10), then (re)request ghost
-        // text at the new caret (§4.11). Both hang off this single choke point.
-        self.credit_xp(&record, now);
+        // (Re)request ghost text at the new caret (§4.11). It hangs off this
+        // single choke point.
         self.explain_note_edit(&record);
         self.visualize_note_edit(&record);
         self.scroll_caret_into_view();
@@ -5562,32 +5551,6 @@ impl JadeApp {
         // auto-refresh the listing 1.5s after the edit settles while visible.
         self.sync_asm_selection();
         self.schedule_asm_refresh(cx);
-    }
-
-    /// Award XP for edits whose change inserted a newline and whose completed line
-    /// (comments stripped) ends with `;`, ≤300 chars (§4.10). The streak scales
-    /// the award and persists globally.
-    fn credit_xp(&mut self, record: &jade_buffer::EditRecord, now_ms: u64) {
-        let mut credits = 0u64;
-        if let Some(tab) = self.editor.active_tab() {
-            for ch in &record.changes {
-                if !ch.new_text.contains('\n') || ch.new_text.chars().count() > 300 {
-                    continue;
-                }
-                let row = ch.start.line;
-                if row >= tab.line_count() {
-                    continue;
-                }
-                let line = tab.buffer.line(row);
-                if crate::xp::edit_earns_credit(&ch.new_text, &line) {
-                    credits += 1;
-                }
-            }
-        }
-        if credits > 0 {
-            self.xp.credit(credits, now_ms);
-            self.xp_store.save(self.xp.total());
-        }
     }
 
     /// The topmost visible editor row (from the uniform-list scroll handle).

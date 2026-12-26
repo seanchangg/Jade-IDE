@@ -23,7 +23,7 @@ Three storage tiers:
 ### 1.1 Global config file
 `app.getPath('userData')/jade-config.json` (`src/main/main.ts:15`), synchronous JSON
 read/write, read errors swallowed to `{}` (`main.ts:17-32`).
-Keys routed here — `GLOBAL_KEYS` (`main.ts:122`): `workspaceRoot`, `xpTotal`,
+Keys routed here — `GLOBAL_KEYS` (`main.ts:122`): `workspaceRoot`,
 `theme`, `aiModel`, `aiMultiline`.
 **Quirk to preserve/migrate:** `workspaceRoot` is stored under the property name
 `lastWorkspace`, not `workspaceRoot` (asymmetric mapping, `main.ts:121-145`).
@@ -43,9 +43,6 @@ Only `telemetry-panel.ts` uses real localStorage:
 - `jade.telemetry.enabled.<kind> <name>` — checkbox state (`telemetry-panel.ts:35`)
 - `jade.telemetry.shape.<kind> <name>` — user shape hint, format `"RxC"` (`:36`)
 - `jade.telemetry.maxdim.<kind> <name>` — streaming resolution cap (`:37`)
-
-XP total is saved separately via `jade.state.save('xpTotal', …)`, debounced
-**2000ms** (`src/renderer/editor/xp-bar.ts:106-113`).
 
 ---
 
@@ -232,12 +229,8 @@ active file are shown (others `display:none`). Persisted in the workspace `ui`
 blob.
 
 ### 4.10 XP bar `[IDENTITY — gamification]`
-`xp-bar.ts`: mounted in the tab-bar right slot. A content change earns credit only
-if it inserts a newline, is ≤300 chars (anti-paste), and the completed line ends
-with `;` (comments stripped). XP = 1 × streak per credit; streak increments while
-qualifying edits arrive within **10s** of each other, else resets to 1. Level N→N+1
-costs `150 + (N-1)*100` XP. UI: `L{n}` label (tooltip: progress/needed/total),
-fill track, `×{streak}` badge shown when streak>1. Persist key `xpTotal` (global).
+Jade does not have this feature now. The number stays, so that the references to
+the other sections stay correct.
 
 ### 4.11 AI inline completion (renderer) `[IDENTITY — behavior tuning]`
 `editor/inline-completion.ts`: languages cpp/c/metal/objective-c/python/js/ts/shell.
@@ -772,7 +765,6 @@ double-`ipcMain.handle` registration bug for all subsystems except telemetry
 | Flow re-analysis | 300ms debounce | execution-flow.ts:142 |
 | Memory annotation rescan | 1000ms + 50ms coalesce | memory-decorations.ts:133,167 |
 | Sticky note content save | 500ms debounce | sticky-notes.ts:153 |
-| XP persist / streak window | 2000ms / 10s | xp-bar.ts |
 | AI debounce / prefix / suffix / cache | 120ms / 6000 / 2000 / 48 entries | editor/inline-completion.ts |
 | AI health / request / startup / poll | 800ms / 4s / 15min / 1.5s | main/inline-completion.ts |
 | Managed llama port / default endpoint | 8630 / 127.0.0.1:8012 | main/inline-completion.ts:13-14 |
@@ -788,7 +780,6 @@ double-`ipcMain.handle` registration bug for all subsystems except telemetry
 | Orbit camera | yaw π/4, pitch 0.6, dist 120, fov 50, damping 0.08 | weight-grid-gl.ts:111-118 |
 | Terminal height clamp | 150px–70vh | terminal-panel.ts:335 |
 | Sticky note default / min | 220×160 / 160×100 | sticky-notes.ts |
-| XP level curve | 150 + (N−1)·100 | xp-bar.ts:14 |
 | Telemetry auto-check | first 3 scalars | telemetry-panel.ts:40 |
 | Default track maxDim | 128 | telemetry-server.ts / protocol doc |
 

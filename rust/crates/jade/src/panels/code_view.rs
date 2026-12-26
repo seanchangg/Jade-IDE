@@ -2065,15 +2065,10 @@ pub fn pane_strip(
             cx,
         ));
     }
-    // Right slot: the pane controls, then the XP bar (§4.10) on the last
-    // pane. A flex spacer pushes both to the edge.
-    strip = strip
-        .child(div().flex_1())
-        .child(pane_controls(app, pane, cx, theme));
-    if pane + 1 == app.pane_count() {
-        strip = strip.child(xp_bar(app, theme));
-    }
+    // Right slot: the pane controls. A flex spacer pushes them to the edge.
     strip
+        .child(div().flex_1())
+        .child(pane_controls(app, pane, cx, theme))
 }
 
 /// The pane's control cluster in the strip's right slot: the formatted/raw
@@ -2199,62 +2194,6 @@ fn strip_icon_button(
             cx.notify();
         }))
         .child(crate::kumo::icon(icon, 13., t.text_subtle))
-}
-
-/// The XP bar (§4.10): `L{n}` label · progress track · `×{streak}` badge (shown
-/// only when the streak is live). Mounted in the tab-bar right slot.
-fn xp_bar(app: &JadeApp, theme: &Theme) -> impl IntoElement {
-    let info = crate::xp::level_from_xp(app.xp.total());
-    let streak = app.xp.effective_streak(app.now_ms());
-    let pct = if info.needed > 0 {
-        (info.progress as f32 / info.needed as f32 * 100.0).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-
-    let t = &theme.kumo;
-    // The old `.xp-bar`: a brand `L{n}` label, a 90×4 track, the count in
-    // mono, and the streak in amber only while it is live. No fills.
-    let mut bar = div()
-        .id("xp-bar")
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(scale::SPACE_2)
-        .px(scale::SPACE_3)
-        .border_l_1()
-        .border_color(t.hairline)
-        .text_size(px(11.))
-        .child(
-            div()
-                .text_color(t.brand)
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child(format!("L{}", info.level)),
-        )
-        .child(
-            div()
-                .w(px(90.))
-                .h(px(4.))
-                .overflow_hidden()
-                .bg(t.fill)
-                .child(div().h_full().w(gpui::relative(pct / 100.0)).bg(t.brand)),
-        )
-        .child(
-            div()
-                .font_family(crate::fonts::mono_family())
-                .text_color(t.text_subtle)
-                .child(format!("{}/{}", info.progress, info.needed)),
-        );
-    if streak > 1 {
-        bar = bar.child(
-            div()
-                .font_family(crate::fonts::mono_family())
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(t.text_warning)
-                .child(format!("×{streak}")),
-        );
-    }
-    bar
 }
 
 fn tab_chip(

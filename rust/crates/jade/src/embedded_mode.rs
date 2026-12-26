@@ -159,11 +159,18 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// The global config file of the Electron app:
+/// `~/Library/Application Support/Jade/jade-config.json`.
+fn electron_config_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library/Application Support/Jade/jade-config.json"))
+}
+
 /// The ESP-IDF directory (§2.3). The setting is `idfPath` in the global
 /// `jade-config.json`, when that file sets it. Then `$IDF_PATH`, then
 /// `~/esp/esp-idf`.
 fn resolve_idf_dir() -> Option<PathBuf> {
-    let setting = crate::xp::XpStore::electron_config_path()
+    let setting = electron_config_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .and_then(|v| v.get("idfPath").and_then(|x| x.as_str()).map(PathBuf::from));

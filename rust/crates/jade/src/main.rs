@@ -89,7 +89,6 @@ mod wave;
 mod wg3d;
 mod workspace_state;
 mod workspace_tree;
-mod xp;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
