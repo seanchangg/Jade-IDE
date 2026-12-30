@@ -19,6 +19,8 @@ mod asm;
 mod cmake;
 mod compile;
 mod dylib;
+mod includes;
+mod instance;
 // Embedded mode (docs/embedded-mode.md): the Arduino and ESP-IDF drivers.
 pub mod embedded;
 // Visualize (§4.15): the private Manim venv and the sandboxed render.
@@ -41,6 +43,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
 pub use compile::OutputSink;
+pub use instance::default_cache as instance_cache;
 pub use dylib::{INTERPOSE_DYLIB, PROBE_DYLIB};
 // Instrumentation-line parsers, re-exported so the Debug (LLDB) path can
 // apply the same `__JADE_*` handling to console output that `run` applies
@@ -121,6 +124,17 @@ impl BuildEngine {
     /// output and engine notices to `out`. Port of build-runner.ts `compile()`.
     pub async fn compile(&self, req: &CompileRequest, out: &OutputSink) -> BuildResult {
         compile::compile(self, req, out).await
+    }
+
+    /// Build the program of one source file for the Instances window, in the
+    /// folder `cache` ([`instance_cache`]). See [`instance`].
+    pub async fn build_instance(
+        &self,
+        file: &Path,
+        cache: &Path,
+        out: &OutputSink,
+    ) -> BuildResult {
+        instance::build_instance(self, file, cache, out).await
     }
 
     /// Launch `cfg.executable`, killing any previous run. Returns a

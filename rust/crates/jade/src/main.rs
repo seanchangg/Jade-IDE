@@ -45,6 +45,7 @@ mod benchmark;
 mod clang_format;
 mod counters;
 mod debug;
+mod debug_control;
 mod decorations;
 mod edit_journal;
 mod editor_view;
@@ -61,10 +62,15 @@ mod go_lsp;
 mod highlight;
 mod hw;
 mod implement;
+mod instances;
+#[cfg(test)]
+mod instances_tests;
 #[cfg(test)]
 mod interaction_tests;
 mod kumo;
+mod line_edit;
 mod log_prefs;
+mod matrix;
 mod memory_bar;
 mod note_popup;
 mod output;

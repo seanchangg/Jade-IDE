@@ -127,14 +127,21 @@ impl TabItem {
                             .bg(t.brand),
                     )
                 } else {
-                    let tint = t.tint;
-                    e.hover(move |s| s.bg(tint))
+                    e
                 }
             }
         };
 
         if !self.selected {
-            el = el.hover(move |s| s.text_color(hover_ink));
+            // GPUI takes one hover style for each element.
+            let tint = matches!(appearance, TabsAppearance::Underline).then_some(t.tint);
+            el = el.hover(move |s| {
+                let s = s.text_color(hover_ink);
+                match tint {
+                    Some(tint) => s.bg(tint),
+                    None => s,
+                }
+            });
         }
         if let Some(name) = &self.icon_name {
             el = el.child(icon(name, size.icon(), ink));

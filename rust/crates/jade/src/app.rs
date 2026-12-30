@@ -34,7 +34,7 @@ use jade_build::{
     BuildEngine, BuildResult, CompileRequest, MemoryEvent, RunConfig, RunEvent, RunResult,
     INTERPOSE_DYLIB, PROBE_DYLIB,
 };
-use jade_debug::{DebugEvent, LldbDriver, LocalVariable};
+use jade_debug::{DebugEvent, LldbDriver};
 use jade_lsp::{
     active_signature_hint, CompletionItem, Diagnostic, DiagnosticSeverity, DidChange,
     HoverContents, LspClient, LspEvent, LspHandle, SignatureHint, TextDocumentSyncKind,
@@ -67,6 +67,7 @@ pub mod project_log;
 
 use crate::ai_prefs::AiPrefs;
 use crate::clang_format::{self, FormatStyle};
+use crate::debug_control::{DebugReply, DebugStep, DebugTarget};
 use crate::side_lsp::{SideServer, SideSession};
 use crate::editor_view::{self, EditorState};
 use crate::explain::{AskPrompt, ExplainCard, Selected};
@@ -80,6 +81,7 @@ use crate::memory_bar::{project, Level, MemoryBarState};
 use crate::output::push_output;
 use crate::panels::metric_popout::{MetricPopout, MetricSection};
 use crate::panels::runtime_panel::{self, RunRecord};
+use crate::panels::term_panes::{TermDividerDrag, TermTab};
 use crate::panels::terminal_panel::TermSession;
 use crate::panels::term_run::{run_plan, send_plan, RunTarget};
 use crate::panels::{
@@ -365,12 +367,16 @@ pub enum AppEvent {
     /// viewer). Carries the engine result (asm text + `.loc` line map). Stale
     /// generations (superseded by a newer edit-refresh) are dropped.
     AsmReady { generation: u64, result: AsmResult },
-    /// Lazily-fetched children of an expandable debug variable (§5.8): the lldb
-    /// expression `path` the fetch was keyed on plus the resolved `children`.
-    VarChildren {
-        path: String,
-        children: Vec<LocalVariable>,
+    /// An answer of a debugger to a request of the app (`debug_control`).
+    /// `stop` is the [`DebugSession::stop`](crate::debug::DebugSession::stop)
+    /// of the request.
+    DebugReply {
+        target: DebugTarget,
+        stop: u64,
+        reply: DebugReply,
     },
+    /// An event of the Instances window (`crate::instances`).
+    Instance(crate::instances::InstanceEvent),
     /// A hardware-mode engine event (compile progress, LED frames, rates).
     Hw(jade_hw::HwEvent),
 
@@ -631,7 +637,7 @@ pub struct JadeApp {
     metric_popouts: HashMap<MetricSection, gpui::WindowHandle<MetricPopout>>,
 
     // ── Phase-3 engine handles ────────────────────────────────────────────────
-    engine: Arc<BuildEngine>,
+    pub(crate) engine: Arc<BuildEngine>,
     ai: Arc<InlineCompletionBackend>,
     sysmon: Arc<SystemMonitor>,
     pub(crate) runtime: Handle,
@@ -649,23 +655,30 @@ pub struct JadeApp {
     /// the watch stays up; replaced (old dropped first) when a folder is opened.
     fs_watcher: Option<Box<dyn Send>>,
     /// LLDB driver, constructed lazily on the first Debug (deliverable §2).
-    driver: Option<Arc<AsyncMutex<LldbDriver>>>,
+    pub(crate) driver: Option<Arc<AsyncMutex<LldbDriver>>>,
+    /// The Instances window: many programs at the same time, each with its
+    /// own terminal and debugger (`crate::instances`).
+    pub instances: crate::instances::Instances,
+    /// The settings of that window in the `ui` blob of this workspace.
+    pub(crate) saved_instances: Option<crate::instances::SavedInstances>,
 
     // ── Terminal panel (§5.2) ─────────────────────────────────────────────────
     /// Shared terminal engine (also held in `AppDeps` for the event forwarder).
     pub term: Arc<TermManager>,
-    /// Every open terminal, oldest first. The tab strip in the panel header
-    /// navigates them; each keeps its own snapshot, scrollback offset, and
-    /// selection (see [`TermSession`]).
+    /// Every open terminal, oldest first: one for each pane of each tab. Each
+    /// keeps its own snapshot, scrollback offset, and selection (see
+    /// [`TermSession`]).
     pub terms: Vec<TermSession>,
-    /// Index of the terminal the panel renders. Always valid while `terms` is
-    /// not empty — every writer goes through [`JadeApp::select_terminal_index`].
+    /// Index of the terminal that has the keyboard. Always valid while `terms`
+    /// is not empty.
     pub term_index: usize,
+    /// The tabs of the terminal bar and the pane layout of each one. Each
+    /// terminal of `terms` is in one tab (see [`crate::panels::term_panes`]).
+    pub term_tabs: Vec<TermTab>,
+    /// The divider between two terminal panes that the user holds.
+    pub term_divider: Option<TermDividerDrag>,
     /// True if PTY allocation failed — stop retrying, show a message.
-    term_failed: bool,
-    /// Last cols/rows applied by the resize canvas (packed `cols<<16 | rows`),
-    /// so we only `resize()` when the derived geometry actually changed.
-    pub term_last_size: Arc<AtomicU32>,
+    pub(crate) term_failed: bool,
     /// Focus handle for the terminal (created lazily in render; None headless).
     pub term_focus: Option<FocusHandle>,
     /// The last command the click-to-run path sent to a PTY (see
@@ -695,12 +708,8 @@ pub struct JadeApp {
     pub trace_gen: u64,
     /// Bottom-left corner of the diagnostic pill row in window px
     /// (`x.to_bits()<<32 | y.to_bits()`), recorded by a canvas each paint so the
-    /// popup can hang under the pills (same trick as `term_origin`).
+    /// popup can hang under the pills (same trick as `TermSession::origin`).
     pub diag_anchor: Arc<std::sync::atomic::AtomicU64>,
-    /// Terminal body origin in window px (`x.to_bits()<<32 | y.to_bits()`),
-    /// written by the resize canvas each paint so mouse listeners can map
-    /// window coordinates to grid cells (same trick as `editor_text_left`).
-    pub term_origin: Arc<std::sync::atomic::AtomicU64>,
     /// Height of the bottom panel card in px (drag the top edge to resize).
     pub bottom_height: f32,
     /// While dragging the bottom panel's resize handle: `(mouse_y_at_start,
@@ -1424,12 +1433,15 @@ impl JadeApp {
             fs_watch: deps.fs_watch,
             fs_watcher,
             driver: None,
+            instances: Default::default(),
+            saved_instances: ui.instances.clone(),
 
             term: deps.term,
             terms: Vec::new(),
             term_index: 0,
+            term_tabs: Vec::new(),
+            term_divider: None,
             term_failed: false,
-            term_last_size: Arc::new(AtomicU32::new(0)),
             term_focus: None,
             term_last_run: None,
             known_commands: Arc::new(crate::panels::term_commands::KnownCommands::from_env()),
@@ -1457,7 +1469,6 @@ impl JadeApp {
             // A test (`prefs_path` set) runs the git jobs in place.
             history: crate::panels::history_view::HistoryState::new(deps.prefs_path.is_some()),
             diag_anchor: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            term_origin: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             bottom_height: 220.,
             bottom_resize: None,
 
@@ -1904,9 +1915,12 @@ impl JadeApp {
                 max_lines,
             ),
             AppEvent::AsmReady { generation, result } => self.on_asm_ready(generation, result),
-            AppEvent::VarChildren { path, children } => {
-                self.debug.set_children(path, children);
-            }
+            AppEvent::DebugReply {
+                target,
+                stop,
+                reply,
+            } => self.on_debug_reply(target, stop, reply),
+            AppEvent::Instance(ev) => self.on_instance_event(ev),
             AppEvent::Hw(ev) => self.on_hw_event(ev),
             AppEvent::Wave(ev) => self.on_wave_event(ev),
             AppEvent::History(ev) => self.on_history_event(ev),
@@ -1985,61 +1999,49 @@ impl JadeApp {
     /// Follow the `jade-term` contract: on `Damaged` re-snapshot the instance;
     /// on `Exited` record the code for the dim `[exited …]` line.
     ///
-    /// Only the visible terminal is snapshotted. A background terminal just
+    /// Only a terminal on screen is snapshotted. A background terminal just
     /// takes an activity mark: the engine keeps one `Damaged` queued until we
     /// snapshot it, so a chatty background shell costs one flag per switch
-    /// instead of a full grid clone per write. [`select_terminal_index`] picks
-    /// the content up when the user switches to it.
-    ///
-    /// [`select_terminal_index`]: Self::select_terminal_index
+    /// instead of a full grid clone per write. A change of the tab or of the
+    /// panes picks the content up when it puts the terminal on screen
+    /// (`panels::term_panes`).
     fn on_term_event(&mut self, ev: TermEvent) {
+        if self.on_instance_term(&ev) {
+            return;
+        }
         match ev {
             TermEvent::Damaged { id } => {
-                if self.terms.get(self.term_index).map(|s| s.id) != Some(id) {
-                    if let Some(session) = self.terms.iter_mut().find(|s| s.id == id) {
+                if !self.term_on_screen(id) {
+                    if let Some(session) = self.term_session_mut(id) {
                         session.activity = true;
                     }
                     return;
                 }
-                let old_sb = self.terms[self.term_index]
-                    .snapshot
-                    .as_ref()
-                    .map(|s| s.scrollback.len());
-                let snapshot = self.term.snapshot(id);
-                let session = &mut self.terms[self.term_index];
-                session.snapshot = snapshot;
-                // Keep a scrolled-up view anchored to its content: as lines
-                // spill into scrollback, grow the offset by the same amount
-                // so what the user is reading stays in place (clamped in the
-                // renderer). At the live bottom (offset 0) we stay pinned.
-                if session.scroll_back > 0 {
-                    if let (Some(old), Some(new)) = (
-                        old_sb,
-                        session.snapshot.as_ref().map(|s| s.scrollback.len()),
-                    ) {
-                        let grown = new.saturating_sub(old);
-                        session.scroll_back = (session.scroll_back + grown).min(new);
-                    }
+                let Some(snapshot) = self.term.snapshot(id) else {
+                    return;
+                };
+                if let Some(session) = self.term_session_mut(id) {
+                    session.show(snapshot);
                 }
             }
             TermEvent::Exited { id, code } => {
-                let active = self.terms.get(self.term_index).map(|s| s.id) == Some(id);
+                let shown = self.term_on_screen(id);
                 // Capture the final grid so the last output stays visible.
-                let snapshot = if active { self.term.snapshot(id) } else { None };
-                if let Some(session) = self.terms.iter_mut().find(|s| s.id == id) {
+                let snapshot = if shown { self.term.snapshot(id) } else { None };
+                if let Some(session) = self.term_session_mut(id) {
                     session.exited = true;
                     session.exit_code = code;
                     if snapshot.is_some() {
                         session.snapshot = snapshot;
                     }
-                    session.activity = !active;
+                    session.activity = !shown;
                 }
             }
         }
     }
 
-    /// The terminal the bottom panel renders, or `None` before the first one
-    /// opens.
+    /// The terminal that has the keyboard of the bottom panel, or `None`
+    /// before the first one opens.
     pub fn active_term(&self) -> Option<&TermSession> {
         self.terms.get(self.term_index)
     }
@@ -2089,99 +2091,20 @@ impl JadeApp {
 
     /// [`Self::spawn_terminal`] in the directory `cwd`.
     fn spawn_terminal_in(&mut self, cwd: &Path) {
-        match self.term.create(cwd) {
-            Ok(id) => {
-                let used: Vec<usize> = self.terms.iter().map(|s| s.color).collect();
-                let color = terminal_panel::next_color(&used, self.theme.series.len());
-                let mut session = TermSession::new(id, term_title(cwd), color);
-                session.snapshot = self.term.snapshot(id);
-                self.terms.push(session);
-                self.term_index = self.terms.len() - 1;
-                // The shell starts at 80x24; clearing the applied size makes the
-                // panel's resize canvas fit it on the next paint.
-                self.term_last_size.store(0, Ordering::Relaxed);
-            }
-            Err(e) => {
-                self.term_failed = true;
-                self.status_line(&format!("[jade] terminal unavailable: {e}"));
-            }
+        if let Some(session) = self.start_shell(cwd) {
+            self.add_term_tab(session);
         }
     }
 
-    /// New-terminal button (+) / ⌘T: open one more shell and show it. The
-    /// terminals that are already open stay alive in the tab strip (§5.2's
-    /// multi-instance list).
+    /// New-terminal button (+) / ⌘T: open one more tab with one shell and show
+    /// it. The terminals that are already open stay alive in the tab strip
+    /// (§5.2's multi-instance list).
     pub fn action_new_terminal(&mut self) {
         self.term_failed = false;
         self.bottom_view = BottomView::Terminal;
         self.output_visible = true;
         self.bottom_closing = false;
         self.spawn_terminal();
-    }
-
-    /// Show the terminal at `index` in the tab strip. Out-of-range indexes are
-    /// ignored, so every caller can pass a raw number.
-    pub fn select_terminal_index(&mut self, index: usize) {
-        if index >= self.terms.len() {
-            return;
-        }
-        self.term_index = index;
-        // Each terminal keeps the size it last had, so make the resize canvas
-        // fit this one to the panel again.
-        self.term_last_size.store(0, Ordering::Relaxed);
-        // Pick up whatever the shell printed while it was in the background
-        // (`on_term_event` does not snapshot background terminals).
-        let id = self.terms[index].id;
-        let snapshot = self.term.snapshot(id);
-        let session = &mut self.terms[index];
-        session.activity = false;
-        session.sel_dragging = false;
-        if snapshot.is_some() {
-            session.snapshot = snapshot;
-        }
-    }
-
-    /// Show the terminal `id`. Ignores an id that is no longer open: a tab's ×
-    /// removes it before the tab's own click listener runs.
-    pub fn select_terminal(&mut self, id: TermId) {
-        if let Some(i) = self.terms.iter().position(|s| s.id == id) {
-            self.select_terminal_index(i);
-        }
-    }
-
-    /// ⌘1…⌘9: show the `nth` terminal, counting from 1. As on macOS, 9 means
-    /// the last tab however many are open.
-    pub fn select_terminal_at(&mut self, nth: usize) {
-        if let Some(i) = terminal_panel::nth_index(nth, self.terms.len()) {
-            self.select_terminal_index(i);
-        }
-    }
-
-    /// ⌘⌥← / ⌘⌥→: move `delta` tabs along the strip, wrapping at both ends.
-    pub fn cycle_terminal(&mut self, delta: i32) {
-        if let Some(i) = terminal_panel::wrap_index(self.term_index, self.terms.len(), delta) {
-            self.select_terminal_index(i);
-        }
-    }
-
-    /// Close one terminal (tab ×, or ⌘W with the terminal focused): kill its
-    /// shell, drop its tab, and show the tab that takes its place. Closing the
-    /// last one hides the bottom strip; showing the TERMINAL view again starts a
-    /// fresh shell (see [`Self::ensure_terminal`]).
-    pub fn action_close_terminal(&mut self, id: TermId, cx: &mut Context<Self>) {
-        let Some(i) = self.terms.iter().position(|s| s.id == id) else {
-            return;
-        };
-        self.terms.remove(i);
-        self.term.destroy(id);
-        if self.terms.is_empty() {
-            self.term_index = 0;
-            if self.output_visible && !self.bottom_closing {
-                self.action_toggle_output(cx);
-            }
-            return;
-        }
-        self.select_terminal_index(i.min(self.terms.len() - 1));
     }
 
     /// Toggle the RUNTIME panel (Runtime chip, §5.4).
@@ -2222,6 +2145,7 @@ impl JadeApp {
     /// Cmd+Click glyph navigation (§4.8): reveal a target line in the viewer.
     /// The flow analysis is single-file, so all targets are in the active tab.
     pub fn flow_goto(&mut self, line_1based: usize) {
+        self.history_yield_to_jump();
         if line_1based >= 1 {
             // Unfold anything hiding the target, then scroll in display space.
             let display = match self.editor.active_tab_mut() {
@@ -2560,16 +2484,9 @@ impl JadeApp {
                 frames,
                 locals,
             } => {
-                let refetch =
-                    self.debug
-                        .on_stopped(reason.clone(), file.clone(), line, frames, locals);
                 self.status_line(&format!("[jade] paused at {file}:{line} ({reason})"));
-                self.reveal_line(line as usize);
-                // Re-fetch children of paths that were expanded before the step so
-                // the tree keeps its shape (values changed → cache was invalidated).
-                for path in refetch {
-                    self.request_var_children(&path);
-                }
+                self.debug_stopped(DebugTarget::Main, reason, file, line, frames, locals);
+                self.reveal_debug_location(DebugTarget::Main);
             }
             DebugEvent::Exited(code) => {
                 self.debugging = false;
@@ -2855,68 +2772,6 @@ impl JadeApp {
         if let Some(v) = self.debug_term_restore.take() {
             self.output_visible = v;
         }
-    }
-
-    // ── Debug session controls (§5.8 header buttons + F-keys) ─────────────────
-
-    /// Continue / step over / into / out. Each is a no-op without a live driver.
-    pub fn debug_continue(&mut self) {
-        self.debug.status = crate::debug::DebugStatus::Running;
-        self.run_driver(|d| Box::pin(async move { d.lock().await.continue_().await }));
-    }
-    pub fn debug_step_over(&mut self) {
-        self.run_driver(|d| Box::pin(async move { d.lock().await.step_over().await }));
-    }
-    pub fn debug_step_into(&mut self) {
-        self.run_driver(|d| Box::pin(async move { d.lock().await.step_into().await }));
-    }
-    pub fn debug_step_out(&mut self) {
-        self.run_driver(|d| Box::pin(async move { d.lock().await.step_out().await }));
-    }
-
-    /// Select a stack frame (click navigates + reveals its line, §5.8).
-    pub fn debug_select_frame(&mut self, index: usize) {
-        self.debug.select_frame(index);
-        if let Some(f) = self.debug.frames.get(index) {
-            self.reveal_line(f.line as usize);
-        }
-    }
-
-    /// Toggle a variable's expansion; lazily fetch its children on expand.
-    pub fn debug_toggle_var(&mut self, path: &str) {
-        if let Some(p) = self.debug.toggle_var(path) {
-            self.request_var_children(&p);
-        }
-    }
-
-    /// Spawn `get_var_children(path)` on the driver, forwarding the result back
-    /// onto the pump as [`AppEvent::VarChildren`].
-    fn request_var_children(&self, path: &str) {
-        let Some(driver) = self.driver.clone() else {
-            return;
-        };
-        let tx = self.app_tx.clone();
-        let path = path.to_string();
-        self.runtime.spawn(async move {
-            let children = driver.lock().await.get_var_children(&path).await;
-            let _ = tx.send(AppEvent::VarChildren { path, children });
-        });
-    }
-
-    /// Run a `&LldbDriver` async op behind the shared lock (continue/step). The
-    /// closure receives an owned `Arc` guard target; skipped when no session.
-    fn run_driver<F>(&self, f: F)
-    where
-        F: FnOnce(
-                std::sync::Arc<AsyncMutex<LldbDriver>>,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
-            + Send
-            + 'static,
-    {
-        let Some(driver) = self.driver.clone() else {
-            return;
-        };
-        self.runtime.spawn(f(driver));
     }
 
     // ── Action-bar handlers (buttons AND the smoke hook call these) ───────────
@@ -3802,6 +3657,9 @@ impl JadeApp {
             .unwrap_or_default();
         self.format_menu_open = false;
         self.embedded = ui.embedded.clone();
+        // The programs of the Instances window run on. The window keeps its own
+        // workspace (`Instances::workspace`).
+        self.saved_instances = ui.instances.clone();
         // The size report belongs to the old folder's build.
         self.mem.set_static_size(None);
         // The new workspace may enable completion while the backend is idle
@@ -4065,6 +3923,12 @@ impl JadeApp {
             let tree = FileTree::scan_full(self.workspace_root.clone());
             self.file_cache = Some(quick_open::flatten(&tree));
         }
+    }
+
+    /// Each file of the workspace, from the Quick Open cache.
+    pub(crate) fn workspace_files(&mut self) -> &[FileEntry] {
+        self.ensure_file_cache();
+        self.file_cache.as_deref().unwrap_or(&[])
     }
 
     /// The current Quick Open matches (filtered by the query, capped at 10). Empty
@@ -4954,14 +4818,6 @@ impl JadeApp {
 /// Char advance of Menlo at the editor font size (mouse↔column mapping). See the
 /// note on `panels::code_view::CHAR_W`.
 use crate::panels::code_view::LINE_H;
-
-/// Label a terminal tab with the base name of the directory its shell started
-/// in, else the whole path (a root directory has no base name).
-fn term_title(cwd: &Path) -> String {
-    cwd.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cwd.display().to_string())
-}
 
 /// Resolve the cwd for a new terminal (§5.2). A selected directory wins; a
 /// selected file contributes its parent directory. The active file's directory
@@ -7931,18 +7787,8 @@ impl JadeApp {
         };
         let file = path.display().to_string();
         let change = self.breakpoints.toggle(&file, line);
-        // Live-sync the driver (set_breakpoint / remove_breakpoint, §4.6).
-        if self.driver.is_some() {
-            let driver = self.driver.clone().unwrap();
-            let f = file.clone();
-            self.runtime.spawn(async move {
-                let d = driver.lock().await;
-                match change {
-                    crate::debug::BreakpointChange::Added => d.set_breakpoint(&f, line).await,
-                    crate::debug::BreakpointChange::Removed => d.remove_breakpoint(&f, line).await,
-                }
-            });
-        }
+        // Live-sync each debugger (set_breakpoint / remove_breakpoint, §4.6).
+        self.sync_breakpoint(&file, line, change);
     }
 
     /// Whether `line` (1-based) has a breakpoint in the active file.
@@ -7958,18 +7804,9 @@ impl JadeApp {
     /// wash) there. Follows the selected stack frame so clicking an outer frame
     /// moves the pointer with it; frame 0 matches the raw stop location.
     pub fn exec_pointer_line(&self) -> Option<u32> {
-        if self.debug.status != crate::debug::DebugStatus::Paused {
-            return None;
-        }
+        let (file, line) = self.pointer_session()?.selected_location()?;
         let active = self.active_file.as_ref()?;
-        let (file, line) = match self.debug.frames.get(self.debug.active_frame) {
-            Some(f) => (f.file.as_str(), f.line),
-            None => {
-                let (f, l) = self.debug.location.as_ref()?;
-                (f.as_str(), *l)
-            }
-        };
-        crate::debug::location_matches_file(active, file).then_some(line)
+        crate::debug::location_matches_file(active, &file).then_some(line)
     }
 
     /// Re-bake the tensor-preview texture of every enabled buffer whose newest
@@ -8156,6 +7993,7 @@ impl JadeApp {
             focused_pane: self.split_mode().then(|| self.focused_pane() as i64),
             format_style: Some(self.format_style.token().to_string()),
             embedded: self.embedded.clone(),
+            instances: self.saved_instances.clone(),
         }
     }
 
@@ -10052,7 +9890,7 @@ impl Render for JadeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // CSV chart caches: parse and aggregate before the immutable build.
         self.csv_prepare();
-        // Version history: close it for another tab, refresh a stale diff.
+        // Version history: follow the active tab, refresh a stale diff.
         self.history_prepare();
         // PDF tabs: free the pages of hidden tabs, start the next page draw.
         self.pdf_prepare(window, cx);
@@ -10067,6 +9905,7 @@ impl Render for JadeApp {
         // compare per enabled buffer; the bake itself runs once per NEW frame,
         // never per repaint — see `ensure_preview_images`).
         self.ensure_preview_images(window, cx);
+        self.debug.note_focus(window);
         // A pop-out the user closed hands its card the body back, BEFORE the
         // pump decides whether anyone is watching.
         self.reconcile_popouts(cx);
@@ -10491,19 +10330,19 @@ impl Render for JadeApp {
                     // Debug stepping (§3): F5 continue, F10 over, F11 into, ⇧F11 out.
                     // Software mode only — hardware has no LLDB surface.
                     "f5" if app.mode == AppMode::Software => {
-                        app.debug_continue();
+                        app.debug_step(DebugTarget::Main, DebugStep::Continue);
                         cx.notify();
                     }
                     "f10" if app.mode == AppMode::Software => {
-                        app.debug_step_over();
+                        app.debug_step(DebugTarget::Main, DebugStep::Over);
                         cx.notify();
                     }
                     "f11" if m.shift && app.mode == AppMode::Software => {
-                        app.debug_step_out();
+                        app.debug_step(DebugTarget::Main, DebugStep::Out);
                         cx.notify();
                     }
                     "f11" if app.mode == AppMode::Software => {
-                        app.debug_step_into();
+                        app.debug_step(DebugTarget::Main, DebugStep::Into);
                         cx.notify();
                     }
                     _ => {}
@@ -10549,6 +10388,15 @@ impl Render for JadeApp {
                             let dx = f32::from(ev.position.x) - start_x;
                             let row_w = f32::from_bits(app.pane_row_w.load(Ordering::Relaxed));
                             app.resize_panes(left, dx, w0, w1, row_w);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                    // The same for a divider between two terminal panes.
+                    if app.term_divider.is_some() {
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            app.term_divider = None;
+                        } else if app.drag_divider(crate::panels::term_panes::Layout::Terminal, ev.position) {
                             cx.notify();
                             return;
                         }
@@ -10610,6 +10458,9 @@ impl Render for JadeApp {
                     }
                     if app.pane_resize.take().is_some() {
                         app.schedule_ui_save(cx); // pane weights
+                        cx.notify();
+                    }
+                    if app.term_divider.take().is_some() {
                         cx.notify();
                     }
                     // Mouse-up anywhere ends a wave-canvas pan.
@@ -11997,6 +11848,7 @@ fn pill_chevron(
 /// [`ai_menu`]: a backdrop that closes it, a Kumo overlay surface, and rows
 /// that swallow their clicks.
 fn run_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::AnyElement {
+    type MenuAction = Box<dyn Fn(&mut JadeApp, &mut Context<JadeApp>)>;
     let packed = app.run_anchor.load(std::sync::atomic::Ordering::Relaxed);
     let (ax, ay) = (
         f32::from_bits((packed >> 32) as u32),
@@ -12012,7 +11864,7 @@ fn run_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::An
                hint: &'static str,
                ink: gpui::Rgba,
                enabled: bool,
-               f: Box<dyn Fn(&mut JadeApp)>| {
+               f: MenuAction| {
         let text = if enabled {
             theme.kumo.text_default
         } else {
@@ -12045,7 +11897,7 @@ fn run_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::An
                 .hover(move |s| s.bg(rgb(hover_bg)))
                 .on_click(cx.listener(move |a: &mut JadeApp, _e, _w, cx| {
                     a.close_run_menu();
-                    f(a);
+                    f(a, cx);
                     cx.notify();
                 }));
         }
@@ -12075,7 +11927,7 @@ fn run_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::An
             "launch now",
             run_ink,
             true,
-            Box::new(|a| a.action_run()),
+            Box::new(|a, _| a.action_run()),
         ))
         .child(row(
             "run-menu-run-tracked",
@@ -12084,7 +11936,7 @@ fn run_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::An
             "pick timers/buffers",
             run_ink,
             true,
-            Box::new(|a| a.action_run_tracked()),
+            Box::new(|a, _| a.action_run_tracked()),
         ))
         .child(divider())
         .child(row(
@@ -12094,7 +11946,7 @@ fn run_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::An
             "LLDB, -O0",
             debug_ink,
             can_debug,
-            Box::new(|a| a.action_debug_direct()),
+            Box::new(|a, _| a.action_debug_direct()),
         ))
         .child(row(
             "run-menu-debug-tracked",
@@ -12103,8 +11955,21 @@ fn run_menu(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> gpui::An
             "pick timers/buffers",
             debug_ink,
             can_debug,
-            Box::new(|a| a.action_debug()),
-        ));
+            Box::new(|a, _| a.action_debug()),
+        ))
+        .child(divider())
+        .child(
+            row(
+                "run-menu-instances",
+                "columns-2",
+                "Instances…",
+                "many at once",
+                theme.kumo.text_subtle,
+                true,
+                Box::new(|a, cx| a.open_instances(cx)),
+            )
+            .debug_selector(|| "run-menu-instances".into()),
+        );
 
     div()
         .absolute()
@@ -12185,7 +12050,7 @@ fn diag_pill(
 
 /// A zero-size underlay that records its own bounds origin in window px
 /// (`x.to_bits()<<32 | y.to_bits()`), for overlays that must hang off an element
-/// the layout places. Same packing as `term_origin`.
+/// the layout places. Same packing as `TermSession::origin`.
 fn anchor_canvas(slot: Arc<std::sync::atomic::AtomicU64>) -> impl IntoElement {
     gpui::canvas(
         move |_, _, _| {},
@@ -12754,16 +12619,17 @@ fn bottom_panel(
         cell
     };
 
-    // The terminal bar: one colored segment per open shell, filling the header
+    // The terminal bar: one colored segment per tab, filling the header
     // between the view toggle and the buttons. The segments split the width
-    // evenly, so opening or closing a terminal re-divides the bar. Click a
-    // segment to show that terminal, middle-click to close it.
+    // evenly, so opening or closing a tab re-divides the bar. Click a segment
+    // to show that tab, middle-click to close it with all its panes.
     //
     // Color carries the whole thing — there are no labels. The active segment
     // shows its hue at full strength; a background one is washed most of the
-    // way into the header, and comes back up when its shell writes. With one
-    // shell there is nothing to pick between, so the bar stays empty.
-    let term_bar = (is_term && app.terms.len() > 1).then(|| {
+    // way into the header, and comes back up when one of its shells writes.
+    // With one tab there is nothing to pick between, so the bar stays empty.
+    let active_tab = app.active_term_tab();
+    let term_bar = (is_term && app.term_tabs.len() > 1).then(|| {
         // The surface the segments sit on, which a background segment washes
         // into (the header card paints `kumo.base`; `panel` is its u32 twin).
         let track = theme.panel;
@@ -12775,22 +12641,25 @@ fn bottom_panel(
             .h_full()
             .mx(scale::SPACE_3)
             .gap(px(2.));
-        for (i, session) in app.terms.iter().enumerate() {
-            let id = session.id;
-            let hue = theme.series[session.color % theme.series.len()];
-            // A dead shell drops its hue and greys out; the tab stays until the
-            // user closes it (`terminal_panel::TermSession`).
-            let fill = if session.exited {
+        for (i, tab) in app.term_tabs.iter().enumerate() {
+            let id = tab.front;
+            let hue = theme.series[tab.color % theme.series.len()];
+            let mut sessions = app.terms.iter().filter(|s| tab.contains(s.id));
+            // A tab with only dead shells drops its hue and greys out; it stays
+            // until the user closes it (`terminal_panel::TermSession`).
+            let fill = if sessions.clone().all(|s| s.exited) {
                 terminal_panel::blend(track, theme.muted, 0.55)
-            } else if i == app.term_index {
+            } else if Some(i) == active_tab {
                 hue
             } else {
-                terminal_panel::blend(track, hue, if session.activity { 0.7 } else { 0.3 })
+                let activity = sessions.any(|s| s.activity);
+                terminal_panel::blend(track, hue, if activity { 0.7 } else { 0.3 })
             };
             let group = gpui::SharedString::from(format!("term-seg-{i}"));
             bar = bar.child(
                 div()
                     .id(("term-seg", i))
+                    .debug_selector(move || format!("term-seg-{i}"))
                     .group(group.clone())
                     .flex()
                     .flex_1()
@@ -12806,7 +12675,7 @@ fn bottom_panel(
                     .on_mouse_down(
                         MouseButton::Middle,
                         cx.listener(move |a: &mut JadeApp, _ev, _w, cx| {
-                            a.action_close_terminal(id, cx);
+                            a.action_close_term_tab(id, cx);
                             cx.notify();
                         }),
                     )
@@ -12823,6 +12692,46 @@ fn bottom_panel(
             );
         }
         bar
+    });
+
+    // The buttons for the panes of the active tab. Each acts on the pane that
+    // has the keyboard (`panels::term_panes`), and gives the keyboard to the
+    // terminal, so the next key goes to the pane that the button made.
+    let pane_buttons = active_tab.filter(|_| is_term).map(|i| {
+        let tab = &app.term_tabs[i];
+        let front = tab.front;
+        let button = |id: &'static str,
+                      icon: &'static str,
+                      on: bool,
+                      act: fn(&mut JadeApp, TermId, &mut Context<JadeApp>)| {
+            kumo::button::icon_button_xs(id, icon, on, t)
+                .on_click(cx.listener(move |a: &mut JadeApp, _ev, win, cx| {
+                    act(a, front, cx);
+                    if let Some(focus) = &a.term_focus {
+                        win.focus(focus, cx);
+                    }
+                    cx.notify();
+                }))
+                .debug_selector(move || id.into())
+        };
+        let mut buttons = vec![
+            button("term-split-right", "columns-2", false, |a, _, _| {
+                a.split_terminal(gpui::Axis::Horizontal)
+            }),
+            button("term-split-down", "rows-2", false, |a, _, _| {
+                a.split_terminal(gpui::Axis::Vertical)
+            }),
+        ];
+        if tab.is_split() {
+            let icon = if tab.zoomed { "minimize-2" } else { "maximize-2" };
+            buttons.push(button("term-zoom", icon, tab.zoomed, |a, _, _| {
+                a.toggle_term_zoom()
+            }));
+            buttons.push(button("term-close-pane", "x", false, |a, id, cx| {
+                a.action_close_terminal(id, cx)
+            }));
+        }
+        buttons
     });
 
     let mut tabs = div()
@@ -12869,6 +12778,7 @@ fn bottom_panel(
                 .flex_row()
                 .items_center()
                 .gap(scale::SPACE_0_5)
+                .children(pane_buttons.into_iter().flatten())
                 // New-terminal.
                 .child(
                     kumo::button::icon_button_xs("term-new", "plus", false, t).on_click(
@@ -12876,7 +12786,17 @@ fn bottom_panel(
                             a.action_new_terminal();
                             cx.notify();
                         }),
-                    ),
+                    )
+                    .debug_selector(|| "term-new".into()),
+                )
+                // Many programs at the same time, in a window of their own.
+                .child(
+                    kumo::button::icon_button_xs("term-instances", "external-link", false, t)
+                        .on_click(cx.listener(|a: &mut JadeApp, _ev, _win, cx| {
+                            a.open_instances(cx);
+                            cx.notify();
+                        }))
+                        .debug_selector(|| "term-instances".into()),
                 )
                 // Minimize (hide the strip).
                 .child(

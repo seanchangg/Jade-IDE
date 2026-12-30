@@ -1,32 +1,34 @@
-//! Jade LLDB debug driver — Rust port of `src/main/debug-driver.ts`.
+//! Jade LLDB debug driver. It started as a Rust port of
+//! `src/main/debug-driver.ts` (see `docs/jade-feature-inventory.md` §8.4).
 //!
-//! Wraps an interactive `lldb <executable>` process: a custom prompt, suppressed
-//! stop context, breakpoint/stepping control, and a stateful parser turning
-//! `frame variable` / `bt` text into a variables tree + backtrace. Semantics
-//! preserved from the TS driver (see `docs/jade-feature-inventory.md` §8.4):
+//! The driver wraps an interactive `lldb`: it sets breakpoints, controls the
+//! program, and changes the text of lldb into a variables tree, a backtrace,
+//! and the raw content of buffers.
 //!
-//! - output framing: trailing-prompt match OR 150ms quiet-settle ends a command
-//!   reply; unsolicited output waits 80ms then is inspected for a stop/exit
-//! - one in-flight command (serialized through the session actor); 10s per-
-//!   command timeout resolving with the buffer-so-far
-//! - `start` is idempotent (stops a prior session); `stop` = `kill`+`quit` then
-//!   SIGKILL after 1s
-//! - on stop: `frame variable -T` then `bt`, sequentially; location from
-//!   `at file:line` with first-backtrace-frame fallback
-//! - env injection seam (`env_vars` on `start`): Phase-3 supplies
-//!   `JADE_TELEMETRY_SOCK` + the probe dylib, applied via `target.env-vars`
-//!   (no malloc interposer while debugging)
+//! - A comment line with a number ends the reply of each command, so the driver
+//!   does not guess with a timer. Some debuggers can thus run at the same time.
+//! - One lldb command runs at a time. It has a limit of 10 s, and the start of
+//!   the program has a limit of 10 minutes for the password dialog of macOS.
+//! - A new launch stops the session before it. `stop` sends `process kill` and
+//!   `quit`, and then a SIGKILL after 1 s.
+//! - On a stop, the driver reads the backtrace, and then the locals of the
+//!   first frame with source.
+//! - The program has its own terminal: the one of the caller, or one that the
+//!   driver opens. Its text is never in the text of lldb.
 //!
-//! Not ported: the Electron IPC glue (`registerDebugHandlers`,
-//! `debug-driver.ts:408-432`). Phase-3 owns wiring [`DebugEvent`]s and the
-//! [`LldbDriver`] methods to the renderer.
+//! The higher layers connect the [`DebugEvent`]s and the [`LldbDriver`] methods
+//! to the UI. [`LaunchSpec::env`] has the place for `JADE_TELEMETRY_SOCK` and
+//! the probe dylib.
 
+mod buffer;
 mod driver;
 mod parse;
+mod pty;
+mod stream;
 mod types;
 
 pub use driver::LldbDriver;
-pub use types::{Breakpoint, DebugEvent, LocalVariable, StackFrame};
+pub use types::{Breakpoint, BufferData, DebugEvent, LaunchSpec, LocalVariable, StackFrame};
 
 // Re-exported for direct testing / reuse by higher layers.
 pub use parse::{parse_backtrace, parse_variables};

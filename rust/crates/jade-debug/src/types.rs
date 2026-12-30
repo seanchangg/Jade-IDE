@@ -62,7 +62,9 @@ pub struct LocalVariable {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum DebugEvent {
-    /// Raw stdout/stderr passthrough (`IPC.DEBUG_OUTPUT`).
+    /// The text of the program when it has no terminal of the caller, and the
+    /// asynchronous text of lldb (`Process 71 stopped`). The commands of the
+    /// driver and their replies are not in it.
     Output(String),
     /// Process stopped at a breakpoint / after a step (`IPC.DEBUG_STOPPED`).
     Stopped {
@@ -74,4 +76,34 @@ pub enum DebugEvent {
     },
     /// Process exited (`IPC.DEBUG_EXITED`). Sent at most once per session.
     Exited(i32),
+}
+
+/// What [`LldbDriver::launch`](crate::LldbDriver::launch) starts.
+#[derive(Debug, Clone, Default)]
+pub struct LaunchSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: String,
+    pub env: Vec<(String, String)>,
+    pub breakpoints: Vec<Breakpoint>,
+    /// Path of the terminal device for stdin, stdout, and stderr of the
+    /// program. `None`: the text of the program arrives as
+    /// [`DebugEvent::Output`].
+    pub tty: Option<String>,
+}
+
+/// The raw content of a buffer or a matrix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BufferData {
+    pub address: u64,
+    /// At most `max_bytes` bytes from the start.
+    pub bytes: Vec<u8>,
+    /// The full size of the object in bytes, when lldb can tell.
+    pub total_bytes: Option<u64>,
+    /// The element type as lldb prints it (`float`, `uint32_t`, `char`).
+    /// `None` for `void` and for Metal buffers.
+    pub elem_type: Option<String>,
+    /// The array extents from the type, outermost first. Empty for a pointer
+    /// or a vector.
+    pub extents: Vec<u64>,
 }

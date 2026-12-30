@@ -23,7 +23,7 @@ use jade_term::TermManager;
 /// 2: `    int beta = 2;`
 /// 3: `    return alpha + beta;`
 /// 4: `}`
-fn test_workspace() -> (PathBuf, PathBuf) {
+pub(crate) fn test_workspace() -> (PathBuf, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "jade-itest-{}-{}",
         std::process::id(),
@@ -45,7 +45,7 @@ fn test_workspace() -> (PathBuf, PathBuf) {
 
 /// Assemble real AppDeps against the throwaway workspace. The tokio runtime is
 /// leaked so engine handles stay valid for the life of the test process.
-fn test_deps(
+pub(crate) fn test_deps(
     workspace: PathBuf,
 ) -> (
     AppDeps,
@@ -1584,7 +1584,9 @@ async fn a_long_hover_scrolls_in_the_popup(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    let popup = cx.debug_bounds("hover-popup").expect("the popup is painted");
+    let popup = cx
+        .debug_bounds("hover-popup")
+        .expect("the popup is painted");
     assert!(popup.size.width <= px(640.) && popup.size.height <= px(240.));
     app.update_in(cx, |app, _w, _cx| {
         let max = app.hover_scroll.max_offset();
@@ -1599,7 +1601,10 @@ async fn a_long_hover_scrolls_in_the_popup(cx: &mut TestAppContext) {
     cx.run_until_parked();
     app.update_in(cx, |app, _w, _cx| {
         assert_eq!(app.hover_scroll.offset(), point(px(-80.), px(-60.)));
-        assert!(app.hover.is_some(), "the wheel on the popup is not a code scroll");
+        assert!(
+            app.hover.is_some(),
+            "the wheel on the popup is not a code scroll"
+        );
     });
 
     // The reply for a new cell starts at its top. Its one long paragraph
@@ -1709,7 +1714,8 @@ fn hover_at(
     cx.simulate_mouse_move(at, None, Modifiers::default());
     cx.run_until_parked();
     hover_reply(app, cx, "int alpha_value\n\nThe first number of the sum.");
-    cx.debug_bounds("hover-popup").expect("the popup is painted")
+    cx.debug_bounds("hover-popup")
+        .expect("the popup is painted")
 }
 
 /// The pointer goes straight down from a word into its hover popup, and the
@@ -1740,7 +1746,10 @@ async fn the_pointer_goes_down_into_the_hover_popup(cx: &mut TestAppContext) {
             scrolled += scroll;
         }
         app.update_in(cx, |app, _w, _cx| {
-            assert!((app.editor_v_scroll() - scrolled).abs() < 0.01, "the code moved");
+            assert!(
+                (app.editor_v_scroll() - scrolled).abs() < 0.01,
+                "the code moved"
+            );
         });
         // Two points that are half a character apart: one is on the left
         // half of a character, the other on the right half.
@@ -1798,8 +1807,13 @@ async fn the_hover_popup_stays_while_the_pointer_goes_to_it(cx: &mut TestAppCont
     hover_reply(&app, cx, "");
     assert!(shown(&app, cx), "an empty reply on the way keeps the popup");
     hover_reply(&app, cx, "int alpha_value");
-    let moved = cx.debug_bounds("hover-popup").expect("the popup is painted");
-    assert!(moved.left() > popup.left(), "the new answer has its own popup");
+    let moved = cx
+        .debug_bounds("hover-popup")
+        .expect("the popup is painted");
+    assert!(
+        moved.left() > popup.left(),
+        "the new answer has its own popup"
+    );
     glide(cx, along, point(along.x, moved.top() + px(12.)));
     assert!(shown(&app, cx), "then down into the popup");
 
@@ -1817,7 +1831,10 @@ async fn the_hover_popup_stays_while_the_pointer_goes_to_it(cx: &mut TestAppCont
     assert!(shown(&app, cx), "the pointer is out by 2 px only");
     glide(cx, beside, point(popup.left() - px(40.), beside.y));
     assert!(!shown(&app, cx), "the pointer went away from the popup");
-    assert!(cx.debug_bounds("hover-popup").is_none(), "the frame shows it");
+    assert!(
+        cx.debug_bounds("hover-popup").is_none(),
+        "the frame shows it"
+    );
 
     // Up, to the row above.
     hover_at(&app, cx, start);
@@ -1827,7 +1844,10 @@ async fn the_hover_popup_stays_while_the_pointer_goes_to_it(cx: &mut TestAppCont
     // To the left along the row, past the left edge of the popup.
     hover_at(&app, cx, start);
     glide(cx, start, point(start.x - px(6. * cw), start.y));
-    assert!(!shown(&app, cx), "a move away along the row hides the popup");
+    assert!(
+        !shown(&app, cx),
+        "a move away along the row hides the popup"
+    );
 
     // Down and up on the cell of the popup. The pointer goes away from the
     // popup by more than the slack, but it stays on the cell.
@@ -1839,7 +1859,10 @@ async fn the_hover_popup_stays_while_the_pointer_goes_to_it(cx: &mut TestAppCont
 
     // Out of the popup to the right of the text, where there is no code.
     let popup = hover_at(&app, cx, start);
-    assert!(popup.right() > row.right(), "the popup is wider than the text");
+    assert!(
+        popup.right() > row.right(),
+        "the popup is wider than the text"
+    );
     let inside = point(popup.right() - px(4.), popup.top() + px(10.));
     glide(cx, start, inside);
     assert!(shown(&app, cx), "the pointer is in the popup");
@@ -1872,13 +1895,18 @@ async fn the_squiggle_tooltip_does_not_take_the_pointer(cx: &mut TestAppContext)
         cx.notify();
     });
     cx.run_until_parked();
-    let tip = cx.debug_bounds("hover-popup").expect("the tooltip is painted");
+    let tip = cx
+        .debug_bounds("hover-popup")
+        .expect("the tooltip is painted");
 
     let below = point(start.x, tip.top() + px(10.));
     assert!(tip.contains(&below));
     glide(cx, start, below);
     app.update_in(cx, |app, _w, _cx| {
-        assert!(app.hover.is_none(), "row 6 got the pointer and has no squiggle");
+        assert!(
+            app.hover.is_none(),
+            "row 6 got the pointer and has no squiggle"
+        );
         assert_eq!(app.hover_request().map(|(row, ..)| row), Some(6));
     });
     let _ = std::fs::remove_dir_all(&dir);
@@ -1914,11 +1942,16 @@ async fn a_long_signature_scrolls_to_its_active_parameter(cx: &mut TestAppContex
     app.update_in(cx, |_app, _w, cx| cx.notify());
     cx.run_until_parked();
 
-    let hint = cx.debug_bounds("signature-hint").expect("the hint is painted");
+    let hint = cx
+        .debug_bounds("signature-hint")
+        .expect("the hint is painted");
     assert!(hint.size.width <= px(560.));
     let scrolled = app.update_in(cx, |app, _w, _cx| {
         let scroll = &app.signature_scroll;
-        assert!(scroll.max_offset().x > px(0.), "the label is longer than the hint");
+        assert!(
+            scroll.max_offset().x > px(0.),
+            "the label is longer than the hint"
+        );
         let view = scroll.bounds();
         let param = scroll.bounds_for_item(1).expect("child 1 is the parameter");
         let x = scroll.offset().x;
@@ -1981,7 +2014,9 @@ async fn a_long_signature_scrolls_to_its_active_parameter(cx: &mut TestAppContex
     cx.run_until_parked();
     app.update_in(cx, |_app, _w, cx| cx.notify());
     cx.run_until_parked();
-    let hint = cx.debug_bounds("signature-hint").expect("the hint is painted");
+    let hint = cx
+        .debug_bounds("signature-hint")
+        .expect("the hint is painted");
     assert!(hint.size.width < px(200.), "width {:?}", hint.size.width);
     app.update_in(cx, |app, _w, _cx| {
         assert_eq!(app.signature_scroll.max_offset().x, px(0.));
@@ -2229,7 +2264,8 @@ async fn python_typing_through_input_pipeline(cx: &mut TestAppContext) {
     // `return` line ends its block.
     app.update_in(cx, |app, _w, cx| {
         let tab = app.editor.active_tab_mut().unwrap();
-        tab.buffer.edit(0..tab.buffer.len_bytes(), "if a:\n    b = 1");
+        tab.buffer
+            .edit(0..tab.buffer.len_bytes(), "if a:\n    b = 1");
         cx.notify();
     });
     cx.simulate_keystrokes("enter");
@@ -3457,9 +3493,14 @@ async fn a_long_answer_scrolls_in_the_card(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 
-    let card = cx.debug_bounds("explain-card").expect("the card is painted");
+    let card = cx
+        .debug_bounds("explain-card")
+        .expect("the card is painted");
     app.update_in(cx, |app, _w, _cx| {
-        assert!(app.explain_scroll.max_offset().y > px(0.), "the body has more to show");
+        assert!(
+            app.explain_scroll.max_offset().y > px(0.),
+            "the body has more to show"
+        );
         assert_eq!(app.explain_scroll.offset().y, px(0.));
     });
 
@@ -3593,7 +3634,9 @@ async fn ask_sends_the_question_with_the_selection(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
-    let source = app.read_with(cx, |app, _| app.editor.active_tab().unwrap().buffer.to_string());
+    let source = app.read_with(cx, |app, _| {
+        app.editor.active_tab().unwrap().buffer.to_string()
+    });
 
     app.update_in(cx, |app, _w, cx| {
         select_bytes(app, 17..31);
@@ -3601,7 +3644,10 @@ async fn ask_sends_the_question_with_the_selection(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("cmd-k");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("ask-popup").is_some(), "the prompt must paint");
+    assert!(
+        cx.debug_bounds("ask-popup").is_some(),
+        "the prompt must paint"
+    );
 
     cx.simulate_input("can alpha be const");
     cx.simulate_keystrokes("tab");
@@ -3619,7 +3665,10 @@ async fn ask_sends_the_question_with_the_selection(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
     assert!(cx.debug_bounds("ask-popup").is_none());
-    assert!(cx.debug_bounds("explain-card").is_some(), "the answer uses the card");
+    assert!(
+        cx.debug_bounds("explain-card").is_some(),
+        "the answer uses the card"
+    );
     app.update_in(cx, |app, _w, cx| {
         assert!(app.ask.is_none());
         let c = app.explain.as_ref().expect("a card was opened");
@@ -3707,7 +3756,10 @@ async fn ask_follow_up_continues_the_conversation(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("cmd-k");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("ask-follow-up").is_some(), "the field is in the card");
+    assert!(
+        cx.debug_bounds("ask-follow-up").is_some(),
+        "the field is in the card"
+    );
     assert!(cx.debug_bounds("ask-popup").is_none(), "no second card");
     cx.simulate_input("and beta?");
     cx.run_until_parked();
@@ -3886,8 +3938,14 @@ async fn the_answer_card_opens_its_session_in_a_new_terminal_tab(cx: &mut TestAp
             format!("cat {path}; /bin/echo --model opus --append-system-prompt-file {path}")
         );
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains("--- selection ---\nint alpha = 1;\n"), "{text}");
-        assert!(text.contains("--- question ---\nwhat is alpha?\n"), "{text}");
+        assert!(
+            text.contains("--- selection ---\nint alpha = 1;\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("--- question ---\nwhat is alpha?\n"),
+            "{text}"
+        );
         assert!(text.contains("--- answer ---\nIt is one."), "{text}");
         assert!(!text.contains('\u{1b}'), "no terminal command goes in");
         let _ = std::fs::remove_file(path);
@@ -3934,12 +3992,18 @@ async fn ask_agent_write_goes_into_the_open_tab(cx: &mut TestAppContext) {
         assert!(!tab.buffer.is_dirty(), "the buffer is equal to the file");
         // The selection was `int alpha = 1;`. It holds the new name now,
         // and not the lines down to the second place.
-        assert_eq!(tab.buffer.text_range(tab.buffer.selection().range()), "int gamma_long = 1;");
+        assert_eq!(
+            tab.buffer.text_range(tab.buffer.selection().range()),
+            "int gamma_long = 1;"
+        );
 
         let c = app.explain.as_ref().unwrap();
         assert_eq!(c.sel_range, 17..36);
         assert_eq!((c.start_row, c.end_row), (1, 1));
-        assert!(!c.stale, "the change is the answer, so the card is not out of date");
+        assert!(
+            !c.stale,
+            "the change is the answer, so the card is not out of date"
+        );
         assert_eq!(c.changed, vec!["main.cpp".to_string()]);
         assert!(c.in_flight(), "a write does not complete the answer");
 
@@ -3947,7 +4011,10 @@ async fn ask_agent_write_goes_into_the_open_tab(cx: &mut TestAppContext) {
         let version = tab.buffer.version();
         // The rename is not a rename of the user: no offer to apply it to
         // the other places.
-        assert!(!app.sync_detect(0), "the sync detector saw the edit of the agent");
+        assert!(
+            !app.sync_detect(0),
+            "the sync detector saw the edit of the agent"
+        );
         app.apply_app_event(AppEvent::ExplainWrote {
             generation,
             path: file.clone(),
@@ -3978,9 +4045,17 @@ async fn ask_agent_write_goes_into_the_open_tab(cx: &mut TestAppContext) {
         let tab = app.editor.active_tab().unwrap();
         assert_eq!(tab.buffer.to_string(), before);
         assert!(tab.buffer.is_dirty());
-        assert_eq!(tab.buffer.selection().range(), 17..31, "the selection is back");
+        assert_eq!(
+            tab.buffer.selection().range(),
+            17..31,
+            "the selection is back"
+        );
     });
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), after, "undo does not write the file");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        after,
+        "undo does not write the file"
+    );
 }
 
 /// A write of the Ask agent to a file whose tab has changes that are not on
@@ -4006,7 +4081,9 @@ async fn ask_agent_write_keeps_a_tab_with_changes(cx: &mut TestAppContext) {
     });
     cx.simulate_input("// mine\n");
     cx.run_until_parked();
-    let typed = app.read_with(cx, |app, _| app.editor.active_tab().unwrap().buffer.to_string());
+    let typed = app.read_with(cx, |app, _| {
+        app.editor.active_tab().unwrap().buffer.to_string()
+    });
     assert!(typed.starts_with("// mine\n"), "{typed}");
 
     std::fs::write(&file, "int main() { return 0; }\n").unwrap();
@@ -4047,7 +4124,9 @@ async fn a_late_agent_write_marks_a_new_card_stale(cx: &mut TestAppContext) {
 
     // A new request on the same selection: the old agent is now stopped,
     // but one of its writes is still in the queue.
-    let after = std::fs::read_to_string(&file).unwrap().replace("alpha = 1", "alpha = 7");
+    let after = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("alpha = 1", "alpha = 7");
     std::fs::write(&file, &after).unwrap();
     app.update_in(cx, |app, _w, cx| {
         app.explain_trigger(cx);
@@ -4078,9 +4157,15 @@ async fn text_in_the_answer_card_can_be_selected_and_copied(cx: &mut TestAppCont
         cx.notify();
     });
     cx.run_until_parked();
-    ask_about_alpha(&app, cx, Some("It declares `alpha`.\n\n```\nint alpha = 1;\n```"));
+    ask_about_alpha(
+        &app,
+        cx,
+        Some("It declares `alpha`.\n\n```\nint alpha = 1;\n```"),
+    );
 
-    let prose = cx.debug_bounds("explain-prose").expect("the answer is painted");
+    let prose = cx
+        .debug_bounds("explain-prose")
+        .expect("the answer is painted");
     let left = gpui::MouseButton::Left;
     let none = Modifiers::default();
     let first_line = prose.origin.y + px(8.);
@@ -4093,7 +4178,10 @@ async fn text_in_the_answer_card_can_be_selected_and_copied(cx: &mut TestAppCont
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         // The copy has the text and not the Markdown marks.
-        assert_eq!(app.explain_select.selected().as_deref(), Some("It declares alpha."));
+        assert_eq!(
+            app.explain_select.selected().as_deref(),
+            Some("It declares alpha.")
+        );
     });
     cx.simulate_keystrokes("cmd-c");
     assert_eq!(
@@ -4103,8 +4191,16 @@ async fn text_in_the_answer_card_can_be_selected_and_copied(cx: &mut TestAppCont
 
     // A drag down into the code block takes the break between the blocks.
     cx.simulate_mouse_down(point(prose.origin.x, first_line), left, none);
-    cx.simulate_mouse_move(point(prose.right() - px(12.), prose.bottom() - px(14.)), left, none);
-    cx.simulate_mouse_up(point(prose.right() - px(12.), prose.bottom() - px(14.)), left, none);
+    cx.simulate_mouse_move(
+        point(prose.right() - px(12.), prose.bottom() - px(14.)),
+        left,
+        none,
+    );
+    cx.simulate_mouse_up(
+        point(prose.right() - px(12.), prose.bottom() - px(14.)),
+        left,
+        none,
+    );
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         assert_eq!(
@@ -4133,7 +4229,10 @@ async fn text_in_the_answer_card_can_be_selected_and_copied(cx: &mut TestAppCont
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert_eq!(app.explain_select.selected(), None));
     cx.simulate_keystrokes("cmd-c");
-    let copied = cx.read_from_clipboard().and_then(|i| i.text()).unwrap_or_default();
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|i| i.text())
+        .unwrap_or_default();
     assert!(copied.starts_with("int alpha = 1"), "{copied}");
 }
 
@@ -6634,10 +6733,7 @@ fn term_snapshot(cols: usize, rows: usize) -> jade_term::GridSnapshot {
 /// The grid geometry the panel's resize canvas last derived (what the engine
 /// would be told), unpacked to `(cols, rows)`.
 fn term_fit(app: &JadeApp) -> (usize, usize) {
-    let packed = app
-        .term_last_size
-        .load(std::sync::atomic::Ordering::Relaxed);
-    ((packed >> 16) as usize, (packed & 0xffff) as usize)
+    app.terms[0].fitted()
 }
 
 /// Replace the synthetic terminal's snapshot with one that fits the grid the
@@ -6688,8 +6784,8 @@ fn term_open(app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext, file
             app.term.destroy(id);
         }
         app.terms.clear();
-        app.terms.push(TermSession::new(99, "jade-ide".into(), 0));
-        app.term_index = 0;
+        app.term_tabs.clear();
+        app.add_term_tab(TermSession::new(99, "jade-ide".into()));
         app.bottom_view = crate::app::BottomView::Terminal;
         app.output_visible = true;
         cx.notify();
@@ -7053,6 +7149,360 @@ async fn terminal_click_runs_and_sensitive_needs_a_double_click(cx: &mut TestApp
     let plan = crate::panels::term_run::run_plan("git status", true, RunTarget::NewTab);
     assert_eq!(plan.stages, vec![b"git status".to_vec(), b"\r".to_vec()]);
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bounds of the pane of terminal `id`, or `None` when it is not on
+/// screen.
+fn term_pane(
+    cx: &mut gpui::VisualTestContext,
+    id: jade_term::TermId,
+) -> Option<gpui::Bounds<gpui::Pixels>> {
+    cx.debug_bounds(Box::leak(format!("term-pane-{id}").into_boxed_str()))
+}
+
+/// Give each terminal on screen a snapshot that fits its pane, as the engine
+/// does after a resize.
+fn term_refit_panes(app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext) {
+    app.update_in(cx, |app, _w, cx| {
+        for i in 0..app.terms.len() {
+            if app.term_on_screen(app.terms[i].id) {
+                let (cols, rows) = app.terms[i].fitted();
+                app.terms[i].snapshot = Some(term_snapshot(cols, rows));
+            }
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+}
+
+/// A press at `at` with the click count `count`, and its release at `to`.
+fn term_press(
+    cx: &mut gpui::VisualTestContext,
+    at: gpui::Point<gpui::Pixels>,
+    to: gpui::Point<gpui::Pixels>,
+    count: usize,
+) {
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: at,
+        modifiers: Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: count,
+        first_mouse: false,
+    });
+    if to != at {
+        cx.simulate_mouse_move(to, gpui::MouseButton::Left, Modifiers::default());
+    }
+    cx.simulate_event(gpui::MouseUpEvent {
+        position: to,
+        modifiers: Modifiers::default(),
+        button: gpui::MouseButton::Left,
+        click_count: count,
+    });
+    cx.run_until_parked();
+}
+
+/// Two panes in one tab: each has its own size, scrollback, and selection. A
+/// press gives a pane the keyboard and does nothing more, the wheel moves the
+/// pane under the pointer, and the divider moves space between the two.
+#[gpui::test]
+async fn terminal_panes_take_the_pointer_one_by_one(cx: &mut TestAppContext) {
+    use crate::panels::terminal_panel::{TermSession, CELL_H};
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    term_open(&app, cx, &file);
+    app.update_in(cx, |app, _w, cx| {
+        app.bottom_height = 900.;
+        app.add_term_pane(
+            99,
+            gpui::Axis::Horizontal,
+            TermSession::new(100, "right".into()),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    term_refit_panes(&app, cx);
+
+    // One tab, two panes side by side that fill the body with the divider.
+    let body = cx.debug_bounds("terminal-body").expect("the body");
+    let left = term_pane(cx, 99).expect("the left pane");
+    let right = term_pane(cx, 100).expect("the right pane");
+    assert_eq!(left.origin, body.origin);
+    assert_eq!(left.size, right.size);
+    assert_eq!(left.size.height, body.size.height);
+    assert_eq!(right.origin.x, left.right() + px(6.));
+    assert_eq!(right.right(), body.right());
+    let active = |app: &JadeApp| app.active_term().map(|s| s.id);
+    let rows = app.read_with(cx, |app, _| {
+        assert_eq!((app.term_tabs.len(), app.terms.len()), (1, 2));
+        assert_eq!(active(app), Some(100), "a new pane has the keyboard");
+        assert_eq!(app.terms[0].fitted(), app.terms[1].fitted());
+        app.terms[0].fitted().1
+    });
+
+    // The first press on a command of the other pane only goes to that pane.
+    // No hand and no run mark before that: the click there runs nothing.
+    let command = term_point(left, term_display_row(2, rows, 0).unwrap());
+    cx.simulate_mouse_move(command, None, Modifiers::default());
+    assert!(cx.debug_bounds("term-run-mark").is_none());
+    term_press(cx, command, command, 1);
+    app.read_with(cx, |app, _| {
+        assert_eq!(active(app), Some(99));
+        assert!(
+            app.term_last_run.is_none(),
+            "the click only moved the focus"
+        );
+        assert!(app.terms[0].sel.is_none());
+    });
+    term_press(cx, command, command, 1);
+    app.update_in(cx, |app, _w, _cx| {
+        assert!(app.term_last_run.take().is_some(), "now the click runs it");
+    });
+
+    // A drag that leaves its pane selects to the edge of that pane.
+    let from = term_point(right, 3);
+    term_press(cx, from, term_point(left, 5), 1);
+    app.read_with(cx, |app, _| {
+        assert_eq!(active(app), Some(100));
+        let sel = app.terms[1].sel.expect("a selection in the right pane");
+        assert_eq!(sel.head.1, 0, "clamped to the first column");
+        assert_eq!(sel.head.0, sel.anchor.0 + 2);
+        assert!(app.terms[0].sel.is_none(), "nothing in the left pane");
+        assert!(app.term_last_run.is_none());
+    });
+
+    // The wheel moves the pane under the pointer, and not the keyboard.
+    app.update_in(cx, |app, _w, cx| {
+        app.bottom_height = 300.;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    term_refit_panes(&app, cx);
+    let left = term_pane(cx, 99).unwrap();
+    cx.simulate_event(wheel(left.center(), 0., 3. * CELL_H));
+    app.read_with(cx, |app, _| {
+        assert_eq!((app.terms[0].scroll_back, app.terms[1].scroll_back), (3, 0));
+        assert_eq!(active(app), Some(100));
+    });
+
+    // The divider: a drag moves it with the pointer, and a double click puts
+    // it back in the middle.
+    let divider = cx.debug_bounds("term-divider-0").expect("the divider");
+    let at = divider.center();
+    term_press(cx, at, point(at.x + px(100.), at.y), 1);
+    let wide = term_pane(cx, 99).unwrap().size.width;
+    assert!(
+        (f32::from(wide - left.size.width) - 100.).abs() < 0.5,
+        "{wide:?}"
+    );
+    app.read_with(cx, |app, _| {
+        assert!(app.term_divider.is_none(), "the release ends the drag");
+        assert!(app.terms[0].fitted().0 > app.terms[1].fitted().0);
+        assert_eq!(active(app), Some(100), "a drag does not move the keyboard");
+    });
+    let at = cx.debug_bounds("term-divider-0").unwrap().center();
+    term_press(cx, at, at, 2);
+    assert_eq!(term_pane(cx, 99).unwrap().size, left.size);
+
+    // Zoom shows one pane. The hidden one only marks that it wrote.
+    app.update_in(cx, |app, _w, cx| {
+        app.toggle_term_zoom();
+        app.apply_app_event(crate::app::AppEvent::Term(jade_term::TermEvent::Damaged {
+            id: 99,
+        }));
+        assert!(app.terms[0].activity && app.terms[0].snapshot.is_some());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(term_pane(cx, 99), None);
+    let zoomed = term_pane(cx, 100).unwrap();
+    assert_eq!(zoomed.size.width, body.size.width);
+    app.update_in(cx, |app, _w, _cx| {
+        app.toggle_term_zoom();
+        assert!(!app.terms[0].activity, "back on screen");
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The shortcuts of the terminal, with real shells: a split, the way from pane
+/// to pane and from tab to tab, the zoom, the move of a divider, and the close
+/// of a pane and of a tab. No shortcut gets to the window root.
+#[gpui::test]
+async fn terminal_shortcuts_split_move_zoom_and_close(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    term_open(&app, cx, &file);
+    app.update_in(cx, |app, _w, cx| {
+        app.bottom_height = 500.;
+        // The window root has ⌘1 for the first editor pane.
+        app.split_pane();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let first = term_pane(cx, 99).unwrap();
+    term_press(cx, first.center(), first.center(), 1);
+    let state = |app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            let panes: Vec<Vec<_>> = app.term_tabs.iter().map(|t| t.panes()).collect();
+            (panes, app.active_term().unwrap().id)
+        })
+    };
+    let press = |cx: &mut gpui::VisualTestContext, keys: &str| {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    };
+
+    // 99 | b, then b / c.
+    press(cx, "cmd-d");
+    let (_, b) = state(&app, cx);
+    press(cx, "cmd-shift-d");
+    let (panes, c) = state(&app, cx);
+    assert_eq!(panes, [vec![99, b, c]], "one tab with three panes");
+    assert!(b != 99 && c != 99 && b != c);
+    let (pa, pb, pc) = (
+        term_pane(cx, 99).unwrap(),
+        term_pane(cx, b).unwrap(),
+        term_pane(cx, c).unwrap(),
+    );
+    assert!(pb.left() > pa.right() && pc.left() == pb.left());
+    assert!(pc.top() > pb.bottom() && pc.bottom() == pa.bottom());
+    app.read_with(cx, |app, _| {
+        assert!(
+            app.panes.iter().all(|p| p.md_rendered),
+            "⌘⇧D did not get to the root"
+        );
+        assert_eq!(app.term_tabs[0].front, c);
+    });
+
+    // From side to side, and around in reading order.
+    for (keys, to) in [
+        ("cmd-alt-up", b),
+        ("cmd-alt-up", b),
+        ("cmd-alt-left", 99),
+        ("cmd-alt-right", b),
+        ("cmd-]", c),
+        ("cmd-]", 99),
+        ("cmd-[", c),
+    ] {
+        press(cx, keys);
+        assert_eq!(state(&app, cx).1, to, "{keys}");
+    }
+
+    // A second tab. ⌘⌥← at the edge, ⌘⇧], and ⌘1 come back to the pane that
+    // had the keyboard, and the editor keeps its own front pane.
+    press(cx, "cmd-t");
+    let (panes, d) = state(&app, cx);
+    assert_eq!(panes, [vec![99, b, c], vec![d]]);
+    assert_eq!(
+        term_pane(cx, 99),
+        None,
+        "the first tab is in the background"
+    );
+    for (keys, to) in [
+        ("cmd-alt-left", c),
+        ("cmd-alt-right", d),
+        ("cmd-}", c),
+        ("cmd-{", d),
+        ("cmd-1", c),
+        ("cmd-9", d),
+        ("cmd-1", c),
+    ] {
+        press(cx, keys);
+        assert_eq!(state(&app, cx).1, to, "{keys}");
+    }
+    app.read_with(cx, |app, _| assert_eq!(app.focused_pane(), 1));
+
+    // The zoom follows the keyboard, and a split shows all panes again.
+    press(cx, "cmd-shift-enter");
+    assert!(term_pane(cx, b).is_none() && term_pane(cx, c).is_some());
+    press(cx, "cmd-[");
+    assert!(term_pane(cx, b).is_some() && term_pane(cx, c).is_none());
+    press(cx, "cmd-shift-enter");
+    assert_eq!(term_pane(cx, b), Some(pb));
+
+    // The divider of the pane moves one step: here, the left one.
+    press(cx, "cmd-ctrl-left");
+    let moved = term_pane(cx, b).unwrap();
+    assert!((f32::from(pb.left() - moved.left()) - 20.).abs() < 0.5);
+    press(cx, "cmd-ctrl-down");
+    let moved = term_pane(cx, b).unwrap();
+    assert!((f32::from(moved.bottom() - pb.bottom()) - 20.).abs() < 0.5);
+
+    // ⌘W closes one pane, and its neighbor gets the space and the keyboard.
+    press(cx, "cmd-w");
+    assert_eq!(state(&app, cx), (vec![vec![99, c], vec![d]], c));
+    assert_eq!(term_pane(cx, c).unwrap().size.height, pa.size.height);
+    // ⌘⌥W closes the tab, and the last tab hides the strip.
+    press(cx, "cmd-alt-w");
+    assert_eq!(state(&app, cx), (vec![vec![d]], d));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.terms.len(), 1);
+        assert!([99, b, c].iter().all(|id| !app.term.contains(*id)));
+    });
+    press(cx, "cmd-w");
+    app.read_with(cx, |app, _| {
+        assert!(app.terms.is_empty() && app.term_tabs.is_empty());
+        assert!(app.bottom_closing);
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The buttons of the header act on the pane that has the keyboard. The zoom
+/// and the close button come with the second pane. A middle click on a segment
+/// of the bar closes that tab with all its panes, and the tab on screen stays.
+#[gpui::test]
+async fn terminal_header_buttons_manage_the_panes(cx: &mut TestAppContext) {
+    let (dir, file) = test_workspace();
+    let (deps, app_rx) = test_deps(dir.clone());
+    let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
+    term_open(&app, cx, &file);
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let at = cx
+            .debug_bounds(id)
+            .unwrap_or_else(|| panic!("{id}"))
+            .center();
+        cx.simulate_click(at, Modifiers::default());
+        cx.run_until_parked();
+    };
+    assert!(cx.debug_bounds("term-zoom").is_none());
+    assert!(cx.debug_bounds("term-close-pane").is_none());
+    click(cx, "term-split-right");
+    click(cx, "term-split-down");
+    let last = app.update_in(cx, |app, window, _cx| {
+        assert_eq!((app.term_tabs.len(), app.terms.len()), (1, 3));
+        assert!(app.term_focus.as_ref().unwrap().is_focused(window));
+        app.active_term().unwrap().id
+    });
+
+    // At this height no pane below fits a second time.
+    click(cx, "term-split-down");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.terms.len(), 3, "the pane is too small to split");
+        assert!(app.toasts.iter().any(|t| t.message.contains("too small")));
+    });
+
+    click(cx, "term-zoom");
+    assert_eq!(
+        term_pane(cx, last).unwrap().size,
+        cx.debug_bounds("terminal-body").unwrap().size
+    );
+    click(cx, "term-close-pane");
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.terms.len(), 2);
+        assert!(!app.term.contains(last));
+        assert!(!app.term_tabs[0].zoomed, "the other panes are back");
+    });
+
+    click(cx, "term-new");
+    let segment = cx.debug_bounds("term-seg-0").expect("the bar").center();
+    cx.simulate_mouse_down(segment, gpui::MouseButton::Middle, Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!((app.term_tabs.len(), app.terms.len()), (1, 1));
+        assert!(app.output_visible && !app.bottom_closing);
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -7695,7 +8145,10 @@ async fn edit_journal_records_typing_copy_paste_and_save(cx: &mut TestAppContext
     cx.run_until_parked();
 
     let saved = std::fs::read_to_string(&file).unwrap();
-    assert!(saved.ends_with("// x\n    int alpha = 1;\n"), "saved: {saved:?}");
+    assert!(
+        saved.ends_with("// x\n    int alpha = 1;\n"),
+        "saved: {saved:?}"
+    );
     app.update_in(cx, |app, _w, _cx| app.journal.flush());
 
     // One session file under the workspace's `.jade/journal/`.
@@ -7742,7 +8195,6 @@ async fn edit_journal_records_typing_copy_paste_and_save(cx: &mut TestAppContext
     assert_eq!(save["h"], hash);
 }
 
-
 // ── Project log (docs/project-log.md) ───────────────────────────────────────
 
 fn log_draft(app: &JadeApp, reply: Option<&str>) -> crate::app::AppEvent {
@@ -7760,7 +8212,11 @@ fn log_composed(app: &JadeApp, reply: Option<&str>) -> crate::app::AppEvent {
 }
 
 fn log_type(app: &mut JadeApp, words: &str) {
-    app.log.note.as_mut().expect("the field is open").replace(None, words);
+    app.log
+        .note
+        .as_mut()
+        .expect("the field is open")
+        .replace(None, words);
 }
 
 const DRAFT: &str = r#"{"useful":true,"kind":"Solution","title":"KV cache reused stale offsets","body":"The offsets were not reset. Now each prompt resets them.","output":true}"#;
@@ -7807,15 +8263,27 @@ fn log_records_only_on_request_and_enter_sends_the_draft() {
     assert!(app.log.context().unwrap().output.contains("expected ';'"));
     app.apply_app_event(log_draft(&app, Some(DRAFT)));
     assert!(matches!(app.log.draft, DraftState::Ready(_)));
-    assert_eq!(app.log.note.as_ref().unwrap().kind(), Kind::Solution, "the draft sets the kind");
+    assert_eq!(
+        app.log.note.as_ref().unwrap().kind(),
+        Kind::Solution,
+        "the draft sets the kind"
+    );
 
     app.note_save();
     assert!(app.log.note.is_none());
     let pages = app.log.pending_pages();
     assert_eq!(pages.len(), 1);
     assert_eq!(pages[0].title, "KV cache reused stale offsets");
-    assert_eq!((pages[0].kind, pages[0].status), (Kind::Solution, Some(Status::Solved)));
-    assert!(pages[0].sections.contains(&Section::Heading("Output".into())), "the draft asked for the output");
+    assert_eq!(
+        (pages[0].kind, pages[0].status),
+        (Kind::Solution, Some(Status::Solved))
+    );
+    assert!(
+        pages[0]
+            .sections
+            .contains(&Section::Heading("Output".into())),
+        "the draft asked for the output"
+    );
 }
 
 /// Words change the draft: the model writes the final entry from both. The
@@ -7835,7 +8303,10 @@ fn log_words_change_the_draft() {
     log_type(&mut app, "it was the warmup, not the cache");
     app.note_save();
     assert!(app.log.note.is_none(), "the field closes at once");
-    assert!(app.log.pending_pages().is_empty(), "the entry waits for the model");
+    assert!(
+        app.log.pending_pages().is_empty(),
+        "the entry waits for the model"
+    );
     app.apply_app_event(log_composed(
         &app,
         Some(r#"{"useful":true,"kind":"Solution","title":"Warmup made the loss NaN","body":"b","output":false}"#),
@@ -7856,7 +8327,9 @@ fn log_words_change_the_draft() {
     assert_eq!(pages.len(), 2);
     assert_eq!(pages[1].title, "KV cache reused stale offsets");
     assert_eq!(pages[1].kind, Kind::Milestone);
-    assert!(matches!(&pages[1].sections[0], Section::Text(t) if t.ends_with("still open on the GPU path")));
+    assert!(
+        matches!(&pages[1].sections[0], Section::Text(t) if t.ends_with("still open on the GPU path"))
+    );
 
     // A late draft for a closed field goes nowhere.
     app.apply_app_event(log_draft(&app, Some(DRAFT)));
@@ -7880,7 +8353,10 @@ fn log_words_alone_are_the_note() {
     app.toggle_note();
     assert_eq!(app.log.draft, DraftState::Nothing);
     app.note_save();
-    assert!(app.log.note.is_some(), "Enter with nothing to send does nothing");
+    assert!(
+        app.log.note.is_some(),
+        "Enter with nothing to send does nothing"
+    );
     log_type(&mut app, "um first token out\nwith the KV cache");
     app.note_save();
     app.apply_app_event(log_composed(
@@ -7889,14 +8365,20 @@ fn log_words_alone_are_the_note() {
     ));
     let pages = app.log.pending_pages();
     assert_eq!(pages.len(), 1);
-    assert_eq!((pages[0].kind, pages[0].title.as_str()), (Kind::Milestone, "First token out"));
+    assert_eq!(
+        (pages[0].kind, pages[0].title.as_str()),
+        (Kind::Milestone, "First token out")
+    );
     assert_eq!(pages[0].files, vec!["main.cpp".to_string()]);
 
     // The model answers that it sees nothing: the same state.
     app.status_line("ok");
     app.toggle_note();
     assert_eq!(app.log.draft, DraftState::Writing);
-    app.apply_app_event(log_draft(&app, Some(r#"{"useful":false,"title":"","body":""}"#)));
+    app.apply_app_event(log_draft(
+        &app,
+        Some(r#"{"useful":false,"title":"","body":""}"#),
+    ));
     assert_eq!(app.log.draft, DraftState::Nothing);
     app.close_note();
 
@@ -7907,7 +8389,10 @@ fn log_words_alone_are_the_note() {
     app.note_save();
     let pages = app.log.pending_pages();
     assert_eq!(pages.len(), 2);
-    assert_eq!((pages[1].kind, pages[1].title.as_str()), (Kind::Note, "check the sampler"));
+    assert_eq!(
+        (pages[1].kind, pages[1].title.as_str()),
+        (Kind::Note, "check the sampler")
+    );
 }
 
 /// Enter before the draft is there sends the draft when it comes. If no
@@ -7976,8 +8461,15 @@ fn log_context_is_the_diff_and_the_session_since_the_last_entry() {
 
     // The first entry: the work that is not committed, and the one turn.
     app.toggle_note();
-    let ctx = app.log.context().expect("git runs in place under test").clone();
-    assert_eq!(ctx.diff.as_ref().map(|d| d.files.clone()), Some(vec!["main.cpp".to_string()]));
+    let ctx = app
+        .log
+        .context()
+        .expect("git runs in place under test")
+        .clone();
+    assert_eq!(
+        ctx.diff.as_ref().map(|d| d.files.clone()),
+        Some(vec!["main.cpp".to_string()])
+    );
     assert_eq!(ctx.turns.len(), 1);
     assert_eq!(ctx.turns[0].reply, "The learning rate is not scaled.");
     app.apply_app_event(log_draft(&app, Some(DRAFT)));
@@ -7985,7 +8477,10 @@ fn log_context_is_the_diff_and_the_session_since_the_last_entry() {
     let pages = app.log.pending_pages();
     assert_eq!(pages[0].files, vec!["main.cpp".to_string()]);
     assert_eq!(pages[0].commit, ctx.checkpoint);
-    assert!(pages[0].sections.iter().any(|s| matches!(s, jade_log::Section::Code { lang, .. } if lang == "diff")));
+    assert!(pages[0]
+        .sections
+        .iter()
+        .any(|s| matches!(s, jade_log::Section::Code { lang, .. } if lang == "diff")));
 
     // The next field starts from that checkpoint: nothing changed since.
     app.output.clear();
@@ -8012,7 +8507,10 @@ async fn log_entry_field_takes_dictated_text(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("cmd-l");
     cx.run_until_parked();
-    assert!(cx.debug_bounds("note-popup").is_some(), "the field is on screen");
+    assert!(
+        cx.debug_bounds("note-popup").is_some(),
+        "the field is on screen"
+    );
     assert!(cx.debug_bounds("note-draft").is_none(), "no draft yet");
     app.update_in(cx, |app, _window, cx| {
         let draft = log_draft(app, Some(DRAFT));
@@ -8020,7 +8518,10 @@ async fn log_entry_field_takes_dictated_text(cx: &mut TestAppContext) {
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("note-draft").is_some(), "the draft is on screen");
+    assert!(
+        cx.debug_bounds("note-draft").is_some(),
+        "the draft is on screen"
+    );
 
     cx.simulate_input("it was the warmup");
     cx.simulate_keystrokes("shift-enter");
@@ -8030,7 +8531,11 @@ async fn log_entry_field_takes_dictated_text(cx: &mut TestAppContext) {
     app.read_with(cx, |app, _| {
         let note = app.log.note.as_ref().expect("the field is open");
         assert_eq!(note.text, "it was the warmup\nnot the cache");
-        assert_eq!(note.kind(), jade_log::Kind::Milestone, "Tab moves from the kind of the draft");
+        assert_eq!(
+            note.kind(),
+            jade_log::Kind::Milestone,
+            "Tab moves from the kind of the draft"
+        );
         let tab = app.editor.active_tab().unwrap();
         assert_eq!(tab.buffer.to_string(), source, "the editor got none of it");
     });
@@ -8059,7 +8564,10 @@ async fn log_entry_field_takes_dictated_text(cx: &mut TestAppContext) {
     cx.simulate_input("z");
     app.read_with(cx, |app, _| {
         let tab = app.editor.active_tab().unwrap();
-        assert!(tab.buffer.to_string().contains('z'), "typing reaches the editor again");
+        assert!(
+            tab.buffer.to_string().contains('z'),
+            "typing reaches the editor again"
+        );
     });
 }
 
@@ -8176,7 +8684,10 @@ fn python_file_runs_without_a_build_and_its_traceback_marks_the_line() {
     }));
     assert!(!app.running);
     assert_eq!(app.error_line, Some(2));
-    assert!(app.log.pending_pages().is_empty(), "a failed run is not logged");
+    assert!(
+        app.log.pending_pages().is_empty(),
+        "a failed run is not logged"
+    );
 }
 
 /// Run for a Go file is build, then run, and Debug does not apply. A panic
@@ -8201,19 +8712,23 @@ fn go_file_builds_then_runs_and_its_panic_marks_the_line() {
     // Run starts the build. The program starts when the build is done.
     app.action_run();
     assert!(app.building && !app.running, "Run builds first");
-    let done = |id: u64, executable: Option<std::path::PathBuf>| crate::app::AppEvent::GoBuildDone {
-        id,
-        res: jade_build::BuildResult {
-            success: true,
-            executable,
-            errors: Vec::new(),
-            duration: std::time::Duration::from_millis(5),
-            project_root: Some(dir.clone()),
-        },
-    };
+    let done =
+        |id: u64, executable: Option<std::path::PathBuf>| crate::app::AppEvent::GoBuildDone {
+            id,
+            res: jade_build::BuildResult {
+                success: true,
+                executable,
+                errors: Vec::new(),
+                duration: std::time::Duration::from_millis(5),
+                project_root: Some(dir.clone()),
+            },
+        };
     app.apply_app_event(done(app.go_build_id, Some(dir.join("main"))));
     assert!(!app.building);
-    assert!(app.running && app.go_run, "the program starts after the build");
+    assert!(
+        app.running && app.go_run,
+        "the program starts after the build"
+    );
     // The Go program is not the build that Run on a C++ file starts.
     assert!(app.last_build.is_none() && app.go_last_build.is_some());
 
@@ -8252,7 +8767,10 @@ fn go_file_builds_then_runs_and_its_panic_marks_the_line() {
     app.action_stop();
     app.action_run();
     app.apply_app_event(done(stopped, Some(dir.join("main"))));
-    assert!(app.building && !app.running, "the build that Stop cancelled is ignored");
+    assert!(
+        app.building && !app.running,
+        "the build that Stop cancelled is ignored"
+    );
     app.apply_app_event(done(app.go_build_id, Some(dir.join("main"))));
     assert!(app.running);
     app.apply_app_event(run_done(0, None));
@@ -8264,8 +8782,14 @@ fn go_file_builds_then_runs_and_its_panic_marks_the_line() {
     app.action_run();
     app.apply_app_event(done(app.go_build_id, Some(dir.join("main.test"))));
     assert!(app.running);
-    for line in ["--- FAIL: TestMain (0.00s)\n", "    main_test.go:7: bad\n", "    main_test.go:9: worse\n"] {
-        app.apply_app_event(crate::app::AppEvent::Run(jade_build::RunEvent::Output(line.to_string())));
+    for line in [
+        "--- FAIL: TestMain (0.00s)\n",
+        "    main_test.go:7: bad\n",
+        "    main_test.go:9: worse\n",
+    ] {
+        app.apply_app_event(crate::app::AppEvent::Run(jade_build::RunEvent::Output(
+            line.to_string(),
+        )));
     }
     app.apply_app_event(run_done(1, None));
     assert_eq!(app.error_line, Some(7));
@@ -8283,7 +8807,10 @@ async fn log_settings_are_saved_to_the_project_directory(cx: &mut TestAppContext
         cx.notify();
     });
     cx.run_until_parked();
-    assert!(cx.debug_bounds("log-settings").is_some(), "the menu is on screen");
+    assert!(
+        cx.debug_bounds("log-settings").is_some(),
+        "the menu is on screen"
+    );
     let source = std::fs::read_to_string(&file).unwrap();
 
     // The URL field has the keys at once, because it is empty. Paste, Enter.
@@ -8292,7 +8819,8 @@ async fn log_settings_are_saved_to_the_project_directory(cx: &mut TestAppContext
     cx.simulate_keystrokes("cmd-v enter");
     cx.run_until_parked();
     let saved = || {
-        let text = std::fs::read_to_string(crate::log_prefs::LogPrefs::workspace_path(&dir)).unwrap();
+        let text =
+            std::fs::read_to_string(crate::log_prefs::LogPrefs::workspace_path(&dir)).unwrap();
         serde_json::from_str::<serde_json::Value>(&text).unwrap()
     };
     assert_eq!(saved()["notionUrl"], url);
@@ -8305,7 +8833,11 @@ async fn log_settings_are_saved_to_the_project_directory(cx: &mut TestAppContext
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         assert!(app.log.has_token());
-        assert_eq!(app.log.settings.as_ref().unwrap().token, "", "the field is cleared");
+        assert_eq!(
+            app.log.settings.as_ref().unwrap().token,
+            "",
+            "the field is cleared"
+        );
     });
     assert!(!saved().to_string().contains("ntn_1"));
 
@@ -8354,7 +8886,11 @@ async fn a_pasted_picture_becomes_an_inline_embed(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-v");
     cx.run_until_parked();
 
-    let name = file.file_name().unwrap().to_string_lossy().replace('.', "-");
+    let name = file
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .replace('.', "-");
     let saved = dir.join(format!("docs/img/{name}-1.png"));
     assert_eq!(std::fs::read(&saved).unwrap(), png);
     app.read_with(cx, |app, _| {
@@ -8365,7 +8901,9 @@ async fn a_pasted_picture_becomes_an_inline_embed(cx: &mut TestAppContext) {
         assert_eq!(tab.display_rows().len(), lines + 1 + 4);
     });
 
-    let toggle = cx.debug_bounds("embed-toggle-0").expect("the embed chevron");
+    let toggle = cx
+        .debug_bounds("embed-toggle-0")
+        .expect("the embed chevron");
     cx.simulate_click(toggle.center(), Modifiers::default());
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
@@ -8393,7 +8931,14 @@ fn history_git(dir: &std::path::Path, time: i64, args: &[&str]) {
     let ok = std::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(args)
         .env("GIT_AUTHOR_DATE", &date)
         .env("GIT_COMMITTER_DATE", &date)
@@ -8414,7 +8959,11 @@ fn history_workspace() -> (PathBuf, PathBuf) {
     history_git(&dir, now, &["add", "main.cpp"]);
     history_git(&dir, now - 3 * 86_400, &["commit", "-q", "-m", "start"]);
     std::fs::write(&file, HISTORY_V2).unwrap();
-    history_git(&dir, now - 120, &["commit", "-q", "-a", "-m", "rename beta"]);
+    history_git(
+        &dir,
+        now - 120,
+        &["commit", "-q", "-a", "-m", "rename beta"],
+    );
     std::fs::write(&file, HISTORY_V3).unwrap();
     history_git(&dir, now - 60, &["commit", "-q", "-a", "-m", "add delta"]);
     (dir, file)
@@ -8440,7 +8989,9 @@ fn history_window<'a>(
 }
 
 fn buffer_text(app: &gpui::Entity<JadeApp>, cx: &mut gpui::VisualTestContext) -> String {
-    app.read_with(cx, |app, _| app.editor.active_tab().unwrap().buffer.to_string())
+    app.read_with(cx, |app, _| {
+        app.editor.active_tab().unwrap().buffer.to_string()
+    })
 }
 
 /// ⌘⇧H puts the history in place of the editor. With no work that is not
@@ -8460,7 +9011,11 @@ async fn history_opens_and_steps_through_the_versions(cx: &mut TestAppContext) {
         let h = &app.history;
         let subjects: Vec<&str> = h.versions().iter().map(|v| v.subject.as_str()).collect();
         assert_eq!(subjects, vec!["add delta", "rename beta", "start"]);
-        assert_eq!(h.pick, Pick::Version(0), "a clean file opens on the last version");
+        assert_eq!(
+            h.pick,
+            Pick::Version(0),
+            "a clean file opens on the last version"
+        );
         let view = h.view.as_ref().expect("the diff is ready");
         assert_eq!((view.added, view.removed, view.live), (1, 0, false));
         assert_eq!(h.working, (0, 0));
@@ -8469,15 +9024,39 @@ async fn history_opens_and_steps_through_the_versions(cx: &mut TestAppContext) {
         assert_eq!(counts, vec![(1, 0), (2, 2), (5, 0)]);
         // The rail: the editor text, then the versions under at least two days.
         assert_eq!(h.entries[0], Entry::Working);
-        assert!(h.entries.iter().filter(|e| matches!(e, Entry::Day(_))).count() >= 2);
-        assert_eq!(h.entries.iter().filter(|e| matches!(e, Entry::Version(_))).count(), 3);
-        let focused = app.editor_focus.as_ref().is_some_and(|f| f.is_focused(window));
+        assert!(
+            h.entries
+                .iter()
+                .filter(|e| matches!(e, Entry::Day(_)))
+                .count()
+                >= 2
+        );
+        assert_eq!(
+            h.entries
+                .iter()
+                .filter(|e| matches!(e, Entry::Version(_)))
+                .count(),
+            3
+        );
+        let focused = app
+            .editor_focus
+            .as_ref()
+            .is_some_and(|f| f.is_focused(window));
         assert!(focused, "the view has the keyboard");
     });
-    for id in ["history-strip", "history-entry-now", "history-entry-0", "history-entry-2", "history-map"] {
+    for id in [
+        "history-strip",
+        "history-entry-now",
+        "history-entry-0",
+        "history-entry-2",
+        "history-map",
+    ] {
         assert!(cx.debug_bounds(id).is_some(), "{id} is painted");
     }
-    assert!(cx.debug_bounds("code-cell-0").is_none(), "the editor is not on screen");
+    assert!(
+        cx.debug_bounds("code-cell-0").is_none(),
+        "the editor is not on screen"
+    );
 
     // Left is one version older: "rename beta" changed two rows, and the
     // changed word of each row has a mark.
@@ -8534,7 +9113,9 @@ async fn history_opens_and_steps_through_the_versions(cx: &mut TestAppContext) {
     assert!(app.read_with(cx, |app, _| app.history_active()));
 
     // A click on the rail picks a version.
-    let row = cx.debug_bounds("history-entry-1").expect("the row of version 1");
+    let row = cx
+        .debug_bounds("history-entry-1")
+        .expect("the row of version 1");
     cx.simulate_click(row.center(), Modifiers::default());
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(1)));
@@ -8555,10 +9136,16 @@ async fn history_opens_and_steps_through_the_versions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     app.update_in(cx, |app, window, _cx| {
         assert!(!app.history_active());
-        assert!(app.editor_focus.as_ref().is_some_and(|f| f.is_focused(window)));
+        assert!(app
+            .editor_focus
+            .as_ref()
+            .is_some_and(|f| f.is_focused(window)));
     });
     assert!(cx.debug_bounds("history-strip").is_none());
-    assert!(cx.debug_bounds("code-cell-0").is_some(), "the editor is back");
+    assert!(
+        cx.debug_bounds("code-cell-0").is_some(),
+        "the editor is back"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8568,13 +9155,18 @@ async fn history_opens_and_steps_through_the_versions(cx: &mut TestAppContext) {
 async fn history_restore_puts_the_old_text_in_the_buffer(cx: &mut TestAppContext) {
     use crate::panels::history_view::Pick;
     let (dir, file) = history_workspace();
-    let first = std::fs::read_to_string(&file).unwrap().replace("gamma", "beta").replace("    int delta = 3;\n", "");
+    let first = std::fs::read_to_string(&file)
+        .unwrap()
+        .replace("gamma", "beta")
+        .replace("    int delta = 3;\n", "");
     let (app, cx) = history_window(cx, &dir, &file);
 
     cx.simulate_keystrokes("left left");
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(2)));
-    let restore = cx.debug_bounds("history-restore").expect("the Restore button");
+    let restore = cx
+        .debug_bounds("history-restore")
+        .expect("the Restore button");
     cx.simulate_click(restore.center(), Modifiers::default());
     cx.run_until_parked();
 
@@ -8583,7 +9175,11 @@ async fn history_restore_puts_the_old_text_in_the_buffer(cx: &mut TestAppContext
         assert!(!app.history_active(), "the restore closes the view");
         assert!(app.editor.active_tab().unwrap().buffer.is_dirty());
     });
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), HISTORY_V3, "the disk waits for a save");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        HISTORY_V3,
+        "the disk waits for a save"
+    );
 
     cx.simulate_keystrokes("cmd-z");
     cx.run_until_parked();
@@ -8607,7 +9203,11 @@ async fn history_puts_one_change_back_and_scrubs(cx: &mut TestAppContext) {
 
     app.read_with(cx, |app, _| {
         let h = &app.history;
-        assert_eq!(h.pick, Pick::Working, "work that is not committed comes first");
+        assert_eq!(
+            h.pick,
+            Pick::Working,
+            "work that is not committed comes first"
+        );
         let view = h.view.as_ref().unwrap();
         assert!(view.live);
         assert_eq!((view.hunks.len(), view.added, view.removed), (2, 2, 2));
@@ -8615,7 +9215,9 @@ async fn history_puts_one_change_back_and_scrubs(cx: &mut TestAppContext) {
     });
 
     // Put the second change back: the return row is the old row again.
-    let button = cx.debug_bounds("history-put-back-1").expect("the button of change 1");
+    let button = cx
+        .debug_bounds("history-put-back-1")
+        .expect("the button of change 1");
     cx.simulate_click(button.center(), Modifiers::default());
     cx.run_until_parked();
     let one_left = HISTORY_V3.replace("alpha = 1", "alpha = 10");
@@ -8638,7 +9240,9 @@ async fn history_puts_one_change_back_and_scrubs(cx: &mut TestAppContext) {
 
     // Put the two changes back: the text is the last version again.
     for _ in 0..2 {
-        let button = cx.debug_bounds("history-put-back-0").expect("the button of change 0");
+        let button = cx
+            .debug_bounds("history-put-back-0")
+            .expect("the button of change 0");
         cx.simulate_click(button.center(), Modifiers::default());
         cx.run_until_parked();
     }
@@ -8659,19 +9263,39 @@ async fn history_puts_one_change_back_and_scrubs(cx: &mut TestAppContext) {
     cx.simulate_click(point(slot_x(0), y), Modifiers::default());
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
-        assert_eq!(app.history.pick, Pick::Version(2), "slot 0 is the oldest version");
+        assert_eq!(
+            app.history.pick,
+            Pick::Version(2),
+            "slot 0 is the oldest version"
+        );
         assert!(!app.history.scrub, "the release ends the drag");
     });
 
     // A drag goes through the versions, also below the timeline.
-    cx.simulate_mouse_down(point(slot_x(0), y), gpui::MouseButton::Left, Modifiers::default());
-    cx.simulate_mouse_move(point(slot_x(1), y), gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_down(
+        point(slot_x(0), y),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
+    cx.simulate_mouse_move(
+        point(slot_x(1), y),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(1)));
-    cx.simulate_mouse_move(point(slot_x(2), y + px(200.)), gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(
+        point(slot_x(2), y + px(200.)),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert_eq!(app.history.pick, Pick::Version(0)));
-    cx.simulate_mouse_up(point(slot_x(2), y + px(200.)), gpui::MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(
+        point(slot_x(2), y + px(200.)),
+        gpui::MouseButton::Left,
+        Modifiers::default(),
+    );
     cx.run_until_parked();
     app.read_with(cx, |app, _| assert!(!app.history.scrub));
     let _ = std::fs::remove_dir_all(&dir);
@@ -8700,7 +9324,11 @@ async fn history_folds_jumps_and_replays(cx: &mut TestAppContext) {
     app.read_with(cx, |app, _| {
         let view = app.history.view.as_ref().unwrap();
         assert_eq!(view.hunks.len(), 2);
-        assert_eq!(view.rows.len(), 62, "the whole file, and one more row for each change");
+        assert_eq!(
+            view.rows.len(),
+            62,
+            "the whole file, and one more row for each change"
+        );
         assert_eq!(app.history.hunk_at, Some(0));
     });
 
@@ -8710,7 +9338,13 @@ async fn history_folds_jumps_and_replays(cx: &mut TestAppContext) {
     app.read_with(cx, |app, _| {
         let view = app.history.view.as_ref().unwrap();
         // Three folds, and three rows of context on each side of a change.
-        assert_eq!(view.rows.iter().filter(|r| matches!(r, Row::Gap { .. })).count(), 3);
+        assert_eq!(
+            view.rows
+                .iter()
+                .filter(|r| matches!(r, Row::Gap { .. }))
+                .count(),
+            3
+        );
         assert_eq!(view.rows.len(), 3 + 2 * 8);
         assert_eq!(view.rows[0], Row::Gap { from: 0, count: 7 });
     });
@@ -8734,28 +9368,34 @@ async fn history_folds_jumps_and_replays(cx: &mut TestAppContext) {
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         assert!(app.history.playing);
-        assert_eq!(app.history.pick, Pick::Version(0), "this file has one version");
+        assert_eq!(
+            app.history.pick,
+            Pick::Version(0),
+            "this file has one version"
+        );
     });
-    cx.executor().advance_clock(std::time::Duration::from_millis(950));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(950));
     cx.run_until_parked();
     app.read_with(cx, |app, _| {
         assert_eq!(app.history.pick, Pick::Working);
         assert!(app.history.playing);
     });
-    cx.executor().advance_clock(std::time::Duration::from_millis(950));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(950));
     cx.run_until_parked();
-    app.read_with(cx, |app, _| assert!(!app.history.playing, "the replay stops at the end"));
+    app.read_with(cx, |app, _| {
+        assert!(!app.history.playing, "the replay stops at the end")
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A file with no repo has no versions. The view says so, and shows the
-/// text with no marks. Another tab closes the view.
+/// text with no marks.
 #[gpui::test]
 async fn history_of_a_file_with_no_repo(cx: &mut TestAppContext) {
     use crate::panels::history_view::{Entry, Pick};
     let (dir, file) = test_workspace();
-    let other = dir.join("other.cpp");
-    std::fs::write(&other, "int other;\n").unwrap();
     let (app, cx) = history_window(cx, &dir, &file);
 
     app.read_with(cx, |app, _| {
@@ -8765,18 +9405,135 @@ async fn history_of_a_file_with_no_repo(cx: &mut TestAppContext) {
         assert_eq!(h.pick, Pick::Working);
         let view = h.view.as_ref().unwrap();
         assert!(view.hunks.is_empty() && !view.live);
-        assert!(view.note.is_some_and(|n| n.contains("not in a git repository")));
+        assert!(view
+            .note
+            .is_some_and(|n| n.contains("not in a git repository")));
     });
-    assert!(cx.debug_bounds("history-restore").is_none(), "there is no version to restore");
+    assert!(
+        cx.debug_bounds("history-restore").is_none(),
+        "there is no version to restore"
+    );
     assert!(cx.debug_bounds("history-lens-in").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
+/// The view stays open when another file becomes active, and it shows the
+/// history of that file. A PDF tab shows its pages, and the view comes back
+/// with the next text file. A jump to a line of another file, and the close
+/// of the last tab, close the view.
+#[gpui::test]
+async fn history_follows_the_active_file(cx: &mut TestAppContext) {
+    let (dir, file) = history_workspace();
+    // One commit has the two files, so their newest versions have one sha.
+    let other = dir.join("other.cpp");
+    std::fs::write(&other, "int other;\n").unwrap();
+    std::fs::write(&file, format!("{HISTORY_V3}// end\n")).unwrap();
+    let now = jade_log::time::now_epoch();
+    history_git(&dir, now, &["add", "-A"]);
+    history_git(&dir, now, &["commit", "-q", "-m", "two files"]);
+    let pdf = dir.join("board.pdf");
+    std::fs::write(&pdf, crate::pdf::sample_pdf(&[(200, 100, 0)])).unwrap();
+    let (app, cx) = history_window(cx, &dir, &file);
+
+    let open = |path: &PathBuf, cx: &mut gpui::VisualTestContext| {
+        let path = path.clone();
+        app.update_in(cx, |app, _w, cx| {
+            app.open_file(path);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    // The view is on screen, and its versions and its text are of `path`.
+    let shows = |path: &PathBuf, versions: usize, first: &str, cx: &mut gpui::VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            assert!(app.history_active());
+            assert_eq!(app.history.file.as_ref(), Some(path));
+            assert_eq!(app.history.versions().len(), versions);
+            let view = app.history.view.as_ref().expect("the diff is ready");
+            assert_eq!(view.lines[0].text, first);
+        });
+        assert!(cx.debug_bounds("history-strip").is_some());
+    };
+    shows(&file, 4, "int main() {", cx);
+    app.update_in(cx, |app, _w, _cx| app.history_toggle_fold());
+
+    // A file that opens, then a switch to a tab that is open.
+    open(&other, cx);
+    shows(&other, 1, "int other;", cx);
+    assert!(
+        app.read_with(cx, |app, _| app.history.fold),
+        "\"Changes only\" stays on"
+    );
+    open(&file, cx);
+    shows(&file, 4, "int main() {", cx);
+
+    // The pages of a PDF have no history. The next text file has one.
+    open(&pdf, cx);
+    assert!(!app.read_with(cx, |app, _| app.history_active()));
+    assert!(cx.debug_bounds("history-strip").is_none());
+    assert!(cx.debug_bounds("pdf-view").is_some());
+    open(&other, cx);
+    shows(&other, 1, "int other;", cx);
+
+    // Escape closes the view, and it stays closed for the next file.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    open(&file, cx);
+    assert!(!app.read_with(cx, |app, _| app.history_active()));
+    assert!(cx.debug_bounds("history-strip").is_none());
+
+    // A jump to a line of another file shows the line.
+    cx.simulate_keystrokes("cmd-shift-h");
+    cx.run_until_parked();
+    shows(&file, 4, "int main() {", cx);
     app.update_in(cx, |app, _w, cx| {
-        app.open_file(other.clone());
+        app.open_output_target(other.clone(), 1);
         cx.notify();
     });
     cx.run_until_parked();
-    app.read_with(cx, |app, _| assert!(!app.history_active() && app.history.file.is_none()));
-    assert!(cx.debug_bounds("history-strip").is_none());
+    assert!(!app.read_with(cx, |app, _| app.history.open));
+    assert!(cx.debug_bounds("code-cell-0").is_some());
+
+    // The view closes with the last tab.
+    cx.simulate_keystrokes("cmd-shift-h");
+    cx.run_until_parked();
+    shows(&other, 1, "int other;", cx);
+    app.update_in(cx, |app, _w, cx| {
+        while !app.editor.tabs.is_empty() {
+            app.close_tab(0);
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(!app.read_with(cx, |app, _| app.history.open));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The key of a stored text is the commit, and one commit can have many
+/// files. A diff of the old file that ends late must not give its text to
+/// the new file.
+#[gpui::test]
+async fn history_drops_a_late_text_of_another_file(cx: &mut TestAppContext) {
+    use crate::panels::history_view::{Blob, HistoryEvent, Pick};
+    let (dir, file) = history_workspace();
+    let (app, cx) = history_window(cx, &dir, &file);
+    app.update_in(cx, |app, _w, _cx| {
+        let sha = app.history.versions()[1].sha.clone();
+        let late = Blob {
+            text: "text of another file\n".to_string(),
+            syntax: Vec::new(),
+        };
+        app.on_history_event(HistoryEvent::Diff {
+            gen: 0,
+            file: dir.join("other.cpp"),
+            theme: app.theme.name,
+            fetched: vec![(sha, Arc::new(late))],
+            view: None,
+        });
+        app.history_pick(Pick::Version(1));
+        let view = app.history.view.as_ref().expect("the diff is ready");
+        assert_eq!(view.lines[0].text, "int main() {");
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -8804,7 +9561,11 @@ async fn history_follows_a_change_of_theme(cx: &mut TestAppContext) {
     let (pick, light) = app.read_with(cx, |app, _| keyword(app));
     assert_eq!(pick, Pick::Version(0), "the same version stays on screen");
     assert_ne!(light, dark, "the keyword has the color of the light theme");
-    let expected = crate::highlight::highlight_file(&file, HISTORY_V3, crate::highlight::TokenPalette::jade_light());
+    let expected = crate::highlight::highlight_file(
+        &file,
+        HISTORY_V3,
+        crate::highlight::TokenPalette::jade_light(),
+    );
     assert_eq!(light, expected[0][0].color);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -8824,7 +9585,11 @@ async fn history_wheel_scrubs_the_timeline(cx: &mut TestAppContext) {
 
     cx.simulate_event(wheel(strip.center(), 0., -30.));
     cx.run_until_parked();
-    assert_eq!(pick(&app, cx), Pick::Version(1), "down is one version older");
+    assert_eq!(
+        pick(&app, cx),
+        Pick::Version(1),
+        "down is one version older"
+    );
 
     // Travel that is less than one step waits for more travel.
     cx.simulate_event(wheel(strip.center(), 0., -20.));
@@ -8871,7 +9636,11 @@ async fn pdf_tab_shows_pages_and_flips(cx: &mut TestAppContext) {
         app.open_file(pdf.clone());
         assert!(app.pdf_active(), "a .pdf tab is a page view");
         let tab = app.editor.active_tab().unwrap();
-        assert_eq!(tab.buffer.to_string(), "", "the bytes of a PDF are not text");
+        assert_eq!(
+            tab.buffer.to_string(),
+            "",
+            "the bytes of a PDF are not text"
+        );
         cx.notify();
     });
     pdf_settle(&app, cx);
@@ -8887,14 +9656,23 @@ async fn pdf_tab_shows_pages_and_flips(cx: &mut TestAppContext) {
         assert!(keys.contains(&(0, w, h)), "page 1 at {w} x {h}: {keys:?}");
         assert!(keys.iter().any(|k| k.0 == 1), "page 2 is ready: {keys:?}");
         assert_eq!(keys.len(), 2, "{keys:?}");
-        let focused = app.editor_focus.as_ref().is_some_and(|f| f.is_focused(window));
+        let focused = app
+            .editor_focus
+            .as_ref()
+            .is_some_and(|f| f.is_focused(window));
         assert!(focused, "the page view has the keyboard");
     });
     let view = cx.debug_bounds("pdf-view").expect("the page view");
     let page = cx.debug_bounds("pdf-page").expect("the page");
     // The page is 200 x 100 points. Its box has a 1px line around it.
-    let (w, h) = (f32::from(page.size.width) - 2.0, f32::from(page.size.height) - 2.0);
-    assert!((w / h - 2.0).abs() < 0.02, "the page keeps its shape: {w} x {h}");
+    let (w, h) = (
+        f32::from(page.size.width) - 2.0,
+        f32::from(page.size.height) - 2.0,
+    );
+    assert!(
+        (w / h - 2.0).abs() < 0.02,
+        "the page keeps its shape: {w} x {h}"
+    );
     assert!(
         view.contains(&page.origin) && view.contains(&page.bottom_right()),
         "fit page: the whole page is in the view"
@@ -8927,11 +9705,21 @@ async fn pdf_tab_shows_pages_and_flips(cx: &mut TestAppContext) {
     cx.simulate_click(prev.center(), Modifiers::default());
     assert_eq!(page_of(&app, cx), 0);
     let track = cx.debug_bounds("pdf-track").expect("the track");
-    cx.simulate_click(point(track.right() - px(1.), track.center().y), Modifiers::default());
-    assert_eq!(page_of(&app, cx), 2, "the end of the track is the last page");
+    cx.simulate_click(
+        point(track.right() - px(1.), track.center().y),
+        Modifiers::default(),
+    );
+    assert_eq!(
+        page_of(&app, cx),
+        2,
+        "the end of the track is the last page"
+    );
     cx.simulate_click(track.center(), Modifiers::default());
     assert_eq!(page_of(&app, cx), 1);
-    cx.simulate_click(point(track.left() + px(1.), track.center().y), Modifiers::default());
+    cx.simulate_click(
+        point(track.left() + px(1.), track.center().y),
+        Modifiers::default(),
+    );
     assert_eq!(page_of(&app, cx), 0);
 
     // The wheel: a push down on a page that fits goes to the next page.
@@ -8970,8 +9758,14 @@ async fn pdf_tab_shows_pages_and_flips(cx: &mut TestAppContext) {
     assert_eq!((zoom, page), (PdfZoom::FitWidth, 1));
     let side = crate::panels::pdf_view::MARGIN;
     let room = f32::from(view.size.width) - 2.0 * side;
-    assert!((lay.w - room).abs() <= 1.0, "the page is as wide as the view: {lay:?}");
-    assert!(lay.max_scroll.1 > 200.0, "the page is taller than the view: {lay:?}");
+    assert!(
+        (lay.w - room).abs() <= 1.0,
+        "the page is as wide as the view: {lay:?}"
+    );
+    assert!(
+        lay.max_scroll.1 > 200.0,
+        "the page is taller than the view: {lay:?}"
+    );
     assert_eq!(lay.scroll, (0.0, 0.0));
     let started = |dy: f32| gpui::ScrollWheelEvent {
         touch_phase: gpui::TouchPhase::Started,
@@ -8979,7 +9773,11 @@ async fn pdf_tab_shows_pages_and_flips(cx: &mut TestAppContext) {
     };
     cx.simulate_event(started(-60.));
     let (_, page, lay) = state(&app, cx);
-    assert_eq!((page, lay.scroll.1), (1, 60.0), "the wheel moves in the page");
+    assert_eq!(
+        (page, lay.scroll.1),
+        (1, 60.0),
+        "the wheel moves in the page"
+    );
     cx.simulate_keystrokes("down");
     let (_, page, lay) = state(&app, cx);
     assert_eq!((page, lay.scroll.1), (1, 108.0), "↓ moves in the page");
@@ -9004,7 +9802,11 @@ async fn pdf_tab_shows_pages_and_flips(cx: &mut TestAppContext) {
         app.toggle_history();
         assert!(!app.history_active(), "no text history of a PDF");
     });
-    assert_eq!(std::fs::read(&pdf).unwrap(), bytes, "nothing writes the PDF");
+    assert_eq!(
+        std::fs::read(&pdf).unwrap(),
+        bytes,
+        "nothing writes the PDF"
+    );
 
     // A build writes the file again: the tab shows the new document at the
     // same page.
@@ -9052,7 +9854,11 @@ async fn pdf_tab_shows_pages_and_flips(cx: &mut TestAppContext) {
 async fn pdf_shows_in_a_background_pane(cx: &mut TestAppContext) {
     let (dir, file) = test_workspace();
     let pdf = dir.join("board.pdf");
-    std::fs::write(&pdf, crate::pdf::sample_pdf(&[(200, 100, 0), (200, 100, 0)])).unwrap();
+    std::fs::write(
+        &pdf,
+        crate::pdf::sample_pdf(&[(200, 100, 0), (200, 100, 0)]),
+    )
+    .unwrap();
     let (deps, app_rx) = test_deps(dir.clone());
     let (app, cx) = cx.add_window_view(|_window, cx| JadeApp::new(cx, deps, app_rx));
 
@@ -9070,8 +9876,13 @@ async fn pdf_shows_in_a_background_pane(cx: &mut TestAppContext) {
         assert_eq!(st.page_count(), 2);
         assert!(st.image_keys().iter().any(|k| k.0 == 0), "page 1 is drawn");
     });
-    let page = cx.debug_bounds("pdf-page").expect("the page in the other pane");
-    assert!(cx.debug_bounds("code-cell-0").is_some(), "the code pane has its rows");
+    let page = cx
+        .debug_bounds("pdf-page")
+        .expect("the page in the other pane");
+    assert!(
+        cx.debug_bounds("code-cell-0").is_some(),
+        "the code pane has its rows"
+    );
 
     // Keys go to the code pane, not to the pages.
     cx.simulate_keystrokes("right");

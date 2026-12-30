@@ -16,7 +16,6 @@
 //! is), so it can read the private fields of [`JadeApp`].
 
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -30,7 +29,7 @@ use jade_term::TermId;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{AppEvent, AppMode, BottomView, JadeApp, ToastKind};
-use crate::panels::terminal_panel::{self, TermSession};
+use crate::panels::terminal_panel::TermSession;
 
 /// The title of the terminal tab that runs IDF menuconfig (§3.7).
 pub const CONFIGURE_TITLE: &str = "menuconfig";
@@ -690,21 +689,6 @@ impl JadeApp {
         running
     }
 
-    /// Remove the tab of terminal `id` and keep `term_index` on a valid tab.
-    fn remove_term_session(&mut self, id: TermId) {
-        let Some(i) = self.terms.iter().position(|s| s.id == id) else {
-            return;
-        };
-        self.terms.remove(i);
-        if self.terms.is_empty() {
-            self.term_index = 0;
-        } else if i < self.term_index {
-            self.term_index -= 1;
-        } else if i == self.term_index {
-            self.select_terminal_index(i.min(self.terms.len() - 1));
-        }
-    }
-
     /// Open the serial monitor for `port` in a new terminal tab titled
     /// `monitor <port>` (§3.7 step 4). The new monitor replaces the old one.
     pub fn open_monitor(&mut self, port: &str, command: &MonitorCommand) -> Option<TermId> {
@@ -734,14 +718,7 @@ impl JadeApp {
             .create_with_command(&cwd, &command.program, &command.args, &command.env)
         {
             Ok(id) => {
-                let used: Vec<usize> = self.terms.iter().map(|s| s.color).collect();
-                let color = terminal_panel::next_color(&used, self.theme.series.len());
-                let mut session = TermSession::new(id, title, color);
-                session.snapshot = self.term.snapshot(id);
-                self.terms.push(session);
-                self.term_index = self.terms.len() - 1;
-                // Fit the new PTY to the panel on the next paint.
-                self.term_last_size.store(0, Ordering::Relaxed);
+                self.add_term_tab(TermSession::new(id, title));
                 self.bottom_view = BottomView::Terminal;
                 self.output_visible = true;
                 self.bottom_closing = false;

@@ -201,6 +201,8 @@ pub enum HistoryEvent {
     /// A diff is ready. `view` is None when a side has no text to show.
     Diff {
         gen: u64,
+        /// The file of the texts in `fetched`.
+        file: PathBuf,
         /// The theme of the syntax colors in `fetched`.
         theme: &'static str,
         fetched: Vec<(String, Arc<Blob>)>,
@@ -209,7 +211,11 @@ pub enum HistoryEvent {
 }
 
 pub struct HistoryState {
-    /// The file whose history is on screen. None when the view is closed.
+    /// True from the open of the view to its close. The view follows the
+    /// active tab in that time.
+    pub open: bool,
+    /// The file whose history is on screen. None when the view is closed,
+    /// and while a PDF tab is active.
     pub file: Option<PathBuf>,
     /// The versions. None while the load runs, and for a file with no repo.
     pub history: Option<Arc<FileHistory>>,
@@ -267,6 +273,7 @@ pub struct HistoryState {
 impl HistoryState {
     pub fn new(inline: bool) -> Self {
         HistoryState {
+            open: false,
             file: None,
             history: None,
             loading: false,
@@ -405,6 +412,15 @@ impl HistoryState {
         *self = HistoryState::new(inline);
         self.gen = gen;
         self.play_gen = play_gen;
+    }
+
+    /// Drop the data of the file, for a change to another file. The view
+    /// stays open, and it keeps the choice of "Changes only".
+    fn clear_file(&mut self) {
+        let (open, fold) = (self.open, self.fold);
+        self.reset();
+        self.open = open;
+        self.fold = fold;
     }
 }
 
@@ -670,6 +686,7 @@ fn run_diff(job: DiffJob) -> HistoryEvent {
     });
     HistoryEvent::Diff {
         gen: job.gen,
+        file: job.file,
         theme: job.theme,
         fetched,
         view,
@@ -704,21 +721,30 @@ impl JadeApp {
             self.status_line("[jade] The version history shows text files only.");
             return;
         }
+        self.history.open = true;
+        // The view takes the keys through the focus handle of the editor.
+        self.pending_editor_focus = true;
+        self.history_load();
+    }
+
+    /// Load the history of the active file into the open view.
+    fn history_load(&mut self) {
+        let Some(tab) = self.editor.active_tab() else {
+            return;
+        };
         let file = tab.path.clone();
         let buffer = tab.buffer.to_string();
         let palette = self.editor_palette();
         self.dismiss_popups();
         // The find bar belongs to the editor body, which goes off screen.
         self.find = None;
-        self.history.reset();
+        self.history.clear_file();
         self.history.file = Some(file.clone());
         self.history.theme = self.theme.name;
         self.history.loading = true;
         self.history.now = jade_log::time::now_epoch();
         self.history.entries = vec![Entry::Working];
         let gen = self.history.gen;
-        // The view takes the keys through the focus handle of the editor.
-        self.pending_editor_focus = true;
         self.history_blocking(move || {
             let (history, stats, head, working) = load(&file, &buffer, palette);
             HistoryEvent::Loaded {
@@ -751,15 +777,34 @@ impl JadeApp {
         });
     }
 
-    /// Called at the top of a render. The view closes when another tab
-    /// becomes active. A diff that reads the editor text is made again when
-    /// that text changes.
+    /// A jump goes to a line of the active file. When the jump also changed
+    /// the file, the view closes, because the line is in the editor body.
+    pub fn history_yield_to_jump(&mut self) {
+        if self.history.open && !self.history_active() {
+            self.history.reset();
+        }
+    }
+
+    /// Called at the top of a render. The view stays open when another tab
+    /// becomes active, and it shows the history of that file. A diff that
+    /// reads the editor text is made again when that text changes.
     pub fn history_prepare(&mut self) {
-        if self.history.file.is_none() {
+        if !self.history.open {
             return;
         }
         if !self.history_active() {
-            self.history.reset();
+            match self.editor.active_tab().map(|t| crate::pdf::is_pdf(&t.path)) {
+                Some(false) => self.history_load(),
+                // A PDF tab shows its pages. The view waits for the next
+                // text file.
+                Some(true) => {
+                    if self.history.file.is_some() {
+                        self.history.clear_file();
+                    }
+                }
+                // The last tab closed.
+                None => self.history.reset(),
+            }
             return;
         }
         if self.history.loading {
@@ -820,6 +865,7 @@ impl JadeApp {
             }
             HistoryEvent::Diff {
                 gen,
+                file,
                 theme,
                 fetched,
                 view,
@@ -827,7 +873,9 @@ impl JadeApp {
                 let h = &mut self.history;
                 // The text of a result that a newer request replaced is
                 // still good to keep, when its colors are of this theme.
-                if theme == h.theme {
+                // The key of a text is the commit, so a text of another
+                // file must not get in.
+                if theme == h.theme && h.file.as_ref() == Some(&file) {
                     for (sha, blob) in fetched {
                         h.cache(sha, blob);
                     }

@@ -381,9 +381,14 @@ Data: `git log --follow` (so a rename does not end the history), a maximum
 of 500 versions, and `git cat-file blob` for the text. The jobs run off the
 UI thread, and a generation number drops a result that a newer request
 replaced. The text and the syntax colors of 48 versions stay in memory, so
-a second visit to a version costs one diff. The view closes when another
-tab becomes active. A file with no repo, or a file that git does not track,
-shows its text with a note.
+a second visit to a version costs one diff. A file with no repo, or a file
+that git does not track, shows its text with a note.
+
+The view stays open when another tab becomes active, and it shows the
+history of that file. A PDF tab shows its pages, and the view comes back
+with the next text file. A jump to a line of another file (a definition, or
+an error in OUTPUT) closes the view, because the line is in the editor. The
+view also closes with the last tab.
 
 ### 4.17 PDF view `[IDENTITY — Rust-era feature, no Electron ancestor]`
 A `.pdf` tab shows its pages in place of the editor body, one page at a
@@ -496,6 +501,10 @@ status text (running muted / paused amber bold / exited italic) + Continue, Step
 Over/Into/Out, Stop buttons. Columns: FRAMES (240px, click navigates, frame 0
 active) | VARIABLES (expandable tree, expansion state survives steps via path set,
 lazy child fetch) | CONSOLE (ANSI-stripped, autoscroll).
+
+Rust: a grid button next to a buffer opens the matrix view in place of
+CONSOLE. A Pause button stops a program that runs. The Instances window uses
+the same columns for each of its panes (`docs/instances.md`).
 
 ### 5.9 Dead code
 `panels/memory-overlay.ts` is unmounted dead code superseded by RuntimePanel
@@ -688,6 +697,13 @@ sequentially. Variable parser handles aggregates/containers/pointers, builds
 dotted paths (`m.inner.q`, `vec[0]`, `*m.buf`), marks non-null pointers expandable;
 lazy children via `frame variable -T -P 1`. Backtrace regex
 ``frame #N: … `func at file:line``.
+
+Rust (`rust/crates/jade-debug`): a different protocol. The quiet windows are
+not there. A comment line (`# jade-done-N`) after each command marks the end of
+its reply, and all other text is asynchronous. The program can have its own
+terminal device. New operations: pause, select a frame, and read the bytes of a
+buffer. Timeouts: **120s** for the start of lldb, **600s** for the start of the
+program (the password dialog can be open), **10s** for a command.
 
 ### 8.5 LSP client `[COMMODITY — Zed native clangd]`
 `lsp-client.ts`: spawns `clangd --background-index --clang-tidy

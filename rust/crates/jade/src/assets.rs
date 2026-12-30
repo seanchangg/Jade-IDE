@@ -104,6 +104,10 @@ icons![
     "pause",
     // Split editor panes (window management): the split-right button.
     "columns-2",
+    // Split terminal panes (panels/term_panes.rs): split down, zoom, zoom off.
+    "rows-2",
+    "maximize-2",
+    "minimize-2",
     // Hardware mode (board panel): step one clock, flash the real board.
     "skip-forward",
     "zap",
@@ -226,6 +230,11 @@ mod tests {
         "history",
         "arrow-left",
         "undo-2",
+        // Split terminal panes (panels/term_panes.rs)
+        "columns-2",
+        "rows-2",
+        "maximize-2",
+        "minimize-2",
         "rotate-ccw",
         "play",
         "pause",

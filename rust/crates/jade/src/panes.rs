@@ -84,6 +84,31 @@ pub struct SplitPane {
 /// The narrowest a pane can go in px (a divider drag stops there).
 pub const MIN_PANE_W: f32 = 160.0;
 
+/// The new shares of two neighbors after the divider between them moved by
+/// `d_px`. `w0` and `w1` are their shares before the move. All the shares of
+/// the row together are `total`, and they fill `len_px`. Each of the two
+/// panes keeps `min_px`. `None` when there is no room to move.
+pub fn drag_shares(
+    d_px: f32,
+    w0: f32,
+    w1: f32,
+    total: f32,
+    len_px: f32,
+    min_px: f32,
+) -> Option<(f32, f32)> {
+    if len_px <= 0.0 {
+        return None;
+    }
+    let px_per_share = len_px / total.max(f32::EPSILON);
+    let min = min_px / px_per_share;
+    let pair = w0 + w1;
+    if pair <= 2.0 * min {
+        return None;
+    }
+    let first = (w0 + d_px / px_per_share).clamp(min, pair - min);
+    Some((first, pair - first))
+}
+
 impl SplitPane {
     /// The slot of the focused pane (its editor is `JadeApp::editor`).
     pub fn focused() -> Self {
@@ -450,15 +475,10 @@ impl JadeApp {
             return;
         }
         let total: f32 = self.panes.iter().map(|p| p.weight).sum();
-        let px_per_share = row_w / total.max(f32::EPSILON);
-        let min = MIN_PANE_W / px_per_share;
-        let pair = w0 + w1;
-        if pair <= 2.0 * min {
-            return; // no room to move either way
+        if let Some((l, r)) = drag_shares(dx, w0, w1, total, row_w, MIN_PANE_W) {
+            self.panes[left].weight = l;
+            self.panes[right].weight = r;
         }
-        let new_left = (w0 + dx / px_per_share).clamp(min, pair - min);
-        self.panes[left].weight = new_left;
-        self.panes[right].weight = pair - new_left;
     }
 
     /// Give every pane the same width (divider double-click).

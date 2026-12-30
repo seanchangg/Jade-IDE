@@ -16,16 +16,21 @@ use crate::BuildEngine;
 /// string channel: every item is already newline-terminated.
 pub type OutputSink = UnboundedSender<String>;
 
-fn home_dir() -> std::path::PathBuf {
+pub(crate) fn home_dir() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("/"))
 }
 
-/// Run a `cmake` invocation, streaming merged stdout/stderr to `out` and
+/// Run a build tool, streaming merged stdout/stderr to `out` and
 /// collecting it for error parsing (build-runner.ts `runCMake`).
-async fn run_cmake(args: &[String], cwd: &Path, out: &OutputSink) -> (i32, String) {
-    let mut cmd = tokio::process::Command::new("cmake");
+pub(crate) async fn run_tool(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    out: &OutputSink,
+) -> (i32, String) {
+    let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
         .stdout(std::process::Stdio::piped())
@@ -33,7 +38,7 @@ async fn run_cmake(args: &[String], cwd: &Path, out: &OutputSink) -> (i32, Strin
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return (-1, format!("Failed to start cmake: {e}")),
+        Err(e) => return (-1, format!("Failed to start {program}: {e}")),
     };
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
@@ -70,7 +75,6 @@ pub async fn compile(engine: &BuildEngine, req: &CompileRequest, out: &OutputSin
         .map(Path::to_path_buf)
         .unwrap_or_else(|| Path::new(".").to_path_buf());
     let start = Instant::now();
-    let jade_include_dir = &engine.config.jade_include_dir;
 
     // ── Resolve (or bootstrap) the CMake project ──
     let root = match find_cmake_root(&cwd, &home_dir()) {
@@ -118,6 +122,25 @@ pub async fn compile(engine: &BuildEngine, req: &CompileRequest, out: &OutputSin
         },
     };
     let build_dir = root.join(BUILD_DIR_NAME);
+    let mut res = build_project(engine, req, &root, &build_dir, out).await;
+    if res.success {
+        res.executable = find_built_executable(&build_dir, &root, &req.file);
+    }
+    res.duration = start.elapsed();
+    res
+}
+
+/// Configure (cached) and build the CMake project `root` in `build_dir`. The
+/// result has no executable: the caller finds it in the reply of CMake.
+pub(crate) async fn build_project(
+    engine: &BuildEngine,
+    req: &CompileRequest,
+    root: &Path,
+    build_dir: &Path,
+    out: &OutputSink,
+) -> BuildResult {
+    let start = Instant::now();
+    let jade_include_dir = &engine.config.jade_include_dir;
 
     // ── Flags → CMake cache variables ──
     let mut cxx_flags: Vec<String> = vec!["-g".to_string()];
@@ -153,7 +176,7 @@ pub async fn compile(engine: &BuildEngine, req: &CompileRequest, out: &OutputSin
         .configured_builds
         .lock()
         .unwrap()
-        .get(&build_dir)
+        .get(build_dir)
         .map(|k| k != &configure_key)
         .unwrap_or(true)
         || !build_dir.join("CMakeCache.txt").exists();
@@ -168,22 +191,22 @@ pub async fn compile(engine: &BuildEngine, req: &CompileRequest, out: &OutputSin
             "\x1b[36m[cmake]\x1b[0m Configuring {}\n",
             root.display()
         ));
-        let (code, output) = run_cmake(&configure_args, &root, out).await;
+        let (code, output) = run_tool("cmake", &configure_args, root, out).await;
         if code != 0 {
-            engine.configured_builds.lock().unwrap().remove(&build_dir);
+            engine.configured_builds.lock().unwrap().remove(build_dir);
             return BuildResult {
                 success: false,
                 executable: None,
-                errors: parse_compiler_errors(&output, &root),
+                errors: parse_compiler_errors(&output, root),
                 duration: start.elapsed(),
-                project_root: Some(root.clone()),
+                project_root: Some(root.to_path_buf()),
             };
         }
         engine
             .configured_builds
             .lock()
             .unwrap()
-            .insert(build_dir.clone(), configure_key);
+            .insert(build_dir.to_path_buf(), configure_key);
     }
 
     // ── Build ──
@@ -192,24 +215,23 @@ pub async fn compile(engine: &BuildEngine, req: &CompileRequest, out: &OutputSin
         build_dir.to_string_lossy().into_owned(),
         "--parallel".into(),
     ];
-    let (code, output) = run_cmake(&build_args, &root, out).await;
-    let errors = parse_compiler_errors(&output, &root);
+    let (code, output) = run_tool("cmake", &build_args, root, out).await;
+    let errors = parse_compiler_errors(&output, root);
     if code != 0 {
         return BuildResult {
             success: false,
             executable: None,
             errors,
             duration: start.elapsed(),
-            project_root: Some(root.clone()),
+            project_root: Some(root.to_path_buf()),
         };
     }
 
-    let executable = find_built_executable(&build_dir, &root, &req.file);
     BuildResult {
         success: true,
-        executable,
+        executable: None,
         errors,
         duration: start.elapsed(),
-        project_root: Some(root),
+        project_root: Some(root.to_path_buf()),
     }
 }

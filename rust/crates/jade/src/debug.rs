@@ -60,6 +60,11 @@ pub struct DebugSession {
     /// byte at a time), so text accumulates here until a newline completes it.
     /// Rendered live as the console's last line (prompts have no newline).
     pub console_partial: String,
+    /// The number of the stop. It changes each time the program stops, runs,
+    /// or ends, so an answer of the driver for an older stop has no effect.
+    pub stop: u64,
+    /// The matrix view, while it is open.
+    pub matrix: Option<crate::panels::matrix_view::MatrixPane>,
 }
 
 /// Console scrollback cap (keeps the paused-at-a-loop firehose bounded).
@@ -73,6 +78,7 @@ impl DebugSession {
     /// Mark the session as running (build finished, process launched). Keeps the
     /// console + expansion set; clears the transient stop snapshot.
     pub fn on_running(&mut self) {
+        self.stop += 1;
         self.status = DebugStatus::Running;
         self.exit_code = None;
         self.frames.clear();
@@ -92,6 +98,7 @@ impl DebugSession {
         frames: Vec<StackFrame>,
         locals: Vec<LocalVariable>,
     ) -> Vec<String> {
+        self.stop += 1;
         self.status = DebugStatus::Paused;
         self.reason = reason;
         self.location = Some((file, line));
@@ -104,11 +111,92 @@ impl DebugSession {
 
     /// Apply an `Exited` event.
     pub fn on_exited(&mut self, code: i32) {
+        self.stop += 1;
         self.status = DebugStatus::Exited;
         self.exit_code = Some(code);
         self.frames.clear();
         self.locals.clear();
         self.location = None;
+    }
+
+    /// The user ended the program.
+    pub fn on_stopped_by_user(&mut self) {
+        self.on_running();
+        self.status = DebugStatus::Idle;
+    }
+
+    /// The program runs again after a stop. A step keeps the frames and the
+    /// values on screen, because the next stop comes at once. A continue
+    /// removes them, because old values look like values of now.
+    pub fn on_resumed(&mut self, step: bool) {
+        if step {
+            self.stop += 1;
+            self.status = DebugStatus::Running;
+        } else {
+            self.on_running();
+        }
+    }
+
+    /// True while the editor can mark the line of this session.
+    pub fn has_pointer(&self) -> bool {
+        self.status == DebugStatus::Paused && self.selected_location().is_some()
+    }
+
+    /// The file and the 1-based line of the selected frame, or of the stop
+    /// when there are no frames.
+    pub fn selected_location(&self) -> Option<(String, u32)> {
+        match self.frames.get(self.active_frame) {
+            Some(f) => Some((f.file.clone(), f.line)),
+            None => self.location.clone(),
+        }
+        .filter(|(file, line)| !file.is_empty() && *line > 0)
+    }
+
+    /// The variable with an lldb path, from the locals and their children.
+    fn variable(&self, path: &str) -> Option<&LocalVariable> {
+        fn find<'a>(vars: &'a [LocalVariable], path: &str) -> Option<&'a LocalVariable> {
+            vars.iter().find_map(|v| {
+                if v.path.as_deref() == Some(path) {
+                    return Some(v);
+                }
+                find(v.children.as_deref().unwrap_or(&[]), path)
+            })
+        }
+        find(&self.locals, path)
+            .or_else(|| self.children.values().find_map(|kids| find(kids, path)))
+    }
+
+    /// The buffer that `expr` names. For a struct with one buffer it is that
+    /// member, so the user can type the name of a matrix object.
+    pub fn buffer_expr(&self, expr: &str) -> String {
+        self.variable(expr)
+            .and_then(crate::matrix::target)
+            .unwrap_or(expr)
+            .to_string()
+    }
+
+    /// The matrix view draws a caret only while it has the keyboard.
+    pub fn note_focus(&mut self, window: &gpui::Window) {
+        if let Some(pane) = &mut self.matrix {
+            pane.has_keys = pane.focus.is_focused(window);
+        }
+    }
+
+    /// Give the bytes of a buffer to the matrix view.
+    pub fn set_buffer(
+        &mut self,
+        request: u64,
+        expr: &str,
+        result: Result<jade_debug::BufferData, String>,
+    ) {
+        let named = crate::matrix::named_shape(&self.locals, expr).or_else(|| {
+            self.children
+                .values()
+                .find_map(|kids| crate::matrix::named_shape(kids, expr))
+        });
+        if let Some(pane) = &mut self.matrix {
+            pane.set_buffer(request, result, named);
+        }
     }
 
     /// Append console output. `text` is a raw PTY CHUNK, not a line — reads

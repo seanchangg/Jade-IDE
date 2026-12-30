@@ -105,6 +105,9 @@ pub struct WorkspaceUi {
     /// as `timer_groups`: an absent key would erase the saved state.
     #[serde(default)]
     pub closed_embeds: HashMap<String, Vec<String>>,
+    /// The panes of the Instances window (`crate::instances`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instances: Option<crate::instances::SavedInstances>,
 }
 
 /// One split pane: its tab set, active tab, and Markdown view mode.
@@ -155,6 +158,7 @@ const OWNED_KEYS: &[&str] = &[
     "formatStyle",
     "embedded",
     "closedEmbeds",
+    "instances",
 ];
 
 /// Load Jade's UI state for a workspace (`ui` key), or the default on any error.
@@ -239,6 +243,10 @@ mod tests {
     fn roundtrip_full_state() {
         let path = tmp("rt");
         let ui = WorkspaceUi {
+            instances: Some(crate::instances::SavedInstances {
+                layout: crate::panels::term_panes::SavedNode::Pane(0),
+                panes: vec![Default::default()],
+            }),
             counter_events: Vec::new(),
             closed_embeds: HashMap::from([(
                 "/p/a.cpp".to_string(),

@@ -130,16 +130,27 @@ pub fn build_cmake_lists(cwd: &Path, active_file: &Path) -> Option<(String, Stri
             "endif()".into(),
             String::new(),
         ]);
+        // The frameworks of the includes: `<Network/Network.h>` alone does not
+        // link its framework in C++.
+        let mut frameworks: Vec<String> = Vec::new();
         if is_objc || has_metal {
-            lines.extend([
-                format!("target_link_libraries({} PRIVATE", target),
-                "        \"-framework Metal\"".into(),
-                "        \"-framework MetalPerformanceShaders\"".into(),
-                "        \"-framework Foundation\"".into(),
-                "        \"-framework QuartzCore\"".into(),
-                ")".into(),
-                String::new(),
-            ]);
+            frameworks.extend(
+                ["Metal", "MetalPerformanceShaders", "Foundation", "QuartzCore"].map(String::from),
+            );
+        }
+        for name in crate::includes::scan(&cwd.join(src), &[]).frameworks {
+            if !frameworks.contains(&name) {
+                frameworks.push(name);
+            }
+        }
+        if !frameworks.is_empty() {
+            lines.push(format!("target_link_libraries({} PRIVATE", target));
+            lines.extend(
+                frameworks
+                    .iter()
+                    .map(|name| format!("        \"-framework {name}\"")),
+            );
+            lines.extend([")".into(), String::new()]);
         }
     }
 
@@ -206,6 +217,36 @@ pub fn find_built_executable(
     source_root: &Path,
     active_file: &Path,
 ) -> Option<PathBuf> {
+    let executables = executables(build_dir, source_root)?;
+    let owning = owner(&executables, active_file).or(executables.first())?;
+    Some(owning.artifact.clone())
+}
+
+/// Like [`find_built_executable`], but `None` when no executable of the project
+/// has `file` as a source. So a build of `server.cpp` never gives the program
+/// of `client.cpp`.
+pub fn find_owning_executable(
+    build_dir: &Path,
+    source_root: &Path,
+    file: &Path,
+) -> Option<PathBuf> {
+    let executables = executables(build_dir, source_root)?;
+    owner(&executables, file).map(|exe| exe.artifact.clone())
+}
+
+/// An executable target of the project.
+struct Exe {
+    artifact: PathBuf,
+    sources: Vec<PathBuf>,
+}
+
+fn owner<'a>(executables: &'a [Exe], file: &Path) -> Option<&'a Exe> {
+    let file = norm(file);
+    executables.iter().find(|exe| exe.sources.contains(&file))
+}
+
+/// The executable targets from the File API reply in `build_dir`.
+fn executables(build_dir: &Path, source_root: &Path) -> Option<Vec<Exe>> {
     let reply_dir = build_dir.join(".cmake/api/v1/reply");
     let mut index_files: Vec<PathBuf> = std::fs::read_dir(&reply_dir)
         .ok()?
@@ -242,10 +283,6 @@ pub fn find_built_executable(
         serde_json::from_slice(&std::fs::read(reply_dir.join(cm_json)).ok()?).ok()?;
     let config = codemodel.get("configurations")?.get(0)?;
 
-    struct Exe {
-        artifact: PathBuf,
-        sources: Vec<PathBuf>,
-    }
     let mut executables: Vec<Exe> = Vec::new();
     for t in config.get("targets")?.as_array()?.iter() {
         let tjf = t.get("jsonFile").and_then(|v| v.as_str())?;
@@ -282,13 +319,7 @@ pub fn find_built_executable(
             sources,
         });
     }
-    if executables.is_empty() {
-        return None;
-    }
-
-    let active = norm(active_file);
-    let owning = executables.iter().find(|e| e.sources.contains(&active));
-    Some(owning.unwrap_or(&executables[0]).artifact.clone())
+    Some(executables)
 }
 
 #[cfg(test)]
@@ -323,6 +354,16 @@ mod tests {
         assert!(content.contains("project(main CXX)"));
         assert!(content.contains("add_executable(main main.cpp)"));
         assert!(content.contains("target_include_directories(main PRIVATE ${JADE_INCLUDE_DIR})"));
+        assert!(!content.contains("QuartzCore"));
+    }
+
+    #[test]
+    fn generate_links_the_frameworks_of_the_includes() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("peer.cpp");
+        std::fs::write(&src, "#include <Network/Network.h>\nint main(){}").unwrap();
+        let (_, content) = build_cmake_lists(dir.path(), &src).unwrap();
+        assert!(content.contains("\"-framework Network\""), "{content}");
         assert!(!content.contains("QuartzCore"));
     }
 

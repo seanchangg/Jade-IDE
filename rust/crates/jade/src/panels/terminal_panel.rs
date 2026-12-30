@@ -7,9 +7,11 @@
 //! the renderer is a thin projection over them.
 //!
 //! # Many terminals, one panel
-//! `JadeApp` keeps a [`TermSession`] per open shell and renders the active one.
-//! The header's tab strip (`app::bottom_panel`) switches between them, and this
-//! module claims the ⌘T / ⌘W / ⌘⌥←→ / ⌘1…⌘9 chords while the grid holds focus.
+//! `JadeApp` keeps a [`TermSession`] per open shell. A tab holds one shell or
+//! many split panes, and the panel renders the panes of the active tab
+//! ([`term_panes`]). One pane has the keyboard: the active terminal. The
+//! header's tab strip (`app::bottom_panel`) switches between the tabs, and
+//! `term_panes` has the list of the shortcuts while the grid holds focus.
 //!
 //! # jade-term contract (see `crates/jade-term`)
 //! - on `TermEvent::Damaged` → `snapshot(id)` → repaint (cached in `JadeApp`);
@@ -29,14 +31,15 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gpui::{
-    canvas, div, prelude::*, px, rgb, Bounds, ClipboardItem, Context, Div, FocusHandle, FontWeight,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta,
+    canvas, div, prelude::*, px, rgb, AnyElement, Bounds, ClipboardItem, Context, Div, FocusHandle,
+    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta,
     ScrollWheelEvent,
 };
 use jade_term::{Cell, Color, GridSnapshot, TermId, TermManager};
 
 use crate::app::JadeApp;
 use crate::panels::term_commands::{self, CommandHit};
+use crate::panels::term_panes;
 
 /// Terminal font size; cell width is measured from the real glyph advance at
 /// this size (see [`render`]), so the PTY's cols always match what fits.
@@ -320,22 +323,27 @@ impl TermSelection {
 }
 
 /// One open terminal: its PTY id plus the view state that belongs to that
-/// terminal alone. The panel renders the active session; the others keep their
-/// snapshot, scrollback offset, and selection while they wait in the tab strip.
+/// terminal alone. The panel renders the sessions of the active tab; the others
+/// keep their snapshot, scrollback offset, and selection in the background.
 pub struct TermSession {
     /// PTY id handed out by [`TermManager`].
     pub id: TermId,
-    /// Tab label — the base name of the directory the shell started in.
+    /// The base name of the directory the shell started in, or the name of
+    /// the program (`monitor <port>`).
     pub title: String,
-    /// This terminal's slot in the theme's `series` palette, which colors its
-    /// segment of the header bar. Assigned by [`next_color`] and never changes,
-    /// so a terminal keeps its color when its neighbors close.
-    pub color: usize,
-    /// Latest grid snapshot (refreshed on `Damaged` while this session is the
-    /// active one; rendered by [`render`]).
+    /// Latest grid snapshot (refreshed on `Damaged` while this session is on
+    /// screen; rendered by [`pane`]).
     pub snapshot: Option<GridSnapshot>,
+    /// Last cols/rows applied by the resize canvas (packed `cols<<16 | rows`),
+    /// so we only `resize()` when the derived geometry actually changed. Zero
+    /// before the first paint: the PTY starts at 80x24.
+    pub last_size: Arc<AtomicU32>,
+    /// Grid origin in window px (`x.to_bits()<<32 | y.to_bits()`), written by
+    /// the resize canvas each paint so mouse listeners can map window
+    /// coordinates to grid cells (same trick as `editor_text_left`).
+    pub origin: Arc<AtomicU64>,
     /// Set once the child exits — renders the dim `[exited <code>]` line. The
-    /// tab stays until the user closes it.
+    /// pane stays until the user closes it.
     pub exited: bool,
     pub exit_code: Option<i32>,
     /// Rows scrolled up into scrollback (0 = pinned to the live bottom).
@@ -346,38 +354,66 @@ pub struct TermSession {
     pub sel: Option<TermSelection>,
     /// True while the left button is down extending `sel`.
     pub sel_dragging: bool,
+    /// The press that started the drag also gave this pane the keyboard. Its
+    /// release then runs no command: the user only went to the pane.
+    pub focus_click: bool,
     /// The shell wrote while this terminal was in the background. The tab marks
     /// it until the user switches to it.
     pub activity: bool,
     /// The command under the mouse (click-to-run, see `term_commands`). The
-    /// panel underlines its rows and shows the run mark; a click opens the
-    /// confirm sheet. `None` while the mouse is over prose or off the grid.
+    /// panel underlines its rows and shows the run mark; a click runs it (see
+    /// [`click_runs`]). `None` while the mouse is over prose or off the grid,
+    /// and in each pane without the keyboard.
     pub hover: Option<CommandHit>,
 }
 
 impl TermSession {
     /// A fresh session for the terminal `id`, before its first snapshot.
-    pub fn new(id: TermId, title: String, color: usize) -> Self {
+    pub fn new(id: TermId, title: String) -> Self {
         Self {
             id,
             title,
-            color,
             snapshot: None,
+            last_size: Arc::default(),
+            origin: Arc::default(),
             exited: false,
             exit_code: None,
             scroll_back: 0,
             sel: None,
             sel_dragging: false,
+            focus_click: false,
             activity: false,
             hover: None,
         }
     }
+
+    /// Take a new snapshot. A scrolled-up view stays anchored to its content:
+    /// as lines spill into scrollback, the offset grows by the same amount, so
+    /// what the user is reading stays in place (clamped in the renderer). At
+    /// the live bottom (offset 0) the view stays pinned.
+    pub fn show(&mut self, new: GridSnapshot) {
+        let len = new.scrollback.len();
+        if self.scroll_back > 0 {
+            if let Some(old) = &self.snapshot {
+                let grown = len.saturating_sub(old.scrollback.len());
+                self.scroll_back = (self.scroll_back + grown).min(len);
+            }
+        }
+        self.snapshot = Some(new);
+    }
+
+    /// The (cols, rows) that the panel measured last. Zeros before the first
+    /// paint.
+    pub fn fitted(&self) -> (usize, usize) {
+        let packed = self.last_size.load(Ordering::Relaxed);
+        ((packed >> 16) as usize, (packed & 0xffff) as usize)
+    }
 }
 
-/// The palette slot a new terminal takes, given the slots the open terminals
+/// The palette slot a new tab takes, given the slots the open tabs
 /// already hold and a palette of `len` colors: the lowest free slot, so the bar
 /// stays as colorful as it can and a re-opened slot is re-used. Past `len` open
-/// terminals the colors have to repeat, and it wraps.
+/// tabs the colors have to repeat, and it wraps.
 pub fn next_color(used: &[usize], len: usize) -> usize {
     if len == 0 {
         return 0;
@@ -516,25 +552,30 @@ fn row_runs(
     runs
 }
 
-/// Render the active terminal's body: a resize-measuring canvas underlay plus
-/// the grid rows. Focusable so `on_key_down` reaches [`key_to_bytes`] →
-/// `write()`. Renders empty until the first [`TermSession`] opens.
-pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> impl IntoElement {
-    let theme = app.theme.clone();
-    let def_fg = theme.text;
-    let def_bg = theme.bg;
-    let palette = ansi_palette(theme.is_light);
+/// Text colors of a pane without the keyboard go this far toward the
+/// background, so the pane that has it stands out.
+const DIM: f32 = 0.35;
 
-    // Measure the mono font's real advance so the cols reported to the PTY
-    // match what the rows actually render at (a hardcoded width drifts per
-    // font, and TUIs right-align/rule against the reported width).
+/// The width of a terminal cell: the real advance of the mono font. So the
+/// cols reported to the PTY match what the rows actually render at (a hardcoded
+/// width drifts per font, and TUIs right-align/rule against the reported width).
+pub(crate) fn cell_width(cx: &gpui::App) -> f32 {
     let font = gpui::font(crate::fonts::mono_family());
     let font_id = cx.text_system().resolve_font(&font);
-    let cell_w = cx
-        .text_system()
+    cx.text_system()
         .advance(font_id, px(FONT_SIZE), 'M')
         .map(|a| f32::from(a.width))
-        .unwrap_or(CELL_W);
+        .unwrap_or(CELL_W)
+}
+
+/// Render the TERMINAL body: the panes of the active tab. Focusable so
+/// `on_key_down` reaches [`key_to_bytes`] → `write()`. Renders empty until
+/// the first [`TermSession`] opens.
+///
+/// The keyboard and a selection drag belong to the active terminal, so their
+/// listeners are here. The listeners of one pane are in [`pane`].
+pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> impl IntoElement {
+    let cell_w = cell_width(cx);
 
     let body = div()
         .id("terminal-body")
@@ -543,49 +584,24 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
         .flex_1()
         .w_full()
         .overflow_hidden()
-        .bg(rgb(theme.bg))
+        .bg(rgb(app.theme.bg))
         .track_focus(&handle)
         .font_family(crate::fonts::mono_family())
         .text_size(px(FONT_SIZE))
         .line_height(px(CELL_H));
 
-    // Focus on click so keystrokes flow to this panel, and start a mouse
-    // selection at the cell under the cursor (drag extends it, ⌘C copies).
-    // Over a command line the cursor is a hand: a click there runs it.
-    let focus = handle.clone();
-    let origin_down = app.term_origin.clone();
-    let over_command = app.active_term().is_some_and(|s| s.hover.is_some());
-    let body = if over_command {
-        body.cursor_pointer()
-    } else {
-        body.cursor_text()
-    };
-    let body = body.on_mouse_down(
-        MouseButton::Left,
-        cx.listener(move |app: &mut JadeApp, ev: &MouseDownEvent, window, cx| {
-            window.focus(&focus, cx);
-            // The selection is in the terminal now, not in the answer card.
-            app.explain_select.clear();
-            let cell = cell_at(app, &origin_down, cell_w, ev.position);
-            if let (Some(cell), Some(session)) = (cell, app.active_term_mut()) {
-                session.sel = Some(TermSelection {
-                    anchor: cell,
-                    head: cell,
-                });
-                session.sel_dragging = true;
-                cx.notify();
-            }
-        }),
-    );
-
     // Drag extends the selection head; releasing the button ends the drag, and
     // a plain click (no movement past the start cell) leaves no selection.
+    // The drag can go over other panes: the selection stays in its own pane.
     // With no button down the move tracks the command under the mouse.
-    let origin_move = app.term_origin.clone();
     let body = body.on_mouse_move(cx.listener(
         move |app: &mut JadeApp, ev: &MouseMoveEvent, _w, cx| {
             if !app.active_term().is_some_and(|s| s.sel_dragging) {
-                let hit = hit_under(app, &origin_move, cell_w, ev.position);
+                // A held divider is not a pointer over a command.
+                let hit = match ev.pressed_button {
+                    None => hit_under(app, cell_w, ev.position),
+                    Some(_) => None,
+                };
                 if let Some(session) = app.active_term_mut() {
                     if session.hover != hit {
                         session.hover = hit;
@@ -600,7 +616,7 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 }
                 return;
             }
-            let cell = cell_at(app, &origin_move, cell_w, ev.position);
+            let cell = cell_at(app, cell_w, ev.position);
             let Some(session) = app.active_term_mut() else {
                 return;
             };
@@ -628,8 +644,8 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
 
     // A plain click (down and up on the same cell) on a command line runs it
     // at once; a sensitive command needs the second click of a double click.
-    // ⌘-click runs in a new tab. A drag is a selection and never runs.
-    let origin_up = app.term_origin.clone();
+    // ⌘-click runs in a new tab. A drag is a selection and never runs, and
+    // the click that gives a pane the keyboard does only that.
     let body = body.on_mouse_up(
         MouseButton::Left,
         cx.listener(move |app: &mut JadeApp, ev: &MouseUpEvent, _w, cx| {
@@ -642,9 +658,10 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 if plain {
                     session.sel = None;
                 }
+                let runs = plain && !session.focus_click;
                 cx.notify();
-                if plain {
-                    if let Some(hit) = hit_under(app, &origin_up, cell_w, ev.position) {
+                if runs {
+                    if let Some(hit) = hit_under(app, cell_w, ev.position) {
                         if click_runs(hit.sensitive, ev.click_count) {
                             let target = if ev.modifiers.platform {
                                 crate::panels::term_run::RunTarget::NewTab
@@ -675,44 +692,16 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 shift: ks.modifiers.shift,
                 platform: ks.modifiers.platform,
             };
+            // The tab and pane shortcuts. The window root has other functions
+            // for some of them (⌘⇧D, ⌘1), so the event stops here.
+            if app.terminal_chord(&ks.key, mods, cx) {
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
             let snap = app.active_term().and_then(|s| s.snapshot.as_ref());
             let bracketed = snap.is_some_and(|s| s.bracketed_paste);
             let app_cursor = snap.is_some_and(|s| s.app_cursor);
-            // Terminal-tab chords. Safe to claim here: `key_to_bytes` drops every
-            // cmd chord, so none of these ever reached the shell.
-            if mods.platform && !mods.control {
-                match ks.key.as_str() {
-                    "t" => {
-                        app.action_new_terminal();
-                        cx.notify();
-                        return;
-                    }
-                    "w" => {
-                        app.action_close_terminal(id, cx);
-                        cx.notify();
-                        return;
-                    }
-                    "left" if mods.alt => {
-                        app.cycle_terminal(-1);
-                        cx.notify();
-                        return;
-                    }
-                    "right" if mods.alt => {
-                        app.cycle_terminal(1);
-                        cx.notify();
-                        return;
-                    }
-                    // ⌘1…⌘8 jump to that tab, ⌘9 to the last one (macOS tab order).
-                    d if !mods.alt
-                        && matches!(d, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") =>
-                    {
-                        app.select_terminal_at(d.parse::<usize>().unwrap_or(1));
-                        cx.notify();
-                        return;
-                    }
-                    _ => {}
-                }
-            }
             // ⌘C copies the mouse selection (Ctrl+C stays the shell interrupt).
             if mods.platform && ks.key == "c" {
                 // Text selected in the answer card is the newer selection:
@@ -747,68 +736,100 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
         },
     ));
 
-    // Scroll wheel walks up/down through the scrollback window. One wheel line
-    // is one grid row; clamped to the available scrollback at render time.
-    let scroll_max = app
-        .active_term()
-        .and_then(|s| s.snapshot.as_ref())
-        .map(|s| s.scrollback.len())
-        .unwrap_or(0);
-    let body = body.on_scroll_wheel(cx.listener(
-        move |app: &mut JadeApp, ev: &ScrollWheelEvent, _w, cx| {
-            let dy = match ev.delta {
-                ScrollDelta::Lines(p) => p.y,
-                ScrollDelta::Pixels(p) => f32::from(p.y) / CELL_H,
-            };
-            // Wheel-up (positive dy) reveals older lines; wheel-down returns to live.
-            let rows = dy.round() as i64;
-            let Some(session) = app.active_term_mut() else {
-                return;
-            };
-            let next = (session.scroll_back as i64 + rows).clamp(0, scroll_max as i64);
-            if next != session.scroll_back as i64 {
-                session.scroll_back = next as usize;
-                cx.notify();
-            }
-        },
-    ));
+    body.children(term_panes::render(app, cell_w, cx))
+}
 
-    // Resize underlay: derive cols×rows from bounds, resize only on change.
-    let resize = resize_canvas(
-        app.term.clone(),
-        app.active_term().map(|s| s.id),
-        app.term_last_size.clone(),
-        app.term_origin.clone(),
-        cell_w,
-    );
+/// One pane: the grid of terminal `id` over a canvas that measures it. A
+/// press gives the pane the keyboard and starts a selection there. The scroll
+/// wheel moves the pane under the pointer, with or without the keyboard.
+pub fn pane(app: &JadeApp, id: TermId, cell_w: f32, cx: &mut Context<JadeApp>) -> AnyElement {
+    let Some(session) = app.terms.iter().find(|s| s.id == id) else {
+        return div().into_any_element();
+    };
+    let front = app.active_term().is_some_and(|s| s.id == id);
+    let theme = &app.theme;
+    let ink = Ink::new(theme, front);
+
+    // Start a mouse selection at the cell under the cursor (drag extends it,
+    // ⌘C copies). Over a command line the cursor is a hand: a click there
+    // runs it.
+    let focus = app.term_focus.clone();
+    let body = div()
+        .id(("term-pane", id as usize))
+        .debug_selector(move || format!("term-pane-{id}"))
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .map(|el| {
+            if session.hover.is_some() {
+                el.cursor_pointer()
+            } else {
+                el.cursor_text()
+            }
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |app: &mut JadeApp, ev: &MouseDownEvent, window, cx| {
+                if let Some(focus) = &focus {
+                    window.focus(focus, cx);
+                }
+                // The selection is in the terminal now, not in the answer card.
+                app.explain_select.clear();
+                let focus_click = !app.active_term().is_some_and(|s| s.id == id);
+                if focus_click {
+                    app.select_terminal(id);
+                    cx.notify();
+                }
+                let cell = cell_at(app, cell_w, ev.position);
+                if let (Some(cell), Some(session)) = (cell, app.active_term_mut()) {
+                    session.sel = Some(TermSelection {
+                        anchor: cell,
+                        head: cell,
+                    });
+                    session.sel_dragging = true;
+                    session.focus_click = focus_click;
+                    cx.notify();
+                }
+            }),
+        )
+        // Scroll wheel walks up/down through the scrollback window. One wheel
+        // line is one grid row; clamped to the available scrollback.
+        .on_scroll_wheel(
+            cx.listener(move |app: &mut JadeApp, ev: &ScrollWheelEvent, _w, cx| {
+                let dy = match ev.delta {
+                    ScrollDelta::Lines(p) => p.y,
+                    ScrollDelta::Pixels(p) => f32::from(p.y) / CELL_H,
+                };
+                // Wheel-up (positive dy) reveals older lines; wheel-down returns to live.
+                let rows = dy.round() as i64;
+                let Some(session) = app.term_session_mut(id) else {
+                    return;
+                };
+                let max = session.snapshot.as_ref().map_or(0, |s| s.scrollback.len());
+                let next = (session.scroll_back as i64 + rows).clamp(0, max as i64);
+                if next != session.scroll_back as i64 {
+                    session.scroll_back = next as usize;
+                    cx.notify();
+                }
+            }),
+        )
+        // Resize underlay: derive cols×rows from bounds, resize only on change.
+        .child(resize_canvas(app.term.clone(), session, cell_w));
 
     let mut grid = div().absolute().top_0().left_0().flex().flex_col();
     let mut cursor_block = None;
     let mut run_mark = None;
-    let session = app.active_term();
-    if let Some(snap) = session.and_then(|s| s.snapshot.as_ref()) {
+    if let Some(snap) = &session.snapshot {
         // Window `rows` display lines out of `scrollback ++ cells`, offset up
-        // from the live bottom by `term_scroll_back` (clamped). At offset 0 the
+        // from the live bottom by `scroll_back` (clamped). At offset 0 the
         // window is exactly the viewport; scrolling up reveals scrollback.
         let n = snap.scrollback.len();
         let rows = snap.rows;
-        let back = session.map(|s| s.scroll_back).unwrap_or(0).min(n);
+        let back = session.scroll_back.min(n);
         // Logical index of the first displayed row (0 = oldest scrollback line).
         let top = n.saturating_sub(back);
-        let hover = session.and_then(|s| s.hover.as_ref());
-        grid = render_window(
-            grid,
-            snap,
-            top,
-            rows,
-            def_fg,
-            def_bg,
-            palette,
-            session.and_then(|s| s.sel),
-            theme.accent,
-            hover,
-            theme.red,
-        );
+        let hover = session.hover.as_ref();
+        grid = render_window(grid, snap, top, rows, &ink, session.sel, hover);
         // The run mark: a small "run" label after the hovered command's last
         // row, anchored to its display row so it rides along with scrolling
         // and vanishes with the row. Drawn over the grid in the chrome font.
@@ -817,7 +838,6 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 let disp = hit.last_row - top;
                 let grid_w = snap.cols as f32 * cell_w;
                 let left = (hit.end_col as f32 * cell_w + 12.0).min((grid_w - 56.0).max(0.0));
-                let ink = theme.muted;
                 run_mark = Some(
                     div()
                         .absolute()
@@ -829,10 +849,10 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
                         .items_center()
                         .gap(px(3.))
                         .px(px(4.))
-                        .bg(rgb(def_bg))
+                        .bg(rgb(ink.bg))
                         .font_family(crate::fonts::ui_family())
                         .text_size(px(10.))
-                        .text_color(rgb(ink))
+                        .text_color(rgb(theme.muted))
                         .child(crate::kumo::icon("play", 9., theme.kumo.text_subtle))
                         .child(if hit.sensitive {
                             "double-click to run"
@@ -843,37 +863,11 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
                 );
             }
         }
-        // Block cursor: fg-colored cell with the covered glyph in bg color.
-        // Ink/Claude Code position the real cursor in the input box; without
-        // this there is no visible caret at all. Its display row shifts down by
-        // the scrollback offset, and it hides once scrolled off the top.
-        if snap.cursor.visible && !session.is_some_and(|s| s.exited) {
-            let cur = snap.cursor;
-            let disp_row = cur.line as isize + back as isize;
-            if disp_row >= 0 && (disp_row as usize) < rows {
-                let ch = snap
-                    .cells
-                    .get(cur.line)
-                    .and_then(|row| row.get(cur.col))
-                    .map(|c| c.ch)
-                    .unwrap_or(' ');
-                cursor_block = Some(
-                    div()
-                        .absolute()
-                        .left(px(cur.col as f32 * cell_w))
-                        .top(px(disp_row as f32 * CELL_H))
-                        .w(px(cell_w))
-                        .h(px(CELL_H))
-                        .bg(rgb(def_fg))
-                        .text_color(rgb(def_bg))
-                        .child(ch.to_string()),
-                );
-            }
-        }
+        cursor_block = cursor_view(session, snap, &ink, front, cell_w);
     }
-    if session.is_some_and(|s| s.exited) {
+    if session.exited {
         let code = session
-            .and_then(|s| s.exit_code)
+            .exit_code
             .map(|c| c.to_string())
             .unwrap_or_else(|| "signal".to_string());
         grid = grid.child(
@@ -883,26 +877,104 @@ pub fn render(app: &JadeApp, handle: FocusHandle, cx: &mut Context<JadeApp>) -> 
         );
     }
 
-    body.child(resize)
-        .child(grid)
+    body.child(grid)
         .children(cursor_block)
         .children(run_mark)
+        .into_any_element()
 }
 
-/// Map a window-space mouse position to the logical cell under it, using the
-/// grid origin the resize canvas recorded (`term_origin`) and the same window
-/// placement math as the renderer. `None` before the first snapshot.
-fn cell_at(
-    app: &JadeApp,
-    origin: &Arc<AtomicU64>,
+/// The block cursor: an fg-colored cell with the covered glyph in bg color.
+/// Ink/Claude Code position the real cursor in the input box; without this
+/// there is no visible caret at all. Its display row shifts down by the
+/// scrollback offset, and it hides once scrolled off the top. A pane without
+/// the keyboard has only the outline of the block.
+fn cursor_view(
+    session: &TermSession,
+    snap: &GridSnapshot,
+    ink: &Ink,
+    front: bool,
+    cell_w: f32,
+) -> Option<Div> {
+    let cur = snap.cursor;
+    let disp_row = cur.line + session.scroll_back.min(snap.scrollback.len());
+    if !cur.visible || session.exited || disp_row >= snap.rows {
+        return None;
+    }
+    let block = div()
+        .absolute()
+        .left(px(cur.col as f32 * cell_w))
+        .top(px(disp_row as f32 * CELL_H))
+        .w(px(cell_w))
+        .h(px(CELL_H));
+    Some(if front {
+        let ch = snap
+            .cells
+            .get(cur.line)
+            .and_then(|row| row.get(cur.col))
+            .map(|c| c.ch)
+            .unwrap_or(' ');
+        block
+            .bg(rgb(ink.fg))
+            .text_color(rgb(ink.bg))
+            .child(ch.to_string())
+    } else {
+        block
+            .border_1()
+            .border_color(rgb(blend(ink.fg, ink.bg, ink.dim)))
+    })
+}
+
+/// The grid of `session` for a view outside the TERMINAL panel (the Instances
+/// window): the rows, the selection, and the cursor over the canvas that fits
+/// the PTY to the view. The view adds its own listeners.
+pub(crate) fn grid_view(app: &JadeApp, session: &TermSession, front: bool, cell_w: f32) -> Div {
+    let ink = Ink::new(&app.theme, front);
+    let mut el = div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .font_family(crate::fonts::mono_family())
+        .text_size(px(FONT_SIZE))
+        .line_height(px(CELL_H))
+        .child(resize_canvas(app.term.clone(), session, cell_w));
+    if let Some(snap) = &session.snapshot {
+        let n = snap.scrollback.len();
+        let top = n - session.scroll_back.min(n);
+        let grid = div().absolute().top_0().left_0().flex().flex_col();
+        el = el
+            .child(render_window(grid, snap, top, snap.rows, &ink, session.sel, None))
+            .children(cursor_view(session, snap, &ink, front, cell_w));
+    }
+    el
+}
+
+/// The top-left corner of a session's grid in window px, as its resize canvas
+/// recorded it on the last paint.
+fn grid_origin(session: &TermSession) -> (f32, f32) {
+    let packed = session.origin.load(Ordering::Relaxed);
+    (
+        f32::from_bits((packed >> 32) as u32),
+        f32::from_bits(packed as u32),
+    )
+}
+
+/// Map a window-space mouse position to the logical cell of the active
+/// terminal under it. See [`session_cell`].
+fn cell_at(app: &JadeApp, cell_w: f32, pos: gpui::Point<Pixels>) -> Option<(usize, usize)> {
+    session_cell(app.active_term()?, cell_w, pos)
+}
+
+/// Map a window-space mouse position to the logical cell of `session` under
+/// it, using the grid origin the resize canvas recorded and the same window
+/// placement math as the renderer. A position off the grid gives the nearest
+/// cell. `None` before the first snapshot.
+pub(crate) fn session_cell(
+    session: &TermSession,
     cell_w: f32,
     pos: gpui::Point<Pixels>,
 ) -> Option<(usize, usize)> {
-    let session = app.active_term()?;
     let snap = session.snapshot.as_ref()?;
-    let packed = origin.load(Ordering::Relaxed);
-    let ox = f32::from_bits((packed >> 32) as u32);
-    let oy = f32::from_bits(packed as u32);
+    let (ox, oy) = grid_origin(session);
     let n = snap.scrollback.len();
     let top = n - session.scroll_back.min(n);
     Some(hit_cell(
@@ -926,23 +998,16 @@ pub fn click_runs(sensitive: bool, click_count: usize) -> bool {
     }
 }
 
-/// The command under a window-space mouse position: the position must be
-/// inside the grid, on a row of a detected command, and no further right than
-/// a few cells past that row's text (the run mark sits there). `None`
-/// otherwise, and always `None` before the first snapshot.
-fn hit_under(
-    app: &JadeApp,
-    origin: &Arc<AtomicU64>,
-    cell_w: f32,
-    pos: gpui::Point<Pixels>,
-) -> Option<CommandHit> {
+/// The command of the active terminal under a window-space mouse position: the
+/// position must be inside the grid, on a row of a detected command, and no
+/// further right than a few cells past that row's text (the run mark sits
+/// there). `None` otherwise, and always `None` before the first snapshot.
+fn hit_under(app: &JadeApp, cell_w: f32, pos: gpui::Point<Pixels>) -> Option<CommandHit> {
     /// Cells past the end of the text that still count as the command.
     const SLACK: usize = 10;
     let session = app.active_term()?;
     let snap = session.snapshot.as_ref()?;
-    let packed = origin.load(Ordering::Relaxed);
-    let ox = f32::from_bits((packed >> 32) as u32);
-    let oy = f32::from_bits(packed as u32);
+    let (ox, oy) = grid_origin(session);
     let x = f32::from(pos.x) - ox;
     let y = f32::from(pos.y) - oy;
     if x < 0.0 || y < 0.0 || x >= snap.cols as f32 * cell_w || y >= snap.rows as f32 * CELL_H {
@@ -956,31 +1021,53 @@ fn hit_under(
     (row < hit.last_row || col < hit.end_col + SLACK).then(|| hit.clone())
 }
 
+/// The colors that a pane draws its grid with.
+struct Ink {
+    /// The theme colors for `Color::Default`.
+    fg: u32,
+    bg: u32,
+    palette: &'static [u32; 16],
+    /// The wash of selected cells (see [`SEL_ALPHA`]).
+    sel_tint: u32,
+    red: u32,
+    /// How far each color goes toward `bg`: 0 for the pane with the keyboard,
+    /// [`DIM`] for the others.
+    dim: f32,
+}
+
+impl Ink {
+    fn new(theme: &crate::theme::Theme, front: bool) -> Self {
+        Ink {
+            fg: theme.text,
+            bg: theme.bg,
+            palette: ansi_palette(theme.is_light),
+            sel_tint: theme.accent,
+            red: theme.red,
+            dim: if front { 0.0 } else { DIM },
+        }
+    }
+}
+
 /// Render `count` display rows starting at logical index `top` of the combined
 /// `scrollback ++ cells` buffer (0 = oldest scrollback line). Rows past the end
 /// of the viewport render blank (the buffer never has fewer than the viewport).
-/// Cells inside `sel` get their bg washed toward `sel_tint` (see [`SEL_ALPHA`]).
-#[allow(clippy::too_many_arguments)]
+/// Cells inside `sel` get their bg washed toward the selection tint.
 fn render_window(
     mut grid: Div,
     snap: &GridSnapshot,
     top: usize,
     count: usize,
-    def_fg: u32,
-    def_bg: u32,
-    palette: &[u32; 16],
+    ink: &Ink,
     sel: Option<TermSelection>,
-    sel_tint: u32,
     hover: Option<&CommandHit>,
-    red: u32,
 ) -> Div {
     let n = snap.scrollback.len();
     // The hovered command's rows get an underline under their text (not the
     // pad cells), in the same wash as a selection so the panel stays one ink.
     // A sensitive command's underline leans toward the theme red instead.
     let ul_color = match hover {
-        Some(h) if h.sensitive => blend(def_fg, red, 0.5),
-        _ => blend(def_fg, sel_tint, 0.5),
+        Some(h) if h.sensitive => blend(ink.fg, ink.red, 0.5),
+        _ => blend(ink.fg, ink.sel_tint, 0.5),
     };
     for i in 0..count {
         let idx = top + i;
@@ -995,10 +1082,20 @@ fn render_window(
             let row_ul = hover
                 .filter(|h| h.covers(idx))
                 .and_then(|_| text_extent(row));
-            for r in row_runs(row, def_fg, def_bg, palette, row_sel, sel_tint, row_ul) {
-                let mut span = div().text_color(rgb(r.fg)).child(r.text);
-                if r.bg != def_bg {
-                    span = span.bg(rgb(r.bg));
+            for r in row_runs(
+                row,
+                ink.fg,
+                ink.bg,
+                ink.palette,
+                row_sel,
+                ink.sel_tint,
+                row_ul,
+            ) {
+                let mut span = div()
+                    .text_color(rgb(blend(r.fg, ink.bg, ink.dim)))
+                    .child(r.text);
+                if r.bg != ink.bg {
+                    span = span.bg(rgb(blend(r.bg, ink.bg, ink.dim)));
                 }
                 if r.bold {
                     span = span.font_weight(FontWeight::BOLD);
@@ -1016,23 +1113,24 @@ fn render_window(
     grid
 }
 
+/// The underlay that measures the pane of `session` and fits its PTY to it.
 fn resize_canvas(
     manager: Arc<TermManager>,
-    id: Option<TermId>,
-    last: Arc<AtomicU32>,
-    origin: Arc<AtomicU64>,
+    session: &TermSession,
     cell_w: f32,
 ) -> impl IntoElement {
+    let id = session.id;
+    let last = session.last_size.clone();
+    let origin = session.origin.clone();
     canvas(
         move |_, _, _| {},
         move |bounds: Bounds<Pixels>, _, _window, _| {
             // Record the grid origin in window px so the mouse-selection
             // listeners can map event positions to cells (the canvas fills the
-            // body, and the grid is painted from its top-left).
+            // pane, and the grid is painted from its top-left).
             let ox = f32::from(bounds.origin.x).to_bits() as u64;
             let oy = f32::from(bounds.origin.y).to_bits() as u64;
             origin.store((ox << 32) | oy, Ordering::Relaxed);
-            let Some(id) = id else { return };
             let w = f32::from(bounds.size.width);
             let h = f32::from(bounds.size.height);
             if w <= 0.0 || h <= 0.0 {

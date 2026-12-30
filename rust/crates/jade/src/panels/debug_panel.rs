@@ -6,11 +6,16 @@
 //! Columns: FRAMES (240px, click navigates, frame 0 active) | VARIABLES
 //! (expandable tree, lazy child fetch, expansion survives steps) | CONSOLE
 //! (ANSI-stripped, autoscroll). A pure projection over [`crate::debug::DebugSession`].
+//! While the matrix view is open, it takes the place of the CONSOLE column.
+//!
+//! The Instances window shows the same FRAMES and VARIABLES columns in each of
+//! its debug panes, so these take a [`DebugTarget`].
 
-use gpui::{div, prelude::*, px, rgb, Context, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, rgb, AnyElement, Context, FontWeight, SharedString};
 
 use crate::app::JadeApp;
 use crate::debug::{flatten_vars, DebugStatus};
+use crate::debug_control::{DebugStep, DebugTarget};
 use crate::theme::Theme;
 
 /// Panel height (§5.8 "240px").
@@ -36,9 +41,18 @@ pub fn render(app: &JadeApp, cx: &mut Context<JadeApp>) -> impl IntoElement {
                 .flex_1()
                 .w_full()
                 .overflow_hidden()
-                .child(frames_col(app, &theme, cx))
-                .child(variables_col(app, &theme, cx))
-                .child(console_col(app, &theme)),
+                .child(frames_col(app, DebugTarget::Main, 240., cx))
+                .child(variables_col(app, DebugTarget::Main, cx))
+                .child(if app.debug.matrix.is_some() {
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .child(super::matrix_view::render(app, DebugTarget::Main, cx))
+                        .into_any_element()
+                } else {
+                    console_col(app, &theme).into_any_element()
+                }),
         )
 }
 
@@ -124,23 +138,33 @@ fn header(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl IntoE
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .child(btn("dbg-cont", "play", |a, _| a.debug_continue(), cx))
+                .child(if app.debug.status == DebugStatus::Running {
+                    let pause = |a: &mut JadeApp, _: &mut Context<JadeApp>| {
+                        a.debug_step(DebugTarget::Main, DebugStep::Pause)
+                    };
+                    btn("dbg-pause", "pause", pause, cx)
+                } else {
+                    let go = |a: &mut JadeApp, _: &mut Context<JadeApp>| {
+                        a.debug_step(DebugTarget::Main, DebugStep::Continue)
+                    };
+                    btn("dbg-cont", "play", go, cx)
+                })
                 .child(btn(
                     "dbg-over",
                     "arrow-down",
-                    |a, _| a.debug_step_over(),
+                    |a, _| a.debug_step(DebugTarget::Main, DebugStep::Over),
                     cx,
                 ))
                 .child(btn(
                     "dbg-into",
                     "arrow-down-to-line",
-                    |a, _| a.debug_step_into(),
+                    |a, _| a.debug_step(DebugTarget::Main, DebugStep::Into),
                     cx,
                 ))
                 .child(btn(
                     "dbg-out",
                     "arrow-up-from-line",
-                    |a, _| a.debug_step_out(),
+                    |a, _| a.debug_step(DebugTarget::Main, DebugStep::Out),
                     cx,
                 ))
                 .child(btn("dbg-stop", "square", |a, _| a.action_stop(), cx))
@@ -160,12 +184,23 @@ fn col_label(text: &str, theme: &Theme) -> impl IntoElement {
         .child(text.to_string())
 }
 
-fn frames_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl IntoElement {
+/// The stack frames of a session. A click selects a frame.
+pub(crate) fn frames_col(
+    app: &JadeApp,
+    target: DebugTarget,
+    width: f32,
+    cx: &mut Context<JadeApp>,
+) -> AnyElement {
+    let theme = &app.theme;
+    let Some(session) = app.debug_session(target) else {
+        return div().into_any_element();
+    };
+    let name = target.name();
     let mut col = div()
-        .id("dbg-frames")
+        .id(SharedString::from(format!("{name}-frames")))
         .flex()
         .flex_col()
-        .w(px(240.))
+        .w(px(width))
         .flex_none()
         .h_full()
         .overflow_y_scroll()
@@ -173,10 +208,10 @@ fn frames_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl I
         .border_color(theme.kumo.hairline)
         .child(col_label("FRAMES", theme));
 
-    for (i, f) in app.debug.frames.iter().enumerate() {
-        let active = i == app.debug.active_frame;
+    for (i, f) in session.frames.iter().enumerate() {
+        let active = i == session.active_frame;
         let mut row = div()
-            .id(("frame", i))
+            .id(SharedString::from(format!("{name}-frame-{i}")))
             .flex()
             .flex_col()
             .px(px(10.))
@@ -184,7 +219,7 @@ fn frames_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl I
             .cursor_pointer()
             .hover(|s| s.bg(theme.kumo.fill_hover))
             .on_click(cx.listener(move |a: &mut JadeApp, _e, _w, cx| {
-                a.debug_select_frame(i);
+                a.debug_select_frame(target, i);
                 cx.notify();
             }))
             .child(
@@ -206,12 +241,23 @@ fn frames_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl I
         }
         col = col.child(row);
     }
-    col
+    col.into_any_element()
 }
 
-fn variables_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> impl IntoElement {
+/// The variables of the selected frame. A buffer has a button that shows it as
+/// a matrix.
+pub(crate) fn variables_col(
+    app: &JadeApp,
+    target: DebugTarget,
+    cx: &mut Context<JadeApp>,
+) -> AnyElement {
+    let theme = &app.theme;
+    let Some(session) = app.debug_session(target) else {
+        return div().into_any_element();
+    };
+    let name = target.name();
     let mut col = div()
-        .id("dbg-vars")
+        .id(SharedString::from(format!("{name}-vars")))
         .flex()
         .flex_col()
         .flex_1() // equal share with the console
@@ -225,7 +271,7 @@ fn variables_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
         .border_color(theme.kumo.hairline)
         .child(col_label("VARIABLES", theme));
 
-    for row in flatten_vars(&app.debug) {
+    for row in flatten_vars(session) {
         let indent = 10.0 + row.depth as f32 * 12.0;
         let marker = if row.expandable {
             if row.expanded {
@@ -252,13 +298,13 @@ fn variables_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
         // Expansion caret (only clickable when expandable + has a path).
         let caret: gpui::AnyElement = match (expandable, path.clone()) {
             (true, Some(p)) => div()
-                .id(SharedString::from(format!("var-{p}")))
+                .id(SharedString::from(format!("{name}-var-{p}")))
                 .w(px(10.))
                 .flex_none()
                 .text_color(rgb(theme.muted))
                 .cursor_pointer()
                 .on_click(cx.listener(move |a: &mut JadeApp, _e, _w, cx| {
-                    a.debug_toggle_var(&p);
+                    a.debug_toggle_var(target, &p);
                     cx.notify();
                 }))
                 .child(marker)
@@ -290,9 +336,25 @@ fn variables_col(app: &JadeApp, theme: &Theme, cx: &mut Context<JadeApp>) -> imp
                     .text_color(rgb(theme.muted))
                     .child(row.var.type_.clone()),
             );
-        col = col.child(line);
+        let matrix = crate::matrix::target(row.var).map(|expr| {
+            let expr = expr.to_string();
+            let id = format!("{name}-show-{expr}");
+            let selector = id.clone();
+            crate::kumo::button::icon_button_xs(
+                SharedString::from(id),
+                "grid-3x3",
+                false,
+                &theme.kumo,
+            )
+            .debug_selector(move || selector)
+            .on_click(cx.listener(move |a: &mut JadeApp, _e, _w, cx| {
+                a.open_matrix(target, &expr, cx);
+                cx.notify();
+            }))
+        });
+        col = col.child(line.children(matrix));
     }
-    col
+    col.into_any_element()
 }
 
 fn console_col(app: &JadeApp, theme: &Theme) -> impl IntoElement {
@@ -342,6 +404,6 @@ fn console_col(app: &JadeApp, theme: &Theme) -> impl IntoElement {
 }
 
 /// Shorten a path to its basename for the compact frame/status readouts.
-fn short(path: &str) -> &str {
+pub(crate) fn short(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }

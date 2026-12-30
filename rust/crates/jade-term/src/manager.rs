@@ -9,7 +9,8 @@
 
 use std::collections::HashMap;
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::Path;
+use std::os::unix::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -251,6 +252,59 @@ fn wait_exit(pid: libc::pid_t, timeout: Duration) -> bool {
     }
 }
 
+/// The current directory of the process `pid`, from the kernel.
+#[cfg(target_os = "macos")]
+fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
+    // SAFETY: the struct is plain data, so all zeros is a valid value.
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: the kernel writes `size` bytes at most, and `info` has that size.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if written != size {
+        return None;
+    }
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .as_flattened()
+        .iter()
+        .map(|&c| c as u8)
+        .take_while(|&b| b != 0)
+        .collect();
+    (!path.is_empty()).then(|| PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
+
+/// The current directory of the process `pid`, from `/proc`.
+#[cfg(not(target_os = "macos"))]
+fn process_cwd(pid: libc::pid_t) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+/// The path of the terminal device behind the PTY master `fd`.
+fn device_path(fd: RawFd) -> Option<PathBuf> {
+    // `ptsname` returns a static buffer, so one call runs at a time.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _one_call = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the pointer is null or a C string that stays valid until the
+    // next call, and the lock keeps that call away.
+    unsafe {
+        let name = libc::ptsname(fd);
+        if name.is_null() {
+            return None;
+        }
+        let bytes = std::ffi::CStr::from_ptr(name).to_bytes().to_vec();
+        Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+    }
+}
+
 struct ManagerInner {
     instances: HashMap<TermId, Instance>,
     next_id: TermId,
@@ -351,6 +405,32 @@ impl TermManager {
         env: &[(String, String)],
     ) -> Result<TermId, TermError> {
         self.spawn(cwd, Shell::new(program.to_string(), args.to_vec()), env, true)
+    }
+
+    /// Open a terminal for a program that another process starts, and return
+    /// its id and the path of its device (`/dev/ttys004`).
+    ///
+    /// A debugger starts the program that it controls, so this manager cannot.
+    /// The debugger gives the device to the program as stdin, stdout, and
+    /// stderr. A child that only sleeps keeps the device open: the text stays
+    /// after the program ends, and the next program can use the same screen.
+    /// The child ignores the keys that send a signal (Ctrl-C, Ctrl-\, Ctrl-Z).
+    pub fn create_tty(&self, cwd: &Path) -> Result<(TermId, PathBuf), TermError> {
+        let hold = "trap '' INT QUIT TSTP; exec /bin/sleep 2147483647";
+        let args = vec!["-c".to_string(), hold.to_string()];
+        let id = self.create_with_command(cwd, "/bin/sh", &args, &[])?;
+        let device = {
+            let inner = self.inner.lock().unwrap();
+            inner.instances.get(&id).and_then(|inst| device_path(inst.master_fd))
+        };
+        match device {
+            Some(path) => Ok((id, path)),
+            None => {
+                let e = std::io::Error::last_os_error();
+                self.destroy(id);
+                Err(TermError::PtyUnavailable(e))
+            }
+        }
     }
 
     /// Allocate a PTY, start `shell` in `cwd`, and register the instance.
@@ -506,6 +586,14 @@ impl TermManager {
         for r in reapers {
             let _ = r.join();
         }
+    }
+
+    /// The directory that the process of terminal `id` is in now. After a `cd`
+    /// it is not the directory that the terminal started in. `None` for an
+    /// unknown id, for a process that ended, and when the system cannot tell.
+    pub fn cwd(&self, id: TermId) -> Option<PathBuf> {
+        let pid = self.inner.lock().unwrap().instances.get(&id)?.child_pid;
+        process_cwd(pid)
     }
 
     /// True if `id` refers to a live instance.

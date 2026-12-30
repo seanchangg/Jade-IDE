@@ -281,3 +281,66 @@ async fn create_with_command_applies_env() {
     assert!(found, "expected env to print the custom variable");
     manager.destroy(id);
 }
+
+/// `cwd` follows a `cd` in the shell, and an unknown id has no directory.
+#[tokio::test]
+async fn cwd_follows_the_shell() {
+    let start = std::env::temp_dir().canonicalize().unwrap();
+    let next = Path::new("/usr/bin");
+    let manager = TermManager::new();
+    let id = manager.create_with_shell(&start, Path::new(SH)).expect("PTY available");
+    let in_dir = |dir: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while manager.cwd(id).as_deref() != Some(dir) {
+            assert!(Instant::now() < deadline, "not in {dir:?}: {:?}", manager.cwd(id));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    in_dir(&start);
+    manager.write(id, b"cd /usr/bin\n");
+    in_dir(next);
+    manager.destroy(id);
+    assert_eq!(manager.cwd(id), None);
+}
+
+/// A program that another process starts (a debugger does that) uses the
+/// device of `create_tty`: its text comes to the grid, it reads the keys, and
+/// Ctrl-C does not close the terminal. The text stays after the program ends.
+#[tokio::test]
+async fn create_tty_serves_a_program_of_another_process() {
+    use std::fs::OpenOptions;
+    use std::process::{Command, Stdio};
+    let manager = TermManager::new();
+    let mut events = manager.take_events().unwrap();
+    let (id, device) = manager.create_tty(Path::new("/tmp")).expect("a tty");
+    assert!(device.starts_with("/dev"), "{device:?}");
+    let open = || -> Stdio {
+        OpenOptions::new().read(true).write(true).open(&device).unwrap().into()
+    };
+    let script = "test -t 1 && echo is-a-tty; read line; echo got-$line";
+    let mut child = Command::new(SH)
+        .args(["-c", script])
+        .stdin(open())
+        .stdout(open())
+        .stderr(open())
+        .spawn()
+        .unwrap();
+    let has = |text: &'static str| {
+        move |snap: &jade_term::GridSnapshot| {
+            snap.cells.iter().any(|row| {
+                let line: String = row.iter().map(|c| c.ch).collect();
+                line.trim_end() == text
+            })
+        }
+    };
+    assert!(wait_for_snapshot(&manager, id, Duration::from_secs(5), has("is-a-tty")).await);
+    manager.write(id, b"hello\r");
+    assert!(wait_for_snapshot(&manager, id, Duration::from_secs(5), has("got-hello")).await);
+    assert!(child.wait().unwrap().success());
+
+    manager.write(id, &[0x03]);
+    assert_eq!(wait_for_exit(&mut events, id, Duration::from_millis(400)).await, None);
+    assert!(has("got-hello")(&manager.snapshot(id).unwrap()));
+    manager.destroy(id);
+    assert!(!manager.contains(id));
+}

@@ -26,10 +26,12 @@ static HEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^0x[0-9a-fA-F]+$"
 /// Matches an all-zero (null) pointer value. Port of `/^0x0+$/`.
 static NULL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^0x0+$").unwrap());
 
-/// Backtrace frame line. Port of the regex at `debug-driver.ts:394`:
-/// ``frame #N: 0xADDR module`func at file:line[:col]``.
-static BT_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"frame #(\d+):.+?`(.+?)\s+at\s+(\S+?):(\d+)").unwrap());
+/// Backtrace frame line. The last ` at ` counts, because a string argument can
+/// contain the same word:
+/// ``frame #N: 0xADDR module`func at file:line[:col] [opt]``.
+static BT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"frame #(\d+): .+?`(.+) at (.+?):(\d+)(?::\d+)?(?: \[[a-z]+\])*\s*$").unwrap()
+});
 
 /// Node accumulated while walking the indented lldb tree. We build an arena of
 /// these (parent/child by index) because the TS version mutates a shared
@@ -101,7 +103,9 @@ pub fn parse_variables(output: &str, root_path: Option<&str>) -> Vec<LocalVariab
         }
 
         let path = match parent {
-            None => root_path.map(str::to_string).unwrap_or_else(|| name.clone()),
+            None => root_path
+                .map(str::to_string)
+                .unwrap_or_else(|| name.clone()),
             Some(p) => {
                 let pp = arena[p].var.path.as_deref().unwrap_or("");
                 if name.starts_with('[') {
@@ -196,6 +200,85 @@ pub fn parse_backtrace(output: &str) -> Vec<StackFrame> {
         }
     }
     frames
+}
+
+static STOP_REASON_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[* ] thread #\d+.*?stop reason = (.+)$").unwrap());
+
+static SELECTED_FRAME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\* frame #(\d+): ").unwrap());
+
+/// The start of each message of the expression parser.
+static USER_EXPRESSION_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^<user expression \d+>:\d+:\d+: ").unwrap());
+
+static BREAKPOINT_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(\d+): file = '(.*)', line = (\d+),").unwrap());
+
+static INDEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[\d+\] = ").unwrap());
+static INTEGER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b\d+\b").unwrap());
+
+/// The stop reason in a thread line of `bt` or of a stop block. Only a thread
+/// line counts: a string argument of a frame can contain the same words.
+pub(crate) fn stop_reason(line: &str) -> Option<String> {
+    STOP_REASON_RE
+        .captures(line)
+        .map(|found| found[1].trim().to_string())
+}
+
+/// The frame that lldb selected, from `bt` output.
+pub(crate) fn selected_frame(output: &str) -> Option<u32> {
+    output
+        .lines()
+        .find_map(|line| SELECTED_FRAME_RE.captures(line)?[1].parse().ok())
+}
+
+/// The first error message in a reply, without the parts that only lldb needs.
+pub(crate) fn error_text(reply: &str) -> Option<String> {
+    let message = reply
+        .lines()
+        .find_map(|line| Some(line.split_once("error: ")?.1.trim()))?;
+    Some(USER_EXPRESSION_RE.replace(message, "").into_owned())
+}
+
+/// The numbers of the breakpoints at `file:line` in `breakpoint list` output.
+/// A breakpoint with the same full path wins against one with the same name.
+pub(crate) fn breakpoint_ids(output: &str, file: &str, line: u32) -> Vec<u32> {
+    let name = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
+    let on_line: Vec<(u32, String)> = output
+        .lines()
+        .filter_map(|text| BREAKPOINT_RE.captures(text))
+        .filter(|found| found[3].parse() == Ok(line))
+        .filter_map(|found| Some((found[1].parse().ok()?, found[2].to_string())))
+        .collect();
+    let ids = |same: &dyn Fn(&str) -> bool| -> Vec<u32> {
+        on_line
+            .iter()
+            .filter(|(_, path)| same(path))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    let exact = ids(&|path| path == file);
+    if !exact.is_empty() {
+        return exact;
+    }
+    ids(&|path| name(path) == name(file))
+}
+
+/// The integers in the result of an `expression` command. The result is one
+/// value, `(T) $0 = 3`, or an array, `(T[2]) $0 = ([0] = 3, [1] = 4)`.
+pub(crate) fn result_integers(reply: &str) -> Vec<u64> {
+    let Some((_, value)) = reply
+        .find("$")
+        .and_then(|start| reply[start..].split_once(" = "))
+    else {
+        return Vec::new();
+    };
+    let value = INDEX_RE.replace_all(value, "");
+    INTEGER_RE
+        .find_iter(&value)
+        .filter_map(|number| number.as_str().parse().ok())
+        .collect()
 }
 
 #[cfg(test)]
@@ -446,5 +529,73 @@ JADE_LLDB> "#;
     #[test]
     fn backtrace_without_frames_is_empty() {
         assert!(parse_backtrace("Process 1 exited with status = 0").is_empty());
+    }
+
+    #[test]
+    fn a_backtrace_frame_can_have_flags_and_strings() {
+        let frames = parse_backtrace(
+            "  * frame #3: 0x0000000100000f2c prog`log(s=\"look at x:9\") at my file.cpp:12:3 [opt] [inlined]\n",
+        );
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].index, 3);
+        assert_eq!(frames[0].function_name, "log(s=\"look at x:9\")");
+        assert_eq!(frames[0].file, "my file.cpp");
+        assert_eq!(frames[0].line, 12);
+    }
+
+    #[test]
+    fn stop_reason_and_selected_frame_of_a_backtrace() {
+        let reason = BACKTRACE.lines().find_map(stop_reason);
+        assert_eq!(reason.as_deref(), Some("breakpoint 1.1"));
+        assert_eq!(
+            stop_reason("    frame #1: 0x1 p`f(s=\"* thread #1, stop reason = x\") at p.cpp:3"),
+            None
+        );
+        assert_eq!(selected_frame(BACKTRACE), Some(0));
+        assert_eq!(selected_frame("    frame #1: 0x1 p`main at p.cpp:3"), None);
+    }
+
+    // Real text of lldb-1703.
+    #[test]
+    fn the_first_error_is_the_useful_one() {
+        let reply =
+            "        ^\n        |error: expected expression\n        |error: expected ']'\n";
+        assert_eq!(error_text(reply).as_deref(), Some("expected expression"));
+        assert_eq!(
+            error_text(
+                "error: <user expression 0>:1:1: use of undeclared identifier 'foo'\n    1 | foo\n"
+            )
+            .as_deref(),
+            Some("use of undeclared identifier 'foo'")
+        );
+        assert_eq!(error_text("(int) x = 7\n"), None);
+    }
+
+    #[test]
+    fn breakpoint_ids_agree_with_the_line_and_the_path() {
+        let list = "Current breakpoints:\n\
+            1: file = '/a/q.cpp', line = 4, exact_match = 0, locations = 1\n  \
+            1.1: where = q`main + 16 at q.cpp:4:26, address = 0x1, unresolved, hit count = 0\n\n\
+            2: file = '/b/q.cpp', line = 4, exact_match = 0, locations = 0 (pending)\n\n\
+            3: file = '/a/q.cpp', line = 42, exact_match = 0, locations = 0 (pending)\n";
+        assert_eq!(breakpoint_ids(list, "/a/q.cpp", 4), [1]);
+        assert_eq!(breakpoint_ids(list, "q.cpp", 4), [1, 2]);
+        assert_eq!(breakpoint_ids(list, "/a/q.cpp", 42), [3]);
+        assert!(breakpoint_ids(list, "/a/other.cpp", 4).is_empty());
+    }
+
+    #[test]
+    fn integers_of_an_expression_result() {
+        assert_eq!(result_integers("(unsigned long long) $16 = 40\n"), [40]);
+        assert_eq!(
+            result_integers("(unsigned long long[2]) $0 = ([0] = 105553116266496, [1] = 1024)\n"),
+            [105553116266496, 1024]
+        );
+        assert_eq!(
+            result_integers("(unsigned long long[2]) $0 = {\n  [0] = 0\n  [1] = 7\n}\n"),
+            [0, 7]
+        );
+        assert_eq!(result_integers("(float[2]) $0 = (1, 2)\n"), [1, 2]);
+        assert!(result_integers("error: no\n").is_empty());
     }
 }
