@@ -9417,6 +9417,39 @@ async fn history_of_a_file_with_no_repo(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file with a rename that is not committed keeps the versions of its old
+/// name. The diff compares the editor text with the last version of the old
+/// name, and the rail names the old file.
+#[gpui::test]
+async fn history_keeps_the_versions_after_a_rename(cx: &mut TestAppContext) {
+    use crate::panels::history_view::Pick;
+    let (dir, file) = history_workspace();
+    let renamed = dir.join("messaging.cpp");
+    std::fs::rename(&file, &renamed).unwrap();
+    std::fs::write(&renamed, format!("{HISTORY_V3}// end\n")).unwrap();
+    let (app, cx) = history_window(cx, &dir, &renamed);
+
+    app.read_with(cx, |app, _| {
+        let h = &app.history;
+        let subjects: Vec<&str> = h.versions().iter().map(|v| v.subject.as_str()).collect();
+        assert_eq!(subjects, vec!["add delta", "rename beta", "start"]);
+        assert_eq!(h.history.as_ref().unwrap().old_name().as_deref(), Some("main.cpp"));
+        assert_eq!(h.pick, Pick::Working);
+        let view = h.view.as_ref().expect("the diff is ready");
+        assert_eq!((view.added, view.removed, view.live), (1, 0, true));
+    });
+
+    // An old version opens, though the new name is not in that commit.
+    cx.simulate_keystrokes("left left");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.history.pick, Pick::Version(1));
+        let view = app.history.view.as_ref().expect("the diff is ready");
+        assert_eq!((view.added, view.removed), (2, 2));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The view stays open when another file becomes active, and it shows the
 /// history of that file. A PDF tab shows its pages, and the view comes back
 /// with the next text file. A jump to a line of another file, and the close

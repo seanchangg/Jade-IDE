@@ -353,8 +353,11 @@ impl HistoryState {
     }
 
     /// The words under the title for the editor text.
-    fn working_note(&self) -> &'static str {
-        if self.loading {
+    fn working_note(&self) -> String {
+        if let Some(old) = self.history.as_ref().and_then(|h| h.old_name()) {
+            return format!("Renamed from {old}, not committed");
+        }
+        let note = if self.loading {
             "Reading the history"
         } else if self.history.is_none() {
             "This file is not in a git repository"
@@ -364,13 +367,14 @@ impl HistoryState {
             "Same as the last version"
         } else {
             "Changes that are not committed"
-        }
+        };
+        note.to_string()
     }
 
     /// The title of the picked entry, and the line under it.
     fn title(&self) -> (String, String) {
         match self.pick {
-            Pick::Working => ("Current version".to_string(), self.working_note().to_string()),
+            Pick::Working => ("Current version".to_string(), self.working_note()),
             Pick::Version(i) => match self.versions().get(i) {
                 Some(v) => (
                     format!(
@@ -2175,7 +2179,7 @@ fn entry_row(app: &JadeApp, ix: usize, theme: &Theme, cx: &mut Context<JadeApp>)
         Some(Entry::Working) => (
             Pick::Working,
             "Current version".to_string(),
-            h.working_note().to_string(),
+            h.working_note(),
             h.working,
         ),
         Some(Entry::Version(i)) => match h.versions().get(*i) {

@@ -15,6 +15,11 @@ use jade_log::time::local;
 
 /// The maximum number of commits that `load_history` reads.
 pub const MAX_VERSIONS: usize = 500;
+/// The smallest share of equal text that makes a new file the rename of a
+/// deleted file. This is the default of git.
+const MIN_SIMILARITY: f64 = 0.5;
+/// The maximum number of deleted files that the search for a rename reads.
+const MAX_RENAME_CANDIDATES: usize = 64;
 
 /// One commit that changed the file.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,8 +43,24 @@ pub struct FileHistory {
     pub repo_root: PathBuf,
     /// The repo-relative path of the file now.
     pub rel_path: PathBuf,
+    /// The repo-relative path of the file in the last commit, when a rename
+    /// of the file is not committed.
+    pub renamed_from: Option<PathBuf>,
     /// Newest first. Empty when git does not track the file.
     pub versions: Vec<Version>,
+}
+
+impl FileHistory {
+    /// The old name of a file with a rename that is not committed. It is the
+    /// repo-relative path when the file also moved to another directory.
+    pub fn old_name(&self) -> Option<String> {
+        let old = self.renamed_from.as_ref()?;
+        let shown = match old.file_name() {
+            Some(name) if old.parent() == self.rel_path.parent() => Path::new(name),
+            _ => old,
+        };
+        Some(shown.display().to_string())
+    }
 }
 
 /// A `git` command that runs in `dir` and takes no optional locks.
@@ -79,7 +100,20 @@ pub fn load_history(file: &Path) -> Option<FileHistory> {
     let repo_root = Path::new(top.trim_end_matches(['\n', '\r'])).canonicalize().ok()?;
     let rel_path = file.strip_prefix(&repo_root).ok()?.to_path_buf();
 
-    let out = git(&repo_root)
+    // Git records a rename only at a commit. Before that, the log of the
+    // new path is empty, so read the log of the path that the last commit has.
+    let renamed_from = if in_head(&repo_root, &rel_path) {
+        None
+    } else {
+        uncommitted_rename(&repo_root, &file, &rel_path)
+    };
+    let versions = log_versions(&repo_root, renamed_from.as_ref().unwrap_or(&rel_path));
+    Some(FileHistory { repo_root, rel_path, renamed_from, versions })
+}
+
+/// Blocking. The commits that changed `rel_path`, newest first.
+fn log_versions(repo_root: &Path, rel_path: &Path) -> Vec<Version> {
+    let out = git(repo_root)
         .args([
             "log",
             "--follow",
@@ -91,21 +125,101 @@ pub fn load_history(file: &Path) -> Option<FileHistory> {
         ])
         .arg(format!("-n{MAX_VERSIONS}"))
         .arg("--")
-        .arg(&rel_path)
-        .output()
-        .ok()?;
+        .arg(rel_path)
+        .output();
     // A repo with no commits makes `git log` fail. The file then has no
     // versions, but it is still in a work tree.
-    let versions = if out.status.success() {
-        parse_log(&String::from_utf8_lossy(&out.stdout), &rel_path)
-    } else {
-        Vec::new()
-    };
-    Some(FileHistory { repo_root, rel_path, versions })
+    match out {
+        Ok(out) if out.status.success() => {
+            parse_log(&String::from_utf8_lossy(&out.stdout), rel_path)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The git object name of `rel_path` at `rev`. Git always uses "/" as the
+/// separator.
+fn object_name(rev: &str, rel_path: &Path) -> String {
+    let rel = rel_path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{rev}:{rel}")
+}
+
+/// Blocking. True when the last commit has `rel_path`.
+fn in_head(repo_root: &Path, rel_path: &Path) -> bool {
+    git(repo_root)
+        .args(["cat-file", "-e"])
+        .arg(object_name("HEAD", rel_path))
+        .stdout(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Blocking. The path that `file` has in the last commit, when a rename of
+/// it is not committed. The candidates are the files that the last commit
+/// has and the work tree does not. The most similar one is the answer, if it
+/// is as similar as git needs for a rename. It works for a staged rename and
+/// for a rename that is not staged.
+fn uncommitted_rename(repo_root: &Path, file: &Path, rel_path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let out = git(repo_root)
+        .args(["diff", "--no-renames", "--name-only", "--diff-filter=D", "-z", "HEAD"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let deleted = String::from_utf8_lossy(&out.stdout);
+    let mut paths: Vec<&Path> =
+        deleted.split('\0').filter(|p| !p.is_empty()).map(Path::new).collect();
+    // The likely ones first: a file that moved keeps its name, and a file
+    // with a new name stays in its directory.
+    paths.sort_by_key(|p| {
+        (p.file_name() != rel_path.file_name(), p.parent() != rel_path.parent())
+    });
+    let mut best: Option<(f64, &Path)> = None;
+    for path in paths.into_iter().take(MAX_RENAME_CANDIDATES) {
+        let Some(old) = content_at(repo_root, "HEAD", path) else {
+            continue;
+        };
+        let score = similarity(&old, &text);
+        if score >= MIN_SIMILARITY && best.is_none_or(|(b, _)| score > b) {
+            best = Some((score, path));
+        }
+        if score == 1.0 {
+            break;
+        }
+    }
+    best.map(|(_, p)| p.to_path_buf())
+}
+
+/// The share of the text that `old` and `new` have in common, from 0 to 1.
+/// It counts the bytes of the equal lines in any order, against the longer
+/// text. Git measures a rename in the same way.
+fn similarity(old: &str, new: &str) -> f64 {
+    let longer = old.len().max(new.len());
+    if longer == 0 {
+        return 0.0;
+    }
+    let mut lines: HashMap<&str, usize> = HashMap::new();
+    for line in old.split_inclusive('\n') {
+        *lines.entry(line).or_default() += 1;
+    }
+    let mut common = 0;
+    for line in new.split_inclusive('\n') {
+        if let Some(n) = lines.get_mut(line).filter(|n| **n > 0) {
+            *n -= 1;
+            common += line.len();
+        }
+    }
+    common as f64 / longer as f64
 }
 
 /// Parses the output of `git log -z --name-only` with the format of
-/// `load_history`. Each record is "\x1e" + header + "\0\n" + path + "\0".
+/// `log_versions`. Each record is "\x1e" + header + "\0\n" + path + "\0".
 /// A merge commit has no path. It gets the path of the newer version.
 fn parse_log(text: &str, rel_path: &Path) -> Vec<Version> {
     let mut versions: Vec<Version> = Vec::new();
@@ -155,7 +269,7 @@ pub fn load_stats(history: &FileHistory) -> HashMap<String, (usize, usize)> {
         ])
         .arg(format!("-n{MAX_VERSIONS}"))
         .arg("--")
-        .arg(&history.rel_path)
+        .arg(history.renamed_from.as_ref().unwrap_or(&history.rel_path))
         .output();
     match out {
         Ok(out) if out.status.success() => parse_numstat(&String::from_utf8_lossy(&out.stdout)),
@@ -189,16 +303,10 @@ fn parse_numstat(text: &str) -> HashMap<String, (usize, usize)> {
 /// path does not exist at that commit, or the blob is not valid UTF-8 /
 /// looks binary (a NUL byte).
 pub fn content_at(repo_root: &Path, sha: &str, rel_path: &Path) -> Option<String> {
-    // Git object names always use "/" as the separator.
-    let rel = rel_path
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
     // `cat-file blob` gives the raw bytes. It runs no textconv filter.
     let out = git(repo_root)
         .args(["cat-file", "blob"])
-        .arg(format!("{sha}:{rel}"))
+        .arg(object_name(sha, rel_path))
         .output()
         .ok()?;
     if !out.status.success() || out.stdout.contains(&0) {
@@ -1043,6 +1151,80 @@ mod tests {
         assert_eq!(content_at(&h.repo_root, &v.sha, &v.path).as_deref(), Some(second));
         // The new name does not exist at the oldest commit.
         assert_eq!(content_at(&h.repo_root, &h.versions[3].sha, &h.rel_path), None);
+    }
+
+    /// A rename that is not committed keeps the versions of the old name,
+    /// before and after `git add`. A file that moved to another directory
+    /// keeps them too.
+    #[test]
+    fn history_follows_a_rename_that_is_not_committed() {
+        let repo = TempRepo::new();
+        let first = "one\ntwo\nthree\nfour\nfive\n";
+        repo.write("old.txt", first);
+        repo.write("other.txt", "red\ngreen\nblue\n");
+        repo.git(&["add", "."]);
+        repo.commit("first");
+        repo.write("old.txt", "one\ntwo\nthree\nfour\nfive\nsix\n");
+        repo.commit("second");
+        // A second deleted file must not take the place of the correct one.
+        std::fs::remove_file(repo.0.join("other.txt")).unwrap();
+        std::fs::remove_file(repo.0.join("old.txt")).unwrap();
+        repo.write("new.txt", "one\ntwo\nthree\nfour\nfive\nsix\nseven\n");
+
+        let check = |file: &str, old_name: &str| {
+            let h = load_history(&repo.0.join(file)).expect("history");
+            assert_eq!(h.rel_path, PathBuf::from(file));
+            assert_eq!(h.renamed_from, Some(PathBuf::from("old.txt")));
+            assert_eq!(h.old_name().as_deref(), Some(old_name));
+            let subjects: Vec<&str> = h.versions.iter().map(|v| v.subject.as_str()).collect();
+            assert_eq!(subjects, vec!["second", "first"]);
+            let v = &h.versions[1];
+            assert_eq!(content_at(&h.repo_root, &v.sha, &v.path).as_deref(), Some(first));
+            let stats = load_stats(&h);
+            assert_eq!(stats.get(&h.versions[0].sha), Some(&(1, 0)));
+            assert_eq!(stats.get(&v.sha), Some(&(5, 0)));
+        };
+        check("new.txt", "old.txt");
+        repo.git(&["add", "-A"]);
+        check("new.txt", "old.txt");
+        std::fs::create_dir(repo.0.join("lib")).unwrap();
+        repo.git(&["mv", "new.txt", "lib/new.txt"]);
+        check("lib/new.txt", "old.txt");
+
+        // After the commit, git follows the rename.
+        repo.commit("rename");
+        let h = load_history(&repo.0.join("lib/new.txt")).expect("history");
+        assert_eq!(h.renamed_from, None);
+        assert_eq!(h.versions.len(), 3);
+    }
+
+    /// A new file with other text does not get the versions of a deleted
+    /// file. A copy of a file that is still there gets none either.
+    #[test]
+    fn a_new_file_is_not_a_rename() {
+        let repo = TempRepo::new();
+        repo.write("gone.txt", "one\ntwo\nthree\nfour\n");
+        repo.write("stays.txt", "red\ngreen\nblue\n");
+        repo.git(&["add", "."]);
+        repo.commit("first");
+        std::fs::remove_file(repo.0.join("gone.txt")).unwrap();
+        repo.write("new.txt", "one\nalpha\nbeta\ngamma\ndelta\n");
+        repo.write("copy.txt", "red\ngreen\nblue\n");
+        for file in ["new.txt", "copy.txt"] {
+            let h = load_history(&repo.0.join(file)).expect("in a work tree");
+            assert_eq!(h.renamed_from, None, "{file}");
+            assert!(h.versions.is_empty(), "{file}");
+        }
+    }
+
+    #[test]
+    fn similarity_counts_equal_lines() {
+        assert_eq!(similarity("a\nb\n", "a\nb\n"), 1.0);
+        assert_eq!(similarity("a\nb\n", "b\na\n"), 1.0);
+        assert_eq!(similarity("a\nb\n", "a\nc\n"), 0.5);
+        assert_eq!(similarity("a\n", "a\na\n"), 0.5);
+        assert_eq!(similarity("a\n", "b\n"), 0.0);
+        assert_eq!(similarity("", ""), 0.0);
     }
 
     #[test]
