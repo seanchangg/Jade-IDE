@@ -290,14 +290,14 @@ fn floor_boundary(text: &str, index: usize) -> usize {
     i
 }
 
-fn is_word(c: char) -> bool {
+pub(crate) fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
 /// The span around the byte `at` of `text` in which each character is `part`
 /// of the unit: a word, or a line. With no such character at `at`, the span
 /// is the one character there.
-fn span_at(text: &str, at: usize, part: impl Fn(char) -> bool) -> (usize, usize) {
+pub(crate) fn span_at(text: &str, at: usize, part: impl Fn(char) -> bool) -> (usize, usize) {
     let at = floor_boundary(text, at);
     let start = text[..at]
         .char_indices()

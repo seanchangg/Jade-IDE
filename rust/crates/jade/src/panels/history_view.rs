@@ -19,7 +19,8 @@
 //!   and marks the changed words inside a changed line. The map on its
 //!   right edge shows where the changes are. When the new side of the diff
 //!   is the editor text, each change has a button that puts the old lines
-//!   back, as one edit that undo takes back.
+//!   back, as one edit that undo takes back. A drag selects text, and ⌘C
+//!   copies it with no line numbers and no signs. ⌘A selects all of it.
 //! - The rail lists the versions by day, newest first.
 //!
 //! Speed: `git` runs off the UI thread (`JadeApp::history_blocking`), and a
@@ -36,12 +37,13 @@ use std::time::Duration;
 
 use gpui::{
     canvas, deferred, div, fill, point, prelude::*, px, rgb, rgba, size, uniform_list, AnyElement,
-    Bounds, Context, HighlightStyle, KeyDownEvent, ListHorizontalSizingBehavior, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Rgba, ScrollStrategy, ScrollWheelEvent,
-    StyledText, UniformListScrollHandle,
+    Bounds, ClipboardItem, Context, DispatchPhase, HighlightStyle, KeyDownEvent,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, Rgba, ScrollStrategy, ScrollWheelEvent, StyledText, UniformListScrollHandle,
 };
 
 use crate::app::{AppEvent, JadeApp, ToastKind};
+use crate::beautiful::select::{is_word, span_at};
 use crate::editor_view;
 use crate::git_history::{self, DiffLine, FileHistory, LineKind, Version};
 use crate::highlight::{self, Span, TokenPalette};
@@ -72,6 +74,14 @@ const ACT_W: f32 = 20.0;
 const NUM_W: f32 = 44.0;
 const SIGN_W: f32 = 16.0;
 const GUTTER_W: f32 = ACT_W + 2.0 * NUM_W + SIGN_W;
+/// Width of the bar in the color of the change, left of the columns.
+const EDGE_W: f32 = 2.0;
+/// Space above the first row of the diff.
+const LIST_PAD: f32 = 8.0;
+/// Time between two scroll steps while a drag is past the edge of the diff,
+/// and the longest step in px.
+const EDGE_SCROLL_MS: u64 = 30;
+const EDGE_SCROLL_MAX: f32 = 40.0;
 /// Width of the change map on the right edge of the diff.
 const MAP_W: f32 = 10.0;
 const FONT_PX: f32 = 13.0;
@@ -136,6 +146,29 @@ pub enum Row {
     Line(usize),
     /// `count` unchanged lines from `lines[from]`, folded into one row.
     Gap { from: usize, count: usize },
+}
+
+/// A place in the text of the diff: `lines[line]`, and a byte of its text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Spot {
+    pub line: usize,
+    pub byte: usize,
+}
+
+/// The text selection of the diff: where the press was, and where the
+/// pointer is. The two are equal for no selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextSel {
+    pub anchor: Spot,
+    pub head: Spot,
+}
+
+impl TextSel {
+    /// The two ends in reading order. None for no selection.
+    fn ends(&self) -> Option<(Spot, Spot)> {
+        let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        (a < b).then_some((a, b))
+    }
 }
 
 /// One row of the rail.
@@ -240,6 +273,12 @@ pub struct HistoryState {
     pub failed: bool,
     /// The hunk that the last jump went to.
     pub hunk_at: Option<usize>,
+    /// The selected text. Its places are in the lines of `view`.
+    pub sel: Option<TextSel>,
+    /// The pointer of a drag that selects text, in window px.
+    pub sel_drag: Option<Point<Pixels>>,
+    /// True while the diff scrolls under a drag that is past its edge.
+    edge_scroll: bool,
     /// True while the replay runs.
     pub playing: bool,
     /// True while a drag on the timeline is in progress.
@@ -288,6 +327,9 @@ impl HistoryState {
             pending: false,
             failed: false,
             hunk_at: None,
+            sel: None,
+            sel_drag: None,
+            edge_scroll: false,
             playing: false,
             scrub: false,
             hover_slot: None,
@@ -480,6 +522,57 @@ fn hunk_rows(rows: &[Row], hunks: &[Range<usize>]) -> Vec<usize> {
         }
     }
     out
+}
+
+/// The text between two places of the diff, with one newline between lines.
+/// A line that is in a fold is a part of it, as in the editor.
+fn text_between(lines: &[DiffLine], from: Spot, to: Spot) -> String {
+    let mut out = String::new();
+    for i in from.line..=to.line {
+        let Some(line) = lines.get(i) else {
+            break;
+        };
+        if i > from.line {
+            out.push('\n');
+        }
+        let start = if i == from.line { from.byte } else { 0 };
+        let end = if i == to.line { to.byte } else { line.text.len() };
+        out.push_str(line.text.get(start..end).unwrap_or_default());
+    }
+    out
+}
+
+/// The part of line `i` that is selected, in bytes of its text, and whether
+/// the selection goes on to the next line.
+fn selected_part(ends: Option<(Spot, Spot)>, i: usize, len: usize) -> (Option<Range<usize>>, bool) {
+    let Some((from, to)) = ends.filter(|(from, to)| (from.line..=to.line).contains(&i)) else {
+        return (None, false);
+    };
+    let start = if i == from.line { from.byte } else { 0 };
+    let end = if i == to.line { to.byte } else { len };
+    ((start < end).then_some(start..end), i < to.line)
+}
+
+/// How far `v` is outside `lo..hi`: less than zero before it, and more than
+/// zero after it.
+fn outside(v: f32, lo: f32, hi: f32) -> f32 {
+    (v - hi).max(0.0) + (v - lo).min(0.0)
+}
+
+/// `top` painted on `under`, as one color. A run of text has one background.
+fn over(top: Rgba, under: Rgba) -> Rgba {
+    let rest = under.a * (1.0 - top.a);
+    let a = top.a + rest;
+    if a <= 0.0 {
+        return CLEAR;
+    }
+    let mix = |t: f32, u: f32| (t * top.a + u * rest) / a;
+    Rgba {
+        r: mix(top.r, under.r),
+        g: mix(top.g, under.g),
+        b: mix(top.b, under.b),
+        a,
+    }
 }
 
 /// The rows of the rail: the editor text, then the versions under a label
@@ -889,6 +982,13 @@ impl JadeApp {
                 }
                 h.pending = false;
                 let keep = std::mem::take(&mut h.keep_scroll);
+                // The selection is a range of the lines on screen, so it
+                // stays only when the new diff has the same lines.
+                let same = matches!((&h.view, &view), (Some(a), Some(b)) if a.lines == b.lines);
+                if !same {
+                    h.sel = None;
+                    h.sel_drag = None;
+                }
                 let Some(mut view) = view else {
                     h.view = None;
                     h.failed = true;
@@ -1204,6 +1304,178 @@ impl JadeApp {
         self.history.scroll.scroll_to_item(row, ScrollStrategy::Center);
     }
 
+    // ── the text selection ───────────────────────────────────────────────
+
+    /// The place in the text that is nearest to the window point `at`. A
+    /// point outside the diff gives a place on its first or last row on
+    /// screen. None when the diff has no lines.
+    fn history_spot_at(&self, at: Point<Pixels>) -> Option<Spot> {
+        let view = self.history.view.as_ref()?;
+        let last = view.lines.len().checked_sub(1)?;
+        let end = Spot {
+            line: last,
+            byte: view.lines[last].text.len(),
+        };
+        let base = self.history.scroll.0.borrow().base_handle.clone();
+        let (b, offset) = (base.bounds(), base.offset());
+        let y = at.y.clamp(b.top(), b.bottom().max(b.top())) - b.top() - offset.y;
+        let row = ((f32::from(y) - LIST_PAD) / LINE_H).max(0.0);
+        Some(match view.rows.get(row as usize) {
+            Some(&Row::Line(line)) => {
+                let text = &view.lines[line].text;
+                let x = f32::from(at.x - b.left() - offset.x) - EDGE_W - GUTTER_W;
+                let col = editor_view::px_to_char_col(text, x, self.char_w());
+                let byte = text.char_indices().nth(col).map_or(text.len(), |(i, _)| i);
+                Spot { line, byte }
+            }
+            // The upper half of a fold is the place before its lines, and
+            // the lower half is the place after them.
+            Some(&Row::Gap { from, .. }) if row.fract() < 0.5 => Spot { line: from, byte: 0 },
+            Some(&Row::Gap { from, count }) if from + count <= last => Spot {
+                line: from + count,
+                byte: 0,
+            },
+            _ => end,
+        })
+    }
+
+    /// True when window y is under the last row of the diff.
+    fn history_under_rows(&self, y: Pixels) -> bool {
+        let rows = self.history.view.as_ref().map_or(0, |v| v.rows.len());
+        let base = self.history.scroll.0.borrow().base_handle.clone();
+        y > base.bounds().top() + base.offset().y + px(LIST_PAD + rows as f32 * LINE_H)
+    }
+
+    /// The button went down on the text at `at`. One click starts a
+    /// selection, two select the word, three select the line, and a click
+    /// with Shift moves the end of the selection.
+    pub fn history_select_press(&mut self, at: Point<Pixels>, clicks: usize, shift: bool) {
+        // The rows go on under the change map, which has its own press.
+        let right = self.history.scroll.0.borrow().base_handle.bounds().right();
+        if at.x >= right - px(MAP_W) {
+            return;
+        }
+        let Some(spot) = self.history_spot_at(at) else {
+            return;
+        };
+        // The replay would take the text away from under the pointer.
+        self.history_stop_play();
+        let h = &mut self.history;
+        let text = h.view.as_ref().map_or("", |v| v.lines[spot.line].text.as_str());
+        let (anchor, head) = match clicks {
+            _ if shift => (h.sel.map_or(spot, |s| s.anchor), spot),
+            0 | 1 => (spot, spot),
+            n => {
+                let (start, end) = if n == 2 {
+                    span_at(text, spot.byte, is_word)
+                } else {
+                    (0, text.len())
+                };
+                (Spot { byte: start, ..spot }, Spot { byte: end, ..spot })
+            }
+        };
+        h.sel = Some(TextSel { anchor, head });
+        // A drag after two or three clicks does not make the selection
+        // smaller than the word or the line.
+        h.sel_drag = (clicks <= 1 || shift).then_some(at);
+    }
+
+    /// The pointer moved to `at` while the drag holds the button. Past an
+    /// edge of the diff, the diff scrolls until the pointer comes back.
+    pub fn history_select_drag(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.history.sel_drag.is_none() {
+            return;
+        }
+        self.history.sel_drag = Some(at);
+        self.history_select_to(at);
+        if self.history.edge_scroll || self.history_edge_step().is_none() {
+            return;
+        }
+        self.history.edge_scroll = true;
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(EDGE_SCROLL_MS)).await;
+            let more = this.update(cx, |app, cx| {
+                let more = app.history_edge_scroll();
+                app.history.edge_scroll = more;
+                if more {
+                    cx.notify();
+                }
+                more
+            });
+            if !matches!(more, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Move the end of the selection to the window point `at`.
+    fn history_select_to(&mut self, at: Point<Pixels>) {
+        let spot = self.history_spot_at(at);
+        if let (Some(sel), Some(spot)) = (&mut self.history.sel, spot) {
+            sel.head = spot;
+        }
+    }
+
+    /// The scroll offset after one step to the side where the drag is past
+    /// the edge. None when the drag is inside the diff, or at the end.
+    fn history_edge_step(&self) -> Option<Point<Pixels>> {
+        let at = self.history.sel_drag?;
+        let base = self.history.scroll.0.borrow().base_handle.clone();
+        let (b, now, max) = (base.bounds(), base.offset(), base.max_offset());
+        let step = |v: Pixels, lo: Pixels, hi: Pixels, now: Pixels, max: Pixels| {
+            let past = outside(f32::from(v), f32::from(lo), f32::from(hi));
+            // The farther the pointer, the faster the scroll.
+            let by = (past * 0.5).clamp(-EDGE_SCROLL_MAX, EDGE_SCROLL_MAX);
+            px((f32::from(now) - by).clamp(-f32::from(max).max(0.0), 0.0))
+        };
+        let next = point(
+            step(at.x, b.left(), b.right() - px(MAP_W), now.x, max.x),
+            step(at.y, b.top(), b.bottom(), now.y, max.y),
+        );
+        (next != now).then_some(next)
+    }
+
+    /// Scroll one step under a drag that is past the edge, and take the
+    /// selection along. Gives false when there is no step to make.
+    fn history_edge_scroll(&mut self) -> bool {
+        let (Some(at), Some(next)) = (self.history.sel_drag, self.history_edge_step()) else {
+            return false;
+        };
+        self.history.scroll.0.borrow().base_handle.set_offset(next);
+        self.history_select_to(at);
+        true
+    }
+
+    /// Select all the text of the diff.
+    pub fn history_select_all(&mut self) {
+        let lines = self.history.view.as_ref().map_or(&[][..], |v| &v.lines);
+        let Some(last) = lines.last() else {
+            return;
+        };
+        let head = Spot {
+            line: lines.len() - 1,
+            byte: last.text.len(),
+        };
+        self.history.sel = Some(TextSel {
+            anchor: Spot { line: 0, byte: 0 },
+            head,
+        });
+    }
+
+    /// The selected text of the diff.
+    pub fn history_selected(&self) -> Option<String> {
+        let (from, to) = self.history.sel?.ends()?;
+        Some(text_between(&self.history.view.as_ref()?.lines, from, to))
+    }
+
+    /// ⌘C: copy the selected text. With no selection, the clipboard stays.
+    fn history_copy(&self, cx: &mut Context<Self>) {
+        if let Some(text) = self.history_selected() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
     /// The keys of the view. Gives true for a key that it used. The text
     /// does not take a typed key while the history is on screen.
     pub fn history_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
@@ -1217,6 +1489,8 @@ impl JadeApp {
                 "s" => self.editor_save(cx),
                 "z" if m.shift => self.editor_redo(cx),
                 "z" => self.editor_undo(cx),
+                "c" if !m.shift => self.history_copy(cx),
+                "a" if !m.shift => self.history_select_all(),
                 // These act on the editor body or on its selection, and
                 // the editor body is not on screen.
                 "e" | "m" | "d" if m.shift => {}
@@ -1812,10 +2086,17 @@ fn placeholder(text: &'static str, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// One line of the diff.
+/// The fill behind selected text: a thin wash of the ink. The rows of a
+/// change are green and red, so the accent would look like a change.
+fn select_wash(theme: &Theme) -> Rgba {
+    kumo::KumoTokens::alpha(theme.kumo.text_default, 0.18)
+}
+
+/// One line of the diff. `ends` are the two ends of the text selection.
 fn line_row(
     view: &DiffView,
     i: usize,
+    ends: Option<(Spot, Spot)>,
     code_w: f32,
     theme: &Theme,
     cx: &mut Context<JadeApp>,
@@ -1831,21 +2112,38 @@ fn line_row(
     // An old line reads as gone: its colors step back.
     let strength = if line.kind == LineKind::Removed { 0.72 } else { 1.0 };
     let syntax = view.syntax.get(i).map(Vec::as_slice).unwrap_or(&[]);
+    let wash = select_wash(theme);
+    let (selected, goes_on) = selected_part(ends, i, line.text.len());
     let cells =
-        editor_view::merge_line_styles(line.text.len(), syntax, None, &[], None, &line.spans);
+        editor_view::merge_line_styles(line.text.len(), syntax, selected, &[], None, &line.spans);
     let display = editor_view::DisplayLine::new(line.text.clone());
-    let highlights = cells
+    let mut highlights = cells
         .into_iter()
         .map(|(r, s)| {
+            let mark = word.filter(|_| s.find_match);
+            let back = match (s.selected, mark) {
+                (true, mark) => Some(over(wash, mark.unwrap_or(CLEAR))),
+                (false, mark) => mark,
+            };
             let style = HighlightStyle {
                 color: s.color.map(|c| alpha(c, strength).into()),
-                background_color: word.filter(|_| s.find_match).map(Into::into),
+                background_color: back.map(Into::into),
                 ..Default::default()
             };
             (display.map_range(r), style)
         })
         .collect::<Vec<_>>();
-    let styled = StyledText::new(display.text.clone()).with_highlights(highlights);
+    let mut text = display.text;
+    // One more cell for the newline, so that an empty line shows too.
+    if goes_on {
+        let style = HighlightStyle {
+            background_color: Some(wash.into()),
+            ..Default::default()
+        };
+        highlights.push((text.len()..text.len() + 1, style));
+        text.push(' ');
+    }
+    let styled = StyledText::new(text).with_highlights(highlights);
 
     let number = |n: Option<usize>| {
         div()
@@ -1890,7 +2188,28 @@ fn line_row(
     if let Some(c) = hue {
         row = row.bg(alpha(c, 0.09));
     }
-    row.child(action)
+    let code = div()
+        .debug_selector(move || format!("history-code-{i}"))
+        .flex_none()
+        .min_w(px(code_w))
+        .whitespace_nowrap()
+        .cursor_text()
+        .text_color(alpha(theme.text, strength))
+        .child(styled);
+    // A press on the line numbers starts at the start of the line.
+    let text = div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .h_full()
+        .items_center()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|a: &mut JadeApp, e: &MouseDownEvent, _w, cx| {
+                a.history_select_press(e.position, e.click_count, e.modifiers.shift);
+                cx.notify();
+            }),
+        )
         .child(number(line.old_no))
         .child(number(line.new_no))
         .child(
@@ -1900,21 +2219,16 @@ fn line_row(
                 .text_color(hue.map(|c| alpha(c, 0.9)).unwrap_or(CLEAR))
                 .child(sign),
         )
-        .child(
-            div()
-                .flex_none()
-                .min_w(px(code_w))
-                .whitespace_nowrap()
-                .text_color(alpha(theme.text, strength))
-                .child(styled),
-        )
-        .into_any_element()
+        .child(code);
+    row.child(action).child(text).into_any_element()
 }
 
-/// A folded run of unchanged lines. A press opens it.
+/// A folded run of unchanged lines. A press opens it. `selected` says that
+/// the selection holds its lines.
 fn gap_row(
     from: usize,
     count: usize,
+    selected: bool,
     code_w: f32,
     theme: &Theme,
     cx: &mut Context<JadeApp>,
@@ -1930,9 +2244,9 @@ fn gap_row(
         .items_center()
         .border_l_2()
         .border_color(CLEAR)
-        .bg(t.tint)
+        .bg(if selected { select_wash(theme) } else { t.tint })
         .cursor_pointer()
-        .text_color(t.text_subtle)
+        .text_color(if selected { ink } else { t.text_subtle })
         .hover(move |s| s.text_color(ink))
         .on_mouse_down(
             MouseButton::Left,
@@ -2044,11 +2358,17 @@ fn diff_area(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl In
             // Every row has the same width: the widest line, or the list
             // when that is wider, so a wash goes to the right edge.
             let code_w = (view.max_cols as f32 * char_w + 48.0).max(view_w - GUTTER_W - MAP_W);
+            let ends = this.history.sel.and_then(|s| s.ends());
             for ri in range {
                 match view.rows.get(ri) {
-                    Some(&Row::Line(i)) => out.push(line_row(view, i, code_w, &theme, cx)),
+                    Some(&Row::Line(i)) => {
+                        out.push(line_row(view, i, ends, code_w, &theme, cx))
+                    }
                     Some(&Row::Gap { from, count }) => {
-                        out.push(gap_row(from, count, code_w, &theme, cx))
+                        let start = Spot { line: from, byte: 0 };
+                        let selected =
+                            ends.is_some_and(|(a, b)| a.line < from + count && b > start);
+                        out.push(gap_row(from, count, selected, code_w, &theme, cx))
                     }
                     None => break,
                 }
@@ -2060,14 +2380,19 @@ fn diff_area(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl In
     .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
     .flex_1()
     .size_full()
-    .pt(px(8.))
+    .pt(px(LIST_PAD))
     .text_size(px(FONT_PX))
     .line_height(px(LINE_H))
     .font_family(crate::fonts::mono_family());
 
     // The list width, captured at paint, sets the width of the rows. The
     // first paint has no width yet, so a change of width paints again.
+    //
+    // A drag that selects text goes on over each part of the window and
+    // outside it. An element gets no event there, so the window listens.
     let width = h.view_w.clone();
+    let dragging = h.sel_drag.is_some();
+    let entity = cx.entity();
     let measure = canvas(
         move |_, _, _| {},
         move |b: Bounds<Pixels>, _, window: &mut gpui::Window, _cx: &mut gpui::App| {
@@ -2075,6 +2400,32 @@ fn diff_area(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl In
             if (f32::from_bits(width.swap(w.to_bits(), Ordering::Relaxed)) - w).abs() > 0.5 {
                 window.request_animation_frame();
             }
+            if !dragging {
+                return;
+            }
+            let on_move = entity.clone();
+            window.on_mouse_event(move |e: &MouseMoveEvent, phase, _w, cx| {
+                if phase != DispatchPhase::Capture {
+                    return;
+                }
+                on_move.update(cx, |a, cx| {
+                    if e.pressed_button == Some(MouseButton::Left) {
+                        a.history_select_drag(e.position, cx);
+                    } else {
+                        // The button came up where no handler saw it.
+                        a.history.sel_drag = None;
+                    }
+                    cx.notify();
+                });
+            });
+            window.on_mouse_event(move |_: &MouseUpEvent, phase, _w, cx| {
+                if phase == DispatchPhase::Capture {
+                    entity.update(cx, |a, cx| {
+                        a.history.sel_drag = None;
+                        cx.notify();
+                    });
+                }
+            });
         },
     )
     .absolute()
@@ -2117,7 +2468,8 @@ fn diff_area(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl In
             }),
         )
         .on_mouse_move(cx.listener(|a: &mut JadeApp, e: &MouseMoveEvent, _w, cx| {
-            if e.pressed_button == Some(MouseButton::Left) && !a.history.scrub {
+            let other_drag = a.history.scrub || a.history.sel_drag.is_some();
+            if e.pressed_button == Some(MouseButton::Left) && !other_drag {
                 a.history_map_goto(f32::from(e.position.y));
                 cx.notify();
             }
@@ -2151,6 +2503,16 @@ fn diff_area(app: &JadeApp, cx: &mut Context<JadeApp>, theme: &Theme) -> impl In
             .flex()
             .flex_1()
             .min_h(px(0.))
+            // The space under the last row is the end of the text.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|a: &mut JadeApp, e: &MouseDownEvent, _w, cx| {
+                    if a.history_under_rows(e.position.y) {
+                        a.history_select_press(e.position, 1, e.modifiers.shift);
+                        cx.notify();
+                    }
+                }),
+            )
             .child(measure)
             .child(list)
             .child(map),
@@ -2373,6 +2735,50 @@ mod tests {
         assert_eq!(lines, (12..22).collect::<Vec<_>>());
         // The ten lines, and one fold on each side.
         assert_eq!(rows.len(), 12);
+    }
+
+    #[test]
+    fn the_selection_is_text_with_no_signs() {
+        let lines = git_history::diff_lines("one\ntwo\n\nfour\n", "one\n2\n\nfour\n");
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["one", "two", "2", "", "four"]);
+        let spot = |line, byte| Spot { line, byte };
+        assert_eq!(text_between(&lines, spot(0, 1), spot(1, 2)), "ne\ntw");
+        assert_eq!(text_between(&lines, spot(1, 1), spot(1, 3)), "wo");
+        assert_eq!(text_between(&lines, spot(2, 1), spot(4, 0)), "\n\n");
+        assert_eq!(text_between(&lines, spot(0, 0), spot(4, 4)), "one\ntwo\n2\n\nfour");
+
+        // The ends come in reading order for a drag in each direction.
+        let sel = |anchor, head| TextSel { anchor, head }.ends();
+        let ends = sel(spot(3, 0), spot(1, 2));
+        assert_eq!(ends, Some((spot(1, 2), spot(3, 0))));
+        assert_eq!(sel(spot(1, 2), spot(1, 2)), None);
+        // The part of each line, and whether its newline is selected too.
+        assert_eq!(selected_part(ends, 0, 3), (None, false));
+        assert_eq!(selected_part(ends, 1, 3), (Some(2..3), true));
+        assert_eq!(selected_part(ends, 2, 1), (Some(0..1), true));
+        assert_eq!(selected_part(ends, 3, 0), (None, false));
+        assert_eq!(selected_part(None, 1, 3), (None, false));
+    }
+
+    #[test]
+    fn a_wash_on_a_mark_keeps_the_two() {
+        let c = |r: f32, a: f32| Rgba { r, g: 0., b: 0., a };
+        // On nothing, the top color stays. An opaque color stays opaque.
+        assert_eq!(over(c(0.5, 0.2), CLEAR), c(0.5, 0.2));
+        assert_eq!(over(CLEAR, CLEAR), CLEAR);
+        let both = over(c(1.0, 0.5), c(0.0, 1.0));
+        assert_eq!((both.r, both.a), (0.5, 1.0));
+        // Two thin colors give a color that is less thin.
+        let a = over(c(1.0, 0.18), c(1.0, 0.28)).a;
+        assert!((a - 0.4096).abs() < 1e-5, "{a}");
+    }
+
+    #[test]
+    fn outside_has_the_sign_of_the_side() {
+        assert_eq!(outside(5.0, 0.0, 10.0), 0.0);
+        assert_eq!(outside(-3.0, 0.0, 10.0), -3.0);
+        assert_eq!(outside(14.0, 0.0, 10.0), 4.0);
     }
 
     #[test]

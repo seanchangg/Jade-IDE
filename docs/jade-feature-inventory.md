@@ -368,6 +368,12 @@ key does not get to the buffer while the view is open.
   that are more than 3 lines from a change, and a press on a fold opens it.
   The map on the right edge shows where the changes are. J and K (or ⌥↓ and
   ⌥↑) go to the next change and the change before.
+- **Select and copy.** A drag in the diff selects text, and ⌘C copies it with
+  no line numbers and no signs. The copy holds the added and the removed
+  lines, and the lines of a fold that is in the selection. Two clicks select
+  the word, three select the line, Shift-click moves the end, and ⌘A selects
+  all of it. A drag past an edge scrolls the diff. The selection stays through
+  a scroll and a fold, and it goes when the diff has other lines.
 - **Lenses.** "In this version" compares a version with the version before
   it. "Since this version" compares it with the text in the editor.
 - **Restore this version.** Puts the text of the version into the buffer as

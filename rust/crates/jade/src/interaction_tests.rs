@@ -9390,6 +9390,156 @@ async fn history_folds_jumps_and_replays(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A drag in the diff selects text, and ⌘C copies it with no line numbers
+/// and no signs. Two clicks take the word, three take the line, Shift moves
+/// the end, and ⌘A takes all of it. Another version removes the selection.
+#[gpui::test]
+async fn history_text_selects_and_copies(cx: &mut TestAppContext) {
+    let left = gpui::MouseButton::Left;
+    let (dir, file) = history_workspace();
+    let (app, cx) = history_window(cx, &dir, &file);
+    let char_w = app.read_with(cx, |app, _| app.char_w());
+    // The point at char column `col` of the diff line `line`.
+    let at = |cx: &mut gpui::VisualTestContext, line: &'static str, col: f32| {
+        let b = cx.debug_bounds(line).expect("the line is painted");
+        point(b.left() + px(col * char_w), b.center().y)
+    };
+    let copied = |cx: &mut gpui::VisualTestContext| {
+        cx.simulate_keystrokes("cmd-c");
+        cx.read_from_clipboard().and_then(|i| i.text()).unwrap_or_default()
+    };
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+    assert_eq!(copied(cx), "before", "no selection: the clipboard stays");
+
+    // From "gamma" on row 2, over the added row 3, to "return" on row 4.
+    let (from, to) = (at(cx, "history-code-2", 8.0), at(cx, "history-code-4", 10.0));
+    cx.simulate_mouse_down(from, left, Modifiers::default());
+    cx.simulate_mouse_move(to, Some(left), Modifiers::default());
+    cx.simulate_mouse_up(to, left, Modifiers::default());
+    let text = "gamma = 2;\n    int delta = 3;\n    return";
+    assert_eq!(copied(cx), text);
+    // The drag is done: the pointer does not move the end now.
+    cx.simulate_mouse_move(from, None, Modifiers::default());
+    assert_eq!(copied(cx), text);
+    // Shift moves the end, here to a place before the start.
+    let start = at(cx, "history-code-1", 4.0);
+    cx.simulate_click(start, Modifiers::shift());
+    assert_eq!(copied(cx), "int alpha = 1;\n    int ");
+
+    // A drag from the bottom to the top gives the same text.
+    cx.simulate_mouse_down(to, left, Modifiers::default());
+    cx.simulate_mouse_move(from, Some(left), Modifiers::default());
+    cx.simulate_mouse_up(from, left, Modifiers::default());
+    assert_eq!(copied(cx), text);
+
+    // Two clicks, and three.
+    let word = at(cx, "history-code-3", 10.2);
+    let clicks = |cx: &mut gpui::VisualTestContext, click_count| {
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: left,
+            position: word,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(word, left, Modifiers::default());
+    };
+    clicks(cx, 2);
+    assert_eq!(copied(cx), "delta");
+    clicks(cx, 3);
+    assert_eq!(copied(cx), "    int delta = 3;");
+
+    // All of the diff, then a press under the last row: no selection.
+    cx.simulate_keystrokes("cmd-a");
+    assert_eq!(copied(cx), HISTORY_V3.trim_end());
+    let map = cx.debug_bounds("history-map").expect("the change map");
+    let under = point(word.x, map.bottom() - px(4.0));
+    cx.simulate_click(under, Modifiers::default());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.history_selected(), None);
+        assert_eq!(app.history.sel.unwrap().head.line, 5);
+        assert!(app.history.sel_drag.is_none());
+    });
+
+    // The selection belongs to the text on screen: another version has none.
+    cx.simulate_keystrokes("cmd-a left");
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| assert_eq!(app.history.sel, None));
+    // The copy did not change the editor text.
+    assert_eq!(buffer_text(&app, cx), HISTORY_V3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A drag past the bottom of the diff scrolls it, and the selection goes
+/// along to the last line. It stops when the button comes up. A fold in the
+/// selection gives its lines to the copy.
+#[gpui::test]
+async fn history_selection_scrolls_and_holds_the_folds(cx: &mut TestAppContext) {
+    let left = gpui::MouseButton::Left;
+    let (dir, _cpp) = history_workspace();
+    let file = dir.join("long.cpp");
+    let rows: Vec<String> = (0..200).map(|i| format!("int row_{i} = {i};")).collect();
+    std::fs::write(&file, rows.join("\n") + "\n").unwrap();
+    let now = jade_log::time::now_epoch();
+    history_git(&dir, now, &["add", "long.cpp"]);
+    history_git(&dir, now - 30, &["commit", "-q", "-m", "long"]);
+    let mut changed = rows.clone();
+    changed[2] = "int row_2 = 200;".to_string();
+    std::fs::write(&file, changed.join("\n") + "\n").unwrap();
+    let (app, cx) = history_window(cx, &dir, &file);
+
+    let first = cx.debug_bounds("history-code-0").expect("the first line");
+    let map = cx.debug_bounds("history-map").expect("the change map");
+    let from = point(first.left(), first.center().y);
+    let past = point(first.left() + px(400.0), map.bottom() + px(60.0));
+    let head = |cx: &mut gpui::VisualTestContext| {
+        app.read_with(cx, |app, _| app.history.sel.unwrap().head.line)
+    };
+    cx.simulate_mouse_down(from, left, Modifiers::default());
+    cx.simulate_mouse_move(past, Some(left), Modifiers::default());
+    let start = head(cx);
+    assert!(start > 2 && start < 200, "the last row on screen: {start}");
+    let step = |cx: &mut gpui::VisualTestContext, n: usize| {
+        for _ in 0..n {
+            cx.executor().advance_clock(std::time::Duration::from_millis(31));
+            cx.run_until_parked();
+        }
+    };
+    step(cx, 10);
+    let later = head(cx);
+    assert!(later > start, "the diff scrolls: {start} to {later}");
+    step(cx, 400);
+    assert_eq!(head(cx), 200, "the last line, with one more for the change");
+    cx.simulate_mouse_up(past, left, Modifiers::default());
+    app.read_with(cx, |app, _| assert!(app.history.sel_drag.is_none()));
+
+    // The old line and the new line of the change are both in the copy.
+    let mut all = rows.clone();
+    all.insert(3, changed[2].clone());
+    let all = all.join("\n");
+    cx.simulate_keystrokes("cmd-c");
+    let copied = cx.read_from_clipboard().and_then(|i| i.text());
+    assert_eq!(copied.as_deref(), Some(all.as_str()));
+
+    // "Changes only" keeps the selection, and the folded lines stay in it.
+    let fold = cx.debug_bounds("history-fold").expect("the fold switch");
+    cx.simulate_click(fold.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert!(app.history.view.as_ref().unwrap().rows.len() < 20);
+        assert_eq!(app.history_selected().as_deref(), Some(all.as_str()));
+    });
+    // A press on a fold opens it, and the selection stays.
+    let gap = cx.debug_bounds("history-gap-7").expect("the fold");
+    cx.simulate_click(gap.center(), Modifiers::default());
+    cx.run_until_parked();
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.history.view.as_ref().unwrap().rows.len(), 201);
+        assert_eq!(app.history_selected().as_deref(), Some(all.as_str()));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A file with no repo has no versions. The view says so, and shows the
 /// text with no marks.
 #[gpui::test]
